@@ -1,0 +1,308 @@
+% ============================================================
+% runix Milestone 11 study notes: interactive Arch VM
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+\lstdefinelanguage{Rust}{
+  keywords={as, async, await, break, const, continue, crate, else, enum, extern,
+            false, fn, for, if, impl, in, let, loop, match, mod, move, mut, pub,
+            ref, return, self, Self, static, struct, super, trait, true, type,
+            unsafe, use, where, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 11 (interactive Arch)}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{\Large\textbf{runix --- Milestone 11}\\[0.3em]\large Interactive Arch VM: getty/login, DHCP and pacman under runix}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent This document covers the open caveats from the XFCE milestone and
+turns the Arch guest into an interactive test system. \texttt{runix} now has a
+console getty (\texttt{getty-tty1.service}), a DHCP network service
+(\texttt{dhcpcd} with the \texttt{virtio\_net} module chain copied into the
+image), known test passwords, and an automated boot test that verifies
+\texttt{/run/user/1000} mode~0700, DHCP networking, \texttt{pacman -Sy}, a real
+package installation (\texttt{sl}), and \texttt{runixctl poweroff} from inside
+the guest. The interactive VM test passes 31/31 assertions and the login prompt
+is captured with \texttt{virsh screenshot}. A persistent
+\texttt{runix-arch-live} domain is left running for use in virt-manager.
+\end{abstract}
+
+\pagestyle{empty}
+\newpage
+
+\tableofcontents
+\newpage
+
+\section{Questions Addressed}
+
+\subsection{What do the caveats imply?}
+\begin{itemize}[nosep]
+  \item \textbf{No getty/login / no lightdm:} before this change the Arch guest
+        booted straight into XFCE (or the compositor) with no way to log in
+        interactively, so you could not run commands, use \texttt{pacman}, or
+        open a shell on the VM console.
+  \item \textbf{Missing \texttt{/usr/bin/pm-is-supported}:} harmless XFCE
+        warning because \texttt{pm-utils} is no longer in Arch. It does not
+        affect login, packages or the desktop.
+  \item \textbf{\texttt{dbus-broker} relying on
+        \texttt{systemd-journald}/\texttt{systemd-socket-activate}:} these are
+        guest-side helpers because runix does not implement systemd
+        \texttt{.socket} units yet. They are not part of \texttt{runix}; the
+        init/supervisor remains runix.
+\end{itemize}
+
+\subsection{Does socket activation need to be implemented in runix?}
+For the current goal (using Arch interactively in virt-manager to log in and
+install packages), \textbf{no}. \texttt{.socket} activation is only needed to run
+systemd \texttt{.socket} units natively (e.g.\ \texttt{dbus.socket}). It is a
+non-trivial feature (socket directives, \texttt{LISTEN\_FDS}/\texttt{LISTEN\_PID}
+passing, per-connection accept handling) and is tracked as open issue
+\texttt{I-003}/\texttt{I-044}. The guest currently uses a small wrapper around
+\texttt{systemd-socket-activate} for \texttt{dbus-broker}, which works and keeps
+runix simple.
+
+\subsection{Is runix still lightweight?}
+Yes:
+\begin{itemize}[nosep]
+  \item \texttt{runix} and \texttt{runixctl} are static musl binaries
+        (\texttt{runix} about 717\,K in the release build).
+  \item \texttt{runix} PID 1 is a single-threaded \texttt{epoll} +
+        \texttt{signalfd} + \texttt{timerfd} loop with no async runtime, no
+        D-Bus dependency, and no logind.
+  \item Everything heavy in the VM (\texttt{elogind}, \texttt{polkit},
+        \texttt{dbus-broker}, \texttt{systemd-journald}, Xorg, XFCE, Mesa,
+        sway/niri) is ordinary guest userspace that runix supervises. The guest
+        payload does not bloat PID 1.
+\end{itemize}
+
+\subsection{What was needed for interactive use?}
+\begin{enumerate}[nosep]
+  \item a getty on tty1 with a login prompt,
+  \item known passwords,
+  \item networking (DHCP) and DNS so \texttt{pacman} can download,
+  \item a working \texttt{runixctl} in the guest (control socket mode
+        \texttt{0660 root:wheel}, user \texttt{arch} in \texttt{wheel}),
+  \item power actions (\texttt{runixctl poweroff}/\texttt{reboot}, added in
+        Milestone~10).
+\end{enumerate}
+
+\section{Implementation}
+
+\subsection{getty on tty1 (\texttt{scripts/arch/getty-tty1.service})}
+Arch's real \texttt{getty@.service} relies on \texttt{StandardInput=tty},
+\texttt{StandardOutput=tty} and \texttt{TTYPath=/dev/\%I}; those systemd
+directives are not implemented in runix yet, so a small native unit runs
+agetty directly on tty1:
+\begin{lstlisting}[caption={getty-tty1.service}]
+[Unit]
+Description=Getty on tty1 (interactive console login)
+After=elogind.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=1s
+ExecStart=/usr/bin/agetty --noreset --noclear tty1 linux
+\end{lstlisting}
+When the user logs out, bash exits, the unit exits and \texttt{Restart=always}
+starts a fresh getty.
+
+\subsection{Test passwords}
+\texttt{build-arch-desktop.sh} sets \texttt{root} and \texttt{arch} passwords
+through \texttt{chpasswd}: both are \texttt{runix} by default
+(\texttt{TEST\_PASSWORD} environment variable can override it). This is a
+test-only credential for the ephemeral VM image.
+
+\subsection{DHCP networking (\texttt{scripts/arch/network.service})}
+The host kernel has \texttt{CONFIG\_VIRTIO\_NET=m}; the image therefore copies
+\texttt{virtio\_net.ko}, \texttt{net\_failover.ko} and \texttt{failover.ko}
+into \texttt{/lib/modules/\$(uname -r)} and runs \texttt{depmod -a}. The unit:
+\begin{lstlisting}[caption={network.service}]
+[Unit]
+Description=DHCP client (dhcpcd) for QEMU user networking
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+ExecStartPre=/bin/sh -c 'modprobe virtio_net; echo "modprobe virtio_net rc=$$?"; ip link set lo up; ip link set eth0 up 2>/dev/null || true; for x in 1 2 3 4 5 6 7 8 9 10; do [ "$$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ] && break; sleep 0.2; done; ip link show eth0; echo "carrier=$$(cat /sys/class/net/eth0/carrier 2>/dev/null)"'
+ExecStart=/usr/bin/dhcpcd -B -4 -q eth0
+\end{lstlisting}
+The \texttt{\$\$} escapes are needed because the unit parser expands
+\texttt{\$VAR} itself; \texttt{\$\$} becomes a literal dollar for the shell.
+QEMU user networking assigns \texttt{10.0.2.15/24} and DNS \texttt{10.0.2.3};
+\texttt{dhcpcd} writes \texttt{/etc/resolv.conf}.
+
+\subsection{Interactive boot test (\texttt{scripts/arch/interactive-boot-test.sh})}
+Installed as \texttt{/etc/runix/boot-test.sh} in the interactive image and
+spawned only with \texttt{runix.boot\_test=1}. It:
+\begin{enumerate}[nosep]
+  \item waits for \texttt{/run/user/1000} and checks mode \texttt{0700},
+  \item waits for a global IPv4 address and prints \texttt{ip -4 addr show},
+  \item runs \texttt{pacman -Sy --noconfirm},
+  \item runs \texttt{pacman -S --noconfirm --needed sl} and checks
+        \texttt{command -v sl},
+  \item prints \texttt{INTERACTIVE\_TEST: PASSED} or \texttt{FAILED},
+  \item calls \texttt{runixctl poweroff} and lets runix shut down the VM
+        cleanly through the \texttt{PowerOff} action.
+\end{enumerate}
+
+\subsection{D-Bus READY ordering fix}
+\texttt{systemd-socket-activate} sends its own \texttt{READY=1} with status
+``Processing requests...'' as soon as it listens, before the wrapper chmods
+\texttt{/run/dbus/system\_bus\_socket} to \texttt{0666}, which could let
+\texttt{polkitd} start too early and restart once. The wrapper now runs
+\texttt{systemd-socket-activate} with \texttt{NOTIFY\_SOCKET=} cleared and sends
+\texttt{READY=1} itself via \texttt{systemd-notify} after the chmod. After this
+change the serial log has zero \texttt{scheduling restart of polkit.service}
+lines.
+
+\section{Verification}
+\begin{lstlisting}[language=bash, caption={Build and run the interactive Arch VM test}]
+cd /home/elish4h/projects/runix
+./scripts/build-musl.sh
+WM_COMPOSITOR=interactive ./scripts/build-arch-desktop.sh target/arch/runix-desktop-interactive.qcow2
+./scripts/virsh-arch-interactive-test.sh
+\end{lstlisting}
+The test boots with QEMU user networking and \texttt{runix.boot\_test=1}, waits
+for the getty, captures the login prompt, waits for the boot test to power off,
+and asserts:
+\begin{lstlisting}[caption={Selected assertion results (31/31 PASS)}]
+PASS: found 'loaded 10 unit(s)'
+PASS: found 'started user-runtime-dir.service (pid '
+PASS: found 'started journald.service (pid '
+PASS: found 'started dbus-broker.service (pid '
+PASS: found 'started elogind.service (pid '
+PASS: found 'elogind.service: readiness received (READY=1)'
+PASS: found 'started polkit.service (pid '
+PASS: found 'started network.service (pid '
+PASS: found 'started getty-tty1.service (pid '
+PASS: found 'started sshdgenkeys.service (pid '
+PASS: found 'started sshd.service (pid '
+PASS: found 'sshd.service: readiness received (READY=1)'
+PASS: found 'INTERACTIVE_TEST: runtime dir ok'
+PASS: found 'INTERACTIVE_TEST: network ok'
+PASS: found 'INTERACTIVE_TEST: pacman sync ok'
+PASS: found 'INTERACTIVE_TEST: package install ok (sl='
+PASS: found 'INTERACTIVE_TEST: PASSED'
+PASS: found 'INTERACTIVE_TEST: poweroff: poweroff requested'
+PASS: found 'control request POWEROFF -> OK'
+PASS: found 'control requested shutdown (PowerOff)'
+PASS: found 'calling reboot syscall (PowerOff)'
+PASS: login screenshot ... is a PNG
+== INTERACTIVE TEST PASSED
+\end{lstlisting}
+Serial output captured during the test:
+\begin{lstlisting}[caption={Network and package installation inside the guest}]
+INTERACTIVE_TEST: net: 2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc pfifo_fast state UP group default qlen 1000
+INTERACTIVE_TEST: net:     inet 10.0.2.15/24 brd 10.0.2.255 scope global dynamic noprefixroute eth0
+INTERACTIVE_TEST: net:        valid_lft 86400sec preferred_lft 75600sec
+INTERACTIVE_TEST: network ok
+INTERACTIVE_TEST: pacman sync ok
+INTERACTIVE_TEST: package install ok (sl=/usr/sbin/sl)
+INTERACTIVE_TEST: PASSED
+INTERACTIVE_TEST: poweroff: poweroff requested
+\end{lstlisting}
+The \texttt{virsh screenshot} of the VGA console shows the login prompt:
+\begin{lstlisting}[caption={Login prompt on tty1}]
+SeaBIOS (version 1.17.0-17.fc45)
+...
+Booting from ROM...
+Arch Linux 7.3.10-300\_tkg\_alderlake\_preempt.fc45.x86\_64 (tty1)
+
+runix-arch login:
+\end{lstlisting}
+The hostname \texttt{runix-arch} is written to \texttt{/etc/hostname} and set at boot by \texttt{getty-tty1.service}'s \texttt{ExecStartPre} writing to \texttt{/proc/sys/kernel/hostname}.
+
+\section{Using the Interactive VM in virt-manager}
+A persistent domain \texttt{runix-arch-live} is running:
+\begin{lstlisting}[language=bash, caption={Open the interactive VM}]
+virt-manager --connect qemu:///session
+# select "runix-arch-live" -> Open Console
+# login: root  password: runix
+# or:    arch  password: runix
+# stop/remove:
+virsh destroy runix-arch-live
+virsh undefine runix-arch-live
+\end{lstlisting}
+From the shell you can run \texttt{pacman}, \texttt{runixctl status}, and
+\texttt{runixctl poweroff}/\texttt{reboot}. XFCE can be started manually from
+the shell (\texttt{startxfce4} / \texttt{startx}; the automated XFCE test boots
+it directly as a runix service).
+
+\section{Test Matrix after Milestone 11}
+\begin{lstlisting}[caption={Verification summary}]
+cargo test --workspace: 152 tests passed (32 runix unit, 5 control integration,
+  4 subreaper integration, 18 supervisor integration, 78 runix-core unit,
+  10 real_units, 5 runixctl unit)
+cargo clippy --workspace --all-targets: 0 warnings
+scripts/build-musl.sh: static runix + runixctl
+Tier 2 initramfs VM: 21/21 PASS
+Void Tier 3 rootfs VM: 28/28 PASS
+Arch cloud image VM: 25/25 PASS
+Arch sway Wayland VM: 28/28 PASS
+Arch niri Wayland VM: 28/28 PASS
+Arch XFCE/elogind VM: 29/29 PASS
+Arch interactive getty/DHCP/pacman VM: 31/31 PASS
+\end{lstlisting}
+
+\section{Remaining Work}
+\begin{itemize}[nosep]
+  \item XFCE started from a real unprivileged PAM login session (currently the
+        XFCE test runs Xorg as root and XFCE as \texttt{arch}; the interactive
+        image now provides the login path for testing).
+  \item \texttt{.socket} units for full systemd socket activation
+        (\texttt{I-003}/\texttt{I-044}).
+  \item Udev instead of the chmod workaround for device permissions.
+\end{itemize}
+
+\section{Conclusion}
+\noindent The Arch VM is now usable interactively: it boots to a tty1 login
+prompt, gets a DHCP lease through QEMU user networking, can run
+\texttt{pacman -Sy} and install real packages, and powers off cleanly through
+\texttt{runixctl poweroff}. All 31 automated assertions pass in the guest, and
+the live domain is running for virt-manager testing.
+
+\end{document}

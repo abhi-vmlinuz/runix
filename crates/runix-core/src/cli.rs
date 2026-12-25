@@ -22,8 +22,9 @@ OPTIONS:
         --tick-ms <N>       Event loop timerfd period in milliseconds (default 1000)
         --stop-grace-ms <N> Time to wait after SIGTERM before cgroup.kill (default 2000)
         --unit-dir <DIR>    Unit search directory (repeatable, highest priority first);
-                             defaults to /etc/runix/units, /run/runix/units,
-                             /usr/lib/runix/units
+                             defaults to /etc/runix/system, /run/runix/system,
+                             /usr/lib/runix/system, /etc/systemd/system,
+                             /run/systemd/system, /usr/lib/systemd/system
         --enabled-dir <DIR> Directory holding enabled-unit symlinks
                              (default /etc/runix/enabled in PID 1)
         --control-socket <PATH>

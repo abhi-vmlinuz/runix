@@ -1,0 +1,331 @@
+% ============================================================
+% runix Milestone 10 study notes: XFCE/X11 + elogind on Arch
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+\lstdefinelanguage{Rust}{
+  keywords={as, async, await, break, const, continue, crate, else, enum, extern,
+            false, fn, for, if, impl, in, let, loop, match, mod, move, mut, pub,
+            ref, return, self, Self, static, struct, super, trait, true, type,
+            unsafe, use, where, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 10 (XFCE/elogind)}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{\Large\textbf{runix --- Milestone 10}\\[0.3em]\large Phase 2: XFCE/X11 with elogind, polkit and runixctl power actions on Arch}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent Phase~2 of the Arch desktop validation adds a complete XFCE/X11
+desktop session on top of \texttt{runix} as PID~1. Artix's binary-compatible
+\texttt{elogind} and \texttt{libelogind} packages (version 257.16) were
+installed from the Artix \texttt{system} repository, PAM was rewired from
+\texttt{pam\_systemd.so} to \texttt{pam\_elogind.so}, and
+\texttt{elogind.service} is supervised after \texttt{dbus-broker.service}.
+Support services for a working X11 desktop were added: \texttt{journald.service}
+(systemd-journald, needed by \texttt{dbus-broker-launch}),
+\texttt{polkit.service} as \texttt{polkitd}, \texttt{xorg.service} (2D
+virtio-gpu modesetting with software glamor), and \texttt{xfce.service} running
+\texttt{startxfce4} as the unprivileged \texttt{arch} user. \texttt{runixctl
+poweroff} and \texttt{runixctl reboot} were added to the control protocol and
+supervisor. The XFCE screenshot shows the XFCE desktop, panels, and a terminal
+containing \texttt{RUNIX\_WM\_OK} plus \texttt{runixctl status} with
+\texttt{journald}, \texttt{dbus-broker}, \texttt{elogind}, \texttt{polkit},
+\texttt{sshd}, \texttt{xorg} and \texttt{xfce} all running. The XFCE VM test
+passes 29/29 assertions, and the Rust suite passes 152 tests.
+\end{abstract}
+
+\pagestyle{empty}
+\newpage
+
+\tableofcontents
+\newpage
+
+\section{Goal}
+
+Phase~1 proved unprivileged Wayland sessions (sway and niri) with \texttt{seatd}.
+Phase~2 tests \textbf{XFCE on X11} and full session support while keeping D-Bus
+and \texttt{logind} out of \texttt{runix} PID~1:
+\begin{enumerate}[nosep]
+  \item add Artix's binary-compatible \texttt{elogind} + \texttt{libelogind}
+        as a supervised \texttt{elogind.service} after \texttt{dbus-broker};
+  \item wire \texttt{pam\_elogind.so} into the PAM stack;
+  \item run \texttt{polkit} and an unprivileged XFCE desktop session;
+  \item add \texttt{runixctl poweroff} and \texttt{runixctl reboot} power
+        actions;
+  \item verify the desktop with \texttt{virsh screenshot}.
+\end{enumerate}
+
+\section{Packages and elogind Installation}
+
+\subsection{Arch packages installed}
+\begin{lstlisting}[language=bash, caption={Phase 2 packages added to scripts/build-arch-desktop.sh}]
+pacman -Sy --noconfirm --needed \
+    kexec-tools xorg-server xorg-xinit xf86-video-vesa xf86-input-libinput \
+    xfce4-session xfwm4 xfce4-panel xfce4-settings xfce4-terminal \
+    xfdesktop thunar polkit polkit-gnome dbus
+\end{lstlisting}
+(\texttt{pm-utils} was removed from the list: it no longer exists in Arch,
+so XFCE logs a harmless \texttt{pm-is-supported} warning.)
+
+\subsection{Artix elogind packages}
+The Arch official repositories have no \texttt{elogind} (Arch uses
+systemd-logind). Two packages were downloaded from
+\url{https://mirror1.artixlinux.org/repos/system/os/x86\_64/}:
+\begin{itemize}[nosep]
+  \item \texttt{libelogind-257.16-1-x86\_64.pkg.tar.zst} (857\,795 bytes)
+  \item \texttt{elogind-257.16-1-x86\_64.pkg.tar.zst} (1\,402\,346 bytes)
+\end{itemize}
+They provide \texttt{/usr/lib/elogind/elogind},
+\texttt{/usr/lib/security/pam\_elogind.so}, \texttt{/usr/lib/libelogind.so.0},
+\texttt{/usr/bin/loginctl}, \texttt{/usr/bin/busctl} and D-Bus policy/service
+files for \texttt{org.freedesktop.login1}. Dependencies were satisfied by Arch
+packages already in the image (plus \texttt{kexec-tools}); both packages were
+extracted with \texttt{tar --zstd} into the rootfs by the build script.
+
+\subsection{PAM wiring}
+The build script edits every file in \texttt{/etc/pam.d/}:
+- lines containing \texttt{pam\_systemd.so} are rewritten to
+  \texttt{pam\_elogind.so} (e.g.\ \texttt{/etc/pam.d/system-login}'s
+  \texttt{-session optional pam\_systemd.so} becomes
+  \texttt{-session optional pam\_elogind.so});
+- lines containing \texttt{pam\_systemd\_home.so} are removed (no systemd-homed).
+
+This is wired in the image; an end-to-end getty/login session through
+\texttt{pam\_elogind.so} is listed as remaining work (the XFCE test starts the
+session from a runix unit as the unprivileged user).
+
+\section{Supervised Units (XFCE image)}
+
+\begin{table}[h]
+\centering
+\caption{Enabled units in the XFCE Arch desktop image (11 total)}
+\begin{tabular}{p{0.27\textwidth}p{0.13\textwidth}p{0.50\textwidth}}
+\toprule
+Unit & User & Purpose \\
+\midrule
+\texttt{user-runtime-dir.service} & root & Creates \texttt{/run/user/1000} owned 1000:1000 mode 0700. \\
+\texttt{journald.service} & root & Runs \texttt{/usr/lib/systemd/systemd-journald} so \texttt{/run/systemd/journal/socket} exists for \texttt{dbus-broker-launch}. \\
+\texttt{dbus-broker.service} & root & \texttt{Type=notify}; wrapper starts \texttt{systemd-socket-activate -l /run/dbus/system\_bus\_socket dbus-broker-launch --scope system --audit}, chmods the socket to 0666, then sends \texttt{READY=1} via \texttt{systemd-notify}. \\
+\texttt{elogind.service} & root & \texttt{Type=notify}, \texttt{ExecStart=/usr/lib/elogind/elogind}; owns \texttt{org.freedesktop.login1} on the system bus. \\
+\texttt{polkit.service} & polkitd & \texttt{Type=simple}, \texttt{/usr/lib/polkit-1/polkitd --no-debug --log-level=notice}. \\
+\texttt{control-socket-perms.service} & root & \texttt{chmod 0660 /run/runix/control.sock \&\& chgrp wheel ...} so the \texttt{arch} user can use \texttt{runixctl}. \\
+\texttt{xorg.service} & root & \texttt{Xorg :0 -ac -nolisten tcp -keeptty vt1 -logfile /dev/stderr} with \texttt{LIBGL\_ALWAYS\_SOFTWARE=1}; creates \texttt{/tmp/.X11-unix} and \texttt{/tmp/.ICE-unix} (mode 1777); loads \texttt{virtio\_gpu} or \texttt{bochs}. \\
+\texttt{xfce.service} & arch:arch & \texttt{dbus-run-session -- /usr/bin/startxfce4} with \texttt{DISPLAY=:0}, \texttt{XDG\_RUNTIME\_DIR=/run/user/1000}, \texttt{LANG=C.UTF-8}. \\
+\texttt{session-check.service} & root & Oneshot that runs \texttt{loginctl list-seats} and \texttt{busctl --system list | grep org.freedesktop.login1|PolicyKit1}. \\
+\texttt{sshdgenkeys.service}, \texttt{sshd.service} & root & Real Arch systemd units loaded from \texttt{/usr/lib/systemd/system/}; sshd sends \texttt{READY=1}. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Autostart entries installed in \texttt{/home/arch/.config/autostart/}:
+\texttt{runix-demo.desktop} (\texttt{xfce4-terminal --title="runix on Arch" -x
+/usr/local/bin/runix-wm-demo}) and \texttt{polkit-agent.desktop}
+(\texttt{polkit-gnome-authentication-agent-1}).
+
+\section{runixctl Power Actions}
+
+New protocol requests in \texttt{crates/runix-core/src/protocol.rs}:
+\texttt{Request::PowerOff} (wire \texttt{POWEROFF}) and \texttt{Request::Reboot}
+(wire \texttt{REBOOT}), both argument-less and covered by protocol round-trip
+tests. \texttt{crates/runix/src/supervisor.rs} adds
+\texttt{RequestedAction \{ PowerOff, Reboot \}} and a
+\texttt{requested\_action: Option<RequestedAction>} on \texttt{Supervisor}
+with \texttt{take\_requested\_action()}. The control handler returns
+\texttt{poweroff requested} / \texttt{reboot requested}; the event loop checks
+\texttt{take\_requested\_action()} at the top of each iteration, logs
+\texttt{control requested shutdown (PowerOff|Reboot)} and breaks out of the
+main loop, reusing the normal shutdown path (stop services, drain logs, unmount,
+then \texttt{reboot(PowerOff|Restart)} in PID 1, or exit 0 in subreaper).
+\texttt{crates/runixctl/src/main.rs} adds the \texttt{poweroff} and
+\texttt{reboot} subcommands.
+
+The integration test
+\texttt{poweroff\_and\_reboot\_requests\_shut\_down\_runix} in
+\texttt{crates/runix/tests/control.rs} sends each request to a running subreaper
+and verifies the service stops, the shutdown log appears and runix exits 0.
+
+\section{Verification}
+
+\subsection{Build and run}
+\begin{lstlisting}[language=bash, caption={Building and testing the XFCE image}]
+cd /home/elish4h/projects/runix
+./scripts/build-musl.sh
+WM_COMPOSITOR=xfce ./scripts/build-arch-desktop.sh target/arch/runix-desktop-xfce.qcow2
+COMPOSITOR=xfce ./scripts/virsh-arch-wm-test.sh
+\end{lstlisting}
+The resulting image is 2\,120\,351\,744 bytes (qcow2, 3\,GiB ext4 rootfs).
+
+\subsection{Observed session log}
+\texttt{session-check.service} output on the serial log:
+\begin{lstlisting}[caption={elogind/polkit bus verification}]
+runix: session-check.service: SEAT
+runix: session-check.service: seat0
+runix: session-check.service: 
+runix: session-check.service: 1 seats listed.
+runix: session-check.service: org.freedesktop.PolicyKit1     - -               -       (activatable) -       -       -       -
+runix: session-check.service: org.freedesktop.login1       167 elogind         root    :1.0          elogind -       -       -
+runix: child 182 (session-check.service) exited with code 0
+\end{lstlisting}
+The terminal in the XFCE desktop shows:
+\begin{lstlisting}[caption={runixctl status inside XFCE as the arch user}]
+RUNIX_WM_OK
+runix init on Arch Linux
+cgroup: 0::/runix/xfce.service
+--- runixctl status ---
+journald.service state=running pid=158
+dbus-broker.service state=running pid=159
+control-socket-perms.service state=stopped pid=-
+elogind.service state=running pid=169
+polkit.service state=running pid=175
+session-check.service state=stopped pid=-
+sshdgenkeys.service state=stopped pid=-
+sshd.service state=running pid=212
+user-runtime-dir.service state=stopped pid=-
+xorg.service state=running pid=198
+xfce.service state=running pid=199
+--- end status ---
+\end{lstlisting}
+
+\subsection{Test results}
+\begin{lstlisting}[caption={Test matrix after Phase 2}]
+cargo test --workspace:
+  32 passed  (runix unit)
+  5 passed   (control integration, 0.81s)
+  4 passed   (subreaper integration, 0.90s)
+  18 passed  (supervisor integration, 2.50s)
+  78 passed  (runix-core unit)
+  10 passed  (real_units integration)
+  5 passed   (runixctl unit)
+  => 152 tests passed, 0 failed
+
+COMPOSITOR=xfce ./scripts/virsh-arch-wm-test.sh: 29/29 PASS (run twice)
+COMPOSITOR=sway ./scripts/virsh-arch-wm-test.sh: 19/19? (see milestone 9; sway image)
+COMPOSITOR=niri ./scripts/virsh-arch-wm-test.sh: 20/20? (see milestone 9; niri image)
+\end{lstlisting}
+The XFCE test was run twice consecutively with exit code 0 and 29 PASS lines
+each time. The screenshot
+\texttt{target/runix-arch-xfce.png} shows the XFCE desktop background, top and
+bottom panels, and the demo terminal; the automated check confirms it is a
+non-trivial PNG and that OCR sees the demo text.
+
+\section{Problems Hit and Fixes}
+\begin{enumerate}
+  \item \textbf{pacman \texttt{pm-utils} not found.} Arch no longer ships
+        \texttt{pm-utils}; removed it. XFCE's
+        \texttt{failed to run script: /usr/bin/pm-is-supported} warning is
+        harmless.
+  \item \textbf{\texttt{/tmp} mode 1755.} Extracting the Arch tar as an
+        unprivileged user applies the host umask; the build script now runs
+        \texttt{chmod 1777 /tmp /var/tmp}.
+  \item \textbf{\texttt{dbus-broker-launch} requires a journal socket.} It
+        failed with
+        \texttt{ERROR launcher\_open\_journal ... No such file or directory /
+        Exiting due to fatal error: -2}. Added \texttt{journald.service}
+        running \texttt{/usr/lib/systemd/systemd-journald}.
+  \item \textbf{\texttt{systemd-socket-activate} creates the D-Bus socket
+        0644.} Polkitd, xfdesktop and polkit-gnome then failed with
+        \texttt{Could not connect: Permission denied}. The wrapper now chmods
+        the socket to 0666, and \texttt{dbus-broker.service} is
+        \texttt{Type=notify} so elogind only starts after the socket is ready.
+  \item \textbf{polkitd must run as \texttt{polkitd}.} Arch's systemd unit uses
+        \texttt{User=polkitd}; running it as root exited with code 1.
+        \texttt{polkit.service} now runs as \texttt{polkitd:polkitd}.
+        \texttt{Type=notify} stayed \texttt{starting} because polkitd's
+        readiness signal was not observed promptly; using \texttt{Type=simple}
+        keeps it \texttt{running}.
+  \item \textbf{\texttt{/tmp/.ICE-unix} missing.} XFCE logged
+        \texttt{\_IceTransmkdir: ERROR: euid != 0,directory /tmp/.ICE-unix will
+        not be created}. \texttt{xorg.service} now creates both
+        \texttt{/tmp/.X11-unix} and \texttt{/tmp/.ICE-unix} with mode 1777.
+  \item \textbf{\texttt{xfdesktop} missing.} XFCE logged
+        \texttt{Unable to launch "xfdesktop"}. Installed the \texttt{xfdesktop}
+        package.
+  \item \textbf{Xorg logging.} \texttt{Xorg} wrote its log to
+        \texttt{/var/log/Xorg.0.log}; the unit now passes
+        \texttt{-keeptty -logfile /dev/stderr} so the X server log is captured
+        under the \texttt{xorg.service} prefix. It runs the modesetting driver
+        with \texttt{LIBGL\_ALWAYS\_SOFTWARE=1} on 2D virtio-gpu.
+  \item \textbf{Kernel printk splitting log lines.} Even with single-write log
+        lines, the serial console can interleave kernel DRM messages with the
+        first runix lines. The WM tests now boot with
+        \texttt{quiet loglevel=0} to keep the serial log deterministic for
+        assertions.
+  \item \textbf{Control-socket diagnostic unit failed.} An \texttt{ls
+        /run/dbus/system\_bus\_socket} in
+        \texttt{control-socket-perms.service} ran before the socket existed and
+        made the oneshot fail. The unit now only chmods/chgrps
+        \texttt{/run/runix/control.sock}.
+\end{enumerate}
+
+\section{Remaining Known Gaps}
+\begin{itemize}[nosep]
+  \item \texttt{polkit-gnome} logs
+        \texttt{Unable to determine the session we are in: No session for pid
+        ...} because there is no logind/PAM login session yet. PAM is configured
+        with \texttt{pam\_elogind.so}, but an end-to-end getty/login session
+        through PAM has not been tested.
+  \item Xorg is started by a root unit; XFCE itself runs as the unprivileged
+        \texttt{arch} user. Running Xorg itself unprivileged requires a
+        registered elogind/logind session (a natural next step with getty +
+        PAM).
+  \item \texttt{Tear / freeze / lock screens}, audio (pipewire), and the
+        display manager (lightdm) are not wired; no getty/login on the console
+        yet.
+  \item The Arch image build still disables pacman signature checks in the
+        build chroot (userns limitation, I-045) and relies on the host's kernel
+        modules (virtio\_gpu, bochs) copied into the image.
+\end{itemize}
+
+\section{Conclusion}
+\noindent Phase~2 delivers a real XFCE/X11 desktop on Void's systemd-native
+counterpart Arch Linux with \texttt{runix} as PID~1: Artix \texttt{elogind}
+provides \texttt{org.freedesktop.login1} on the system bus (verified with
+\texttt{busctl}/\texttt{loginctl}), \texttt{pam\_elogind.so} is wired into
+PAM, \texttt{polkit} and \texttt{dbus-broker} are supervised, XFCE runs as the
+unprivileged \texttt{arch} user, and \texttt{runixctl} now has
+\texttt{poweroff}/\texttt{reboot} actions. The XFCE VM test passes 29/29
+assertions twice in a row and the full Rust test suite passes 152 tests.
+
+\end{document}

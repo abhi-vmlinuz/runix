@@ -81,19 +81,39 @@ impl UnitLoader {
 
     /// Find the file for `name`, trying the exact name in all directories
     /// first, then the `prefix@.service` template in all directories.
+    ///
+    /// A symlink to `/dev/null` in a higher-priority directory masks the unit
+    /// (systemd `systemctl mask` convention): the search returns `None`
+    /// instead of falling through to a lower-priority directory.
     pub fn find_unit_file(&self, name: &str) -> Option<PathBuf> {
         let canonical = normalize_unit_name(name);
         for dir in &self.dirs {
             let candidate = dir.join(&canonical);
-            if candidate.is_file() {
-                return Some(candidate);
+            if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                if meta.file_type().is_symlink()
+                    && let Ok(target) = fs::read_link(&candidate)
+                    && target == Path::new("/dev/null")
+                {
+                    return None;
+                }
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
         if let Some(template) = template_name(&canonical) {
             for dir in &self.dirs {
                 let candidate = dir.join(&template);
-                if candidate.is_file() {
-                    return Some(candidate);
+                if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                    if meta.file_type().is_symlink()
+                        && let Ok(target) = fs::read_link(&candidate)
+                        && target == Path::new("/dev/null")
+                    {
+                        return None;
+                    }
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
                 }
             }
         }
@@ -143,16 +163,10 @@ impl UnitLoader {
         out
     }
 
-    /// Load and parse `name`.
-    ///
-    /// The base unit file is followed by any drop-in files from
-    /// [`UnitLoader::dropin_files`], concatenated in order so later directives
-    /// override or extend earlier ones exactly like systemd drop-ins.
-    ///
-    /// `EnvironmentFile=` paths are read from the real filesystem: missing
-    /// files with a leading `-` are skipped, missing required files are an
-    /// error.
-    pub fn load(&self, name: &str) -> Result<Unit, LoadError> {
+    /// Read the raw text of `name`: the resolved base unit file followed by
+    /// any drop-in files from [`UnitLoader::dropin_files`], concatenated in
+    /// order. Returns the base file path and the merged text.
+    pub fn read_unit_text(&self, name: &str) -> Result<(PathBuf, String), LoadError> {
         let canonical = normalize_unit_name(name);
         let path = self
             .find_unit_file(&canonical)
@@ -176,6 +190,21 @@ impl UnitLoader {
                 text.push('\n');
             }
         }
+        Ok((path, text))
+    }
+
+    /// Load and parse `name`.
+    ///
+    /// The base unit file is followed by any drop-in files from
+    /// [`UnitLoader::dropin_files`], concatenated in order so later directives
+    /// override or extend earlier ones exactly like systemd drop-ins.
+    ///
+    /// `EnvironmentFile=` paths are read from the real filesystem: missing
+    /// files with a leading `-` are skipped, missing required files are an
+    /// error.
+    pub fn load(&self, name: &str) -> Result<Unit, LoadError> {
+        let canonical = normalize_unit_name(name);
+        let (path, text) = self.read_unit_text(&canonical)?;
         parse_unit_with_env_file_reader(&canonical, &text, &mut |env_path| {
             fs::read_to_string(env_path).ok()
         })
@@ -479,6 +508,31 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn masked_unit_hides_lower_priority_file() {
+        let high = temp_dir("masked-high");
+        let low = temp_dir("masked-low");
+        fs::write(low.join("demo.service"), "[Service]\nExecStart=/bin/true\n").unwrap();
+        std::os::unix::fs::symlink("/dev/null", high.join("demo.service")).unwrap();
+        let loader = UnitLoader::new(vec![high.clone(), low.clone()]);
+        assert_eq!(loader.find_unit_file("demo.service"), None);
+        assert!(matches!(
+            loader.load("demo.service").unwrap_err(),
+            LoadError::NotFound { .. }
+        ));
+        let _ = fs::remove_dir_all(high);
+        let _ = fs::remove_dir_all(low);
+    }
+
+    #[test]
+    fn default_unit_dirs_include_systemd_dirs() {
+        let dirs = crate::paths::DEFAULT_UNIT_DIRS;
+        let pos = |needle: &str| dirs.iter().position(|d| *d == needle).unwrap();
+        assert!(pos("/etc/runix/system") < pos("/etc/systemd/system"));
+        assert!(pos("/etc/systemd/system") < pos("/run/systemd/system"));
+        assert!(pos("/run/systemd/system") < pos("/usr/lib/systemd/system"));
     }
 
     #[test]

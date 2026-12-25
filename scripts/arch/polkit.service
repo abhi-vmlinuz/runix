@@ -1,0 +1,12 @@
+[Unit]
+Description=Authorization manager (polkitd)
+After=dbus-broker.service elogind.service
+Requires=dbus-broker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=200ms
+User=polkitd
+Group=polkitd
+ExecStart=/usr/lib/polkit-1/polkitd --no-debug --log-level=notice

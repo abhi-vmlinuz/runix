@@ -139,3 +139,55 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Chose: `Supervisor::pending_starts` plus ordering predecessors from `UnitGraph`. A unit starts only when required units and After predecessors are not blocking: queued, `Starting`, or a `Type=oneshot` with running main process. A missing or failed `Requires=` unit fails the dependent (`cannot start <unit>: required unit <dep> failed`); an `After=`-only failed predecessor does not block. `advance_starts` runs each event-loop iteration.
 - Over: Starting all units in topological order without waiting for readiness/completion.
 - Because: Real dependencies (e.g. niri After/Requires seatd+drm, sshd/chronyd Type=notify) need predecessor activation to finish.
+
+## D-022: Arch Linux cloud image is the primary full-system/systemd-unit test bed; Void stays for initramfs and second-distro coverage
+- Date: 2026-12-25
+- Chose: Use the official `Arch-Linux-x86_64-basic.qcow2` (glibc, btrfs root, full systemd unit catalog) for full-OS/desktop/systemd compatibility testing. Keep the Void ROOTFS image for Tier 2 initramfs boots, minimal rootfs tests and cross-distro coverage.
+- Over: Using Void alone for full-system testing, which requires hand-writing a `.service` wrapper for every runit `/etc/sv/<svc>/run` script, and Hyprland is not packaged in Void.
+- Because: Arch packages ship real `.service` units, and Arch `extra` has `hyprland` 0.57.2, `niri` 26.04 and `sway` 1.12. The Arch image boots with `init=/sbin/runix` and ran Arch's own `sshdgenkeys.service` + `sshd.service` with ordering, `READY=1`, cgroup placement, control socket and clean poweroff (25/25 assertions, commit 57a6400).
+- Revisit if: Arch systemd-unit assumptions become too coupled to systemd internals; Void remains the fallback minimal rootfs.
+
+## D-023: Native unit namespace `/etc/runix/system` first, systemd directories read-only fallback, no sync daemon
+- Date: 2026-12-25
+- Chose: `DEFAULT_UNIT_DIRS` = `/etc/runix/system`, `/run/runix/system`, `/usr/lib/runix/system`, then `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system` (highest priority first). Enablement stays explicit via `/etc/runix/enabled/` symlinks. Added `runixctl cat <unit>` (shows resolved base + drop-ins with source path header) and `runixctl override <unit>` (copies the resolved unit file into the first/native unit dir so admins can edit a local copy). Symlinks to `/dev/null` in a higher-priority dir mask the unit. No background sync agent/daemon.
+- Over: A helper daemon syncing `/etc/systemd/system` into `/etc/runix`, only mirroring systemd directory names (no runix identity), or auto-copying all package units into a single directory.
+- Because: Package managers install units naturally (`/usr/lib/systemd/system`), admins override in `/etc/runix/system` (native) or `/etc/systemd/system` (compat), runix keeps an unmistakable footprint, and there is no duplicated state or race with package management. The systemd unit file is only a front-end input format: the init/supervisor/event loop/cgroup/log/notify/control implementation is runix's own, so this is not a wrapper around systemd.
+- Revisit if: `.wants` directory compatibility or a package-manager hook is needed.
+
+## D-024: Arch desktop Phase 1 architecture (Wayland + seatd, unprivileged user, no logind/dbus in runix PID 1)
+- Date: 2026-12-25
+- Chose: Build Arch desktop images from the official cloud image rootfs (extracted with guestfish) in a user-namespace chroot. Packages: niri (26.04), sway (1.12), swaybg, foot, foot-terminfo, ttf-dejavu, mesa (26.3.3), seatd (0.9.3), grim. Unprivileged user `arch` (uid 1000) in groups `wheel,video,input,render,seat`. Units in `/etc/runix/system/`: `user-runtime-dir.service` creates `/run/user/1000` owned 1000:1000 mode 0700; `dbus-broker.service` runs `dbus-broker-launch --scope system --audit` via `systemd-socket-activate -l /run/dbus/system_bus_socket` under `umask 000`; `seatd.service` runs `seatd -g wheel`; `drm.service` modprobes `virtio_gpu`; `drm-perms.service` chmods `/dev/dri/*` and `/dev/input/event*` 0666 (no udev yet); `control-socket-perms.service` sets `/run/runix/control.sock` to root:wheel 0660 so the arch user can use `runixctl`; `sway.service`/`niri.service` run as User=arch Group=arch with XDG_RUNTIME_DIR=/run/user/1000 and LIBSEAT_BACKEND=seatd/SEATD_SOCK=/run/seatd.sock.
+- Over: Putting logind/D-Bus session management in runix PID 1; running the compositor as root.
+- Because: Keeps PID 1 strictly Unix-philosophy and minimal; seatd grants the seat to an unprivileged compositor; creates the runtime dir that logind normally provides; dbus-broker system bus can run supervised without systemd.
+- Verification: `COMPOSITOR=sway ./scripts/virsh-arch-wm-test.sh` -> 28/28 PASS, screenshot `target/runix-arch-wm.png` via `virsh screenshot` + OCR finding RUNIX_WM_OK; `COMPOSITOR=niri ./scripts/virsh-arch-wm-test.sh` -> 28/28 PASS, screenshot `target/runix-arch-niri.png` decoded from in-guest `grim` because QEMU screendump cannot read virgl scanouts.
+- Revisit if: udev/logind/elogind integration is added for XFCE (Phase 2).
+
+## D-025: XFCE/X11 Phase 2 uses Artix elogind, systemd-journald for dbus-broker, and runixctl power actions
+- Date: 2026-12-25
+- Chose: Install Artix `elogind-257.16` + `libelogind-257.16` (glibc, binary compatible) and extract them into the Arch rootfs; rewrite PAM `pam_systemd.so` -> `pam_elogind.so` and drop `pam_systemd_home.so`; supervise `journald.service` (systemd-journald), `dbus-broker.service` (Type=notify wrapper around `systemd-socket-activate` + `dbus-broker-launch`, chmod socket 0666 then `systemd-notify --ready`), `elogind.service` (Type=notify), `polkit.service` (Type=simple, User=polkitd, Group=polkitd), `xorg.service` (root Xorg :0 -ac -keeptty vt1, 2D virtio-gpu modesetting + `LIBGL_ALWAYS_SOFTWARE=1`), `xfce.service` (User=arch Group=arch, `dbus-run-session -- startxfce4`). Added `Request::PowerOff`/`Request::Reboot` (wire `POWEROFF`/`REBOOT`), `runixctl poweroff|reboot`, `Supervisor::requested_action` consumed by the event loop, and shutdown logs `control requested shutdown (PowerOff|Reboot)`.
+- Over: Starting polkit as root (exits 1; Arch unit runs User=polkitd), `Type=notify` for polkitd (READY not observed; Type=simple keeps it running), running D-Bus socket with 0644 (clients get EACCES), starting dbus-broker-launch without journald (fatal `launcher_open_journal` error), or running Xorg as root without `-keeptty/-logfile`.
+- Because: Keeps D-Bus/logind out of runix PID 1 while providing `org.freedesktop.login1` via elogind on the system bus and a working unprivileged XFCE desktop; `runixctl poweroff/reboot` gives the desktop a clean runix-managed shutdown path.
+- Verification: `COMPOSITOR=xfce ./scripts/virsh-arch-wm-test.sh` -> 29/29 PASS twice; screenshot `target/runix-arch-xfce.png` shows XFCE desktop + panel + foot with RUNIX_WM_OK and runixctl status (journald, dbus-broker, elogind, polkit, sshd, xorg, xfce running). Rust suite: 152 tests.
+- Remaining: actual PAM login session (getty/login + pam_elogind) not yet tested; Xorg still runs as root while XFCE runs as arch; pm-is-supported warning (pm-utils gone); see issues.
+
+## D-026: Interactive Arch VM uses custom getty, dhcpcd and test-only passwords; no .socket implementation yet
+- Date: 2026-12-25
+- Chose: Add `scripts/arch/getty-tty1.service` running `agetty --noreset --noclear tty1 linux` directly (Arch's `getty@.service` relies on systemd `StandardInput=tty`/`TTYPath`, unsupported in runix), a `network.service` running `dhcpcd -B -4 -q eth0` after loading `virtio_net` (modules `virtio_net`, `net_failover`, `failover` copied from host), and test passwords `root:runix` / `arch:runix` (override with `TEST_PASSWORD`). Add `scripts/virsh-arch-interactive-test.sh` which verifies `/run/user/1000` mode 0700, DHCP `10.0.2.15`, `pacman -Sy`, installing `sl`, and `runixctl poweroff` in the VM. `dbus-broker` wrapper clears `NOTIFY_SOCKET` for `systemd-socket-activate` and sends `READY=1` only after chmod 0666.
+- Over: Implementing systemd `.socket` units in runix now; relying on `systemd-socket-activate`'s early READY signal (caused a polkit restart race); using Arch's `getty@.service` without `StandardInput=tty`/`TTYPath`.
+- Because: The user wants to log in to the Arch VM in virt-manager, install packages and test interactively; runix stays minimal (no D-Bus/logind, no async runtime, static musl ~717K) while the guest runs normal distro services.
+- Verification: `./scripts/virsh-arch-interactive-test.sh` -> 31/31 PASS; login prompt screenshot `target/runix-arch-login.png`; live domain `runix-arch-live` running.
+- Revisit if: `.socket` support is implemented in runix (replace wrapper), or udev replaces the chmod workaround.
+
+## D-027: Defer `.socket` unit activation; niri + DMS uses a session D-Bus instead
+- Date: 2026-12-25
+- Chose: Do not implement systemd `.socket` activation in runix now. Keep the guest-only workarounds (`systemd-socket-activate` + `systemd-journald` for `dbus-broker`, or optionally `dbus-daemon --system --nofork --nopidfile` to avoid systemd helpers). Focus next on a niri + DankMaterialShell (DMS) user session on Arch: launch niri under `dbus-run-session` and start PipeWire/WirePlumber, xdg-desktop-portal backends, a polkit agent and DMS from niri `spawn-at-startup` or a session script. If `.socket` is added later, scope it to a minimal subset (`ListenStream=`, `ListenDatagram=`, `Accept=no`, `Service=`, `SocketMode=`) with parser, fd passing (`LISTEN_FDS`/`LISTEN_PID`), supervisor lifecycle and host+VM tests.
+- Over: Implementing full systemd `.socket` unit support now (new unit type and directives, fd protocol, accept loops, service/socket lifecycle, shutdown ordering).
+- Because: Socket activation predates systemd (inetd/launchd) and would be a compatibility input format, not a systemd dependency; but niri + DMS needs a session D-Bus and user daemons, not PID 1 socket units. Keep runix PID 1 minimal: static musl (~717K), single-threaded epoll loop, no D-Bus/logind/async runtime.
+- Revisit if: we need to run package-provided `*.socket` units (e.g. `dbus.socket`, `systemd-udevd` sockets) without wrappers, or want to remove `systemd-socket-activate`/`systemd-journald` from the guest.
+
+## D-028: Arch guests remain glibc; runix's static musl build is independent of the rootfs libc
+- Date: 2026-12-25
+- Chose: Keep the Void/Arch guest rootfs glibc so all distro packages (Mesa, niri, XFCE, pacman, etc.) run normally; keep `runix` and `runixctl` as static `x86_64-unknown-linux-musl` binaries (`scripts/build-musl.sh`).
+- Over: Trying to run a musl userspace or linking runix dynamically against the guest libc.
+- Because: PID 1 must work in any rootfs/initramfs without a dynamic loader; glibc guest userspace gives full app compatibility. Caveat: static musl `getpwnam`/`getgrnam` only reads local files, not glibc NSS modules (SSSD/LDAP).
+- Revisit if: a system requires non-local user databases for `User=` resolution.

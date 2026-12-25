@@ -1,0 +1,8 @@
+[Unit]
+Description=Grant DRM and input device access for the unprivileged WM demo
+After=drm.service
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/bin/sh -c 'ls -l /dev/dri /dev/input 2>/dev/null; chmod 0666 /dev/dri/card0 /dev/dri/renderD128 2>/dev/null; chmod 0666 /dev/input/event* 2>/dev/null; true'

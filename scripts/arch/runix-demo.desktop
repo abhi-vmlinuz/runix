@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=runix demo
+Exec=/usr/bin/xfce4-terminal --title="runix on Arch" -x /usr/local/bin/runix-wm-demo
+OnlyShowIn=XFCE;

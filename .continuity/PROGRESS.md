@@ -3,39 +3,51 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-Milestone 7 (supervisor hardening: PID 1 never-exit, non-blocking control connections, async ExecStartPre/ExecStop, TimeoutStartSec/TimeoutStopSec, dependency-aware activation) is complete and committed in 337563e. 148 Rust tests pass, clippy clean, static musl build ok, Tier 2 initramfs VM 21/21, Tier 3 Void rootfs VM 28/28, sway WM VM 19/19, niri WM VM 20/20. Zero leftover runix processes/cgroups/temp dirs after a passing test run.
+Interactive Arch VM is working (hostname now `runix-arch`, login prompt verified; latest commit 43f68a9). PR #2 contains the complete Arch desktop/interactive work and is being merged at the user's request. Continuity refreshed after the architecture discussion (D-027, D-028). Decision: defer `.socket` unit activation for now; niri + DMS needs a session D-Bus and user daemons, not PID 1 socket units. Arch guests remain glibc with static-musl runix. `scripts/virsh-arch-interactive-test.sh` passes 31/31 assertions: tty1 getty login, `/run/user/1000` mode 0700, DHCP lease 10.0.2.15 via `dhcpcd`, `pacman -Sy`, installing `sl`, `runixctl poweroff` and clean PowerOff. Persistent domain `runix-arch-live` is running for use in virt-manager (login root/runix or arch/runix). Rust suite: 152 tests pass; clippy clean; static musl binaries; Tier 2 initramfs 21/21; Void Tier 3 28/28; Arch cloud 25/25; Arch sway 28/28; Arch niri 28/28; Arch XFCE 29/29; interactive Arch 31/31.
 
 ## Current task
-- Goal: none in flight; Milestone 7 complete.
-- In scope (files/dirs): none (awaiting next user request).
+- Goal: none in flight; continuity updated after design discussion about `.socket` and niri+DMS.
+- In scope (files/dirs): none.
 - Out of scope: none.
 - Done when: n/a.
 - Status: complete.
 
 ## Last session
 - Done:
-  - Implemented Milestone 7: `exit_or_park_in_pid1` in main.rs; non-blocking `ControlConnections` with deadlines and length caps; async hooks with captured logs; `TimeoutStartSec=`/`TimeoutStopSec=` parser + supervisor enforcement; dependency-aware activation with `Requires=` failure propagation.
-  - Added tests: core `timeout_directives`; supervisor `dependency_activation_waits_for_predecessors_and_propagates_requires_failure`, `async_pre_hook_does_not_block_other_services`, `start_timeout_kills_notify_service_that_never_signals_ready`, `timeout_stop_sec_overrides_cli_grace`; control `stalled_and_oversized_control_clients_do_not_block_other_requests`; control deadline unit tests.
-  - Verified all VM tests with new binaries (rebuilt rootfs images and initramfs).
-  - Wrote docs/milestone7.tex + docs/milestone7.pdf.
+  - Added `runixctl poweroff`/`reboot` protocol and CLI (committed in a87b500 earlier in this branch).
+  - Added Arch interactive image mode (`WM_COMPOSITOR=interactive`): `getty-tty1.service`, `network.service` (dhcpcd), virtio_net/net_failover/failover modules, test passwords, interactive boot test.
+  - Fixed dbus-broker wrapper READY ordering (`NOTIFY_SOCKET=` cleared for systemd-socket-activate; wrapper sends READY after chmod 0666) to eliminate polkit restart race.
+  - Verified interactive VM: 31/31 assertions, login screenshot `target/runix-arch-login.png`; live domain `runix-arch-live` running.
+  - Wrote docs/milestone11.tex/pdf.
 - Half-finished (files touched, what's missing): none.
 
 ## Next up
-1. Phase C (usable OS): getty/login on serial console, normal user session, networking (dhcpcd/udhcpc), unprivileged niri/sway via seatd groups, `runixctl poweroff`/`reboot`, and testing on a real small partition.
-2. Address open `.continuity/ISSUES.md` items: I-001 (forking exit approximation), I-002 (drop-in line numbers), I-003 (.socket/.timer), I-004 (getty/login), I-007 (MAINPID mismatch), I-008 (control START doesn't start required deps), I-009 (hardening directives), I-011 (nginx reload/restart in VM), I-012 (reproducible rootfs snapshot), I-024 (unprivileged compositor), I-025 (capture script sleep/socket name), I-026 (QEMU virtio-gpu-gl screendump), I-032 (PID 1 parks instead of emergency reboot).
+1. Build a niri + DankMaterialShell (DMS) session test on Arch: `dbus-run-session` around niri, spawn PipeWire/WirePlumber/portals/polkit agent/DMS (I-053).
+2. Verify real PAM login session + unprivileged `startxfce4`/Xorg (I-052), then optional lightdm/display manager.
+3. `.socket` activation is deferred (D-027); if needed, implement minimal systemd-compatible subset later (I-003/I-044) or switch guest dbus to `dbus-daemon --system --nofork --nopidfile`.
+4. Address remaining open issues: I-001, I-002, I-003, I-004, I-007, I-008, I-009, I-011, I-012, I-024, I-025, I-026, I-032, I-034, I-035, I-036, I-037, I-038, I-042, I-043, I-044, I-045, I-046, I-047, I-048, I-049, I-051, I-052.
+4. Merge PR #2 after user reviews.
 
 ## Open questions / blockers
-- None blocking.
+- None blocking. Interactive VM uses `(none)` hostname (I-051) and test-only passwords `runix`.
 
 ## Noticed, not touched
-- Test hygiene: a panicking control integration test can leave a `runix` child alive; manually cleaned after observing 3 leaked processes from failed runs. Running tests cleanly leaves none.
+- QEMU user networking gives DHCP 10.0.2.15/24 and DNS 10.0.2.3; verified in guest.
+- Sway/niri/XFCE desktop images still use root-started Xorg for XFCE and root-run compositor units; interactive image has login.
+- `.socket` support deferred (D-027); DMS+niri session uses `dbus-run-session`, not PID 1 socket units.
 
 ## Don't redo
-- Do not use `rustix::process::set_child_subreaper(None)` (clears the flag); use `libc::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)`.
+- Do not add a background sync agent between systemd and runix directories (D-023).
+- Do not put D-Bus/logind into runix PID 1 (D-024/D-025).
+- Do not use `rustix::process::set_child_subreaper(None)` (clears flag); use `libc::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)`.
 - Do not use `[ -s ]` on cgroupfs/procfs virtual files; read content instead.
 - Do not put `<serial>` outside `<devices>` in libvirt XML.
-- Void `socat` has no `UNIX-DGRAM`; use `UNIX-SENDTO` (and `-u` for one-way send).
-- Do not assert on `mode Pid1` in serial logs; kernel printk can split it. Log lines are now single-write, but keep assertions on stable substrings.
 - Do not boot a test VM directly from a base qcow2 that a live domain uses; create an overlay.
-- Niri requires hardware EGL (virgl); it skips software EGL. Sway works with `WLR_RENDERER=pixman` on 2D virtio-gpu.
-- `$NOTIFY_SOCKET` in ExecStart is expanded by the unit parser at parse time; use `$$NOTIFY_SOCKET` for shell runtime expansion.
+- Niri requires hardware EGL (virgl); sway works with `WLR_RENDERER=pixman` on 2D virtio-gpu.
+- guestfish: one command per line, no `;` chaining; use `stat`, not `ls -l`.
+- Arch `sshd.service` is `Type=notify-reload` and requires `sshdgenkeys.service` for host keys.
+- pacman in user-namespace chroot: comment `DownloadUser = alpm`, `CheckSpace`, set `SigLevel = Never` (test image only).
+- `dbus-broker-launch` needs journald socket and inherited listener; systemd-socket-activate sends READY too early, wrapper clears NOTIFY_SOCKET for it and sends READY after chmod 0666.
+- Xorg needs `-keeptty -logfile /dev/stderr` when supervised without a tty; `/tmp/.X11-unix` and `/tmp/.ICE-unix` must be 1777.
+- `$NOTIFY_SOCKET` in ExecStart is expanded by the parser at parse time; use `$$NOTIFY_SOCKET` for shell runtime expansion.
+- Boot test must be opt-in (`runix.boot_test=1`) so the same image can be used live; tests use overlays.

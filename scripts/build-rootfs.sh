@@ -133,14 +133,14 @@ for d in client_body proxy fastcgi uwsgi scgi; do
 done
 
 echo "== installing runix, runixctl, units, drop-ins and boot test"
-mkdir -p "$ROOTFS_DIR/etc/runix/units" "$ROOTFS_DIR/etc/runix/enabled"
+mkdir -p "$ROOTFS_DIR/etc/runix/system" "$ROOTFS_DIR/etc/runix/enabled"
 install -m 0755 "$RUNIX_BIN" "$ROOTFS_DIR/sbin/runix"
 install -m 0755 "$RUNIXCTL_BIN" "$ROOTFS_DIR/bin/runixctl"
-install -m 0644 "$ROOT_DIR/units/nginx.service" "$ROOTFS_DIR/etc/runix/units/nginx.service"
-install -m 0644 "$ROOT_DIR/units/sshd.service" "$ROOTFS_DIR/etc/runix/units/sshd.service"
-install -m 0644 "$ROOT_DIR/units/chronyd.service" "$ROOTFS_DIR/etc/runix/units/chronyd.service"
+install -m 0644 "$ROOT_DIR/units/nginx.service" "$ROOTFS_DIR/etc/runix/system/nginx.service"
+install -m 0644 "$ROOT_DIR/units/sshd.service" "$ROOTFS_DIR/etc/runix/system/sshd.service"
+install -m 0644 "$ROOT_DIR/units/chronyd.service" "$ROOTFS_DIR/etc/runix/system/chronyd.service"
 
-cat > "$ROOTFS_DIR/etc/runix/units/notify-demo.service" <<'EOF'
+cat > "$ROOTFS_DIR/etc/runix/system/notify-demo.service" <<'EOF'
 [Unit]
 Description=sd_notify demo service using socat
 
@@ -150,7 +150,7 @@ Restart=no
 ExecStart=/bin/sh -c '{ echo READY=1; echo "STATUS=rootfs notify demo ready"; } | socat -u - UNIX-SENDTO:$$NOTIFY_SOCKET; exec sleep 300'
 EOF
 
-cat > "$ROOTFS_DIR/etc/runix/units/oneshot.service" <<'EOF'
+cat > "$ROOTFS_DIR/etc/runix/system/oneshot.service" <<'EOF'
 [Unit]
 Description=Rootfs oneshot marker
 
@@ -161,14 +161,14 @@ ExecStart=/bin/sh -c 'echo rootfs-oneshot-ran; echo ROOTFS_ONESHOT_OK > /run/one
 EOF
 
 # /run is a fresh tmpfs in the guest, so create runtime directories via drop-ins.
-mkdir -p "$ROOTFS_DIR/etc/runix/units/sshd.service.d"
-cat > "$ROOTFS_DIR/etc/runix/units/sshd.service.d/10-runix-rootfs.conf" <<'EOF'
+mkdir -p "$ROOTFS_DIR/etc/runix/system/sshd.service.d"
+cat > "$ROOTFS_DIR/etc/runix/system/sshd.service.d/10-runix-rootfs.conf" <<'EOF'
 [Service]
 ExecStartPre=/bin/mkdir -p /run/sshd
 EOF
 
-mkdir -p "$ROOTFS_DIR/etc/runix/units/chronyd.service.d"
-cat > "$ROOTFS_DIR/etc/runix/units/chronyd.service.d/10-runix-rootfs.conf" <<'EOF'
+mkdir -p "$ROOTFS_DIR/etc/runix/system/chronyd.service.d"
+cat > "$ROOTFS_DIR/etc/runix/system/chronyd.service.d/10-runix-rootfs.conf" <<'EOF'
 [Service]
 ExecStartPre=/bin/mkdir -p /run/chrony
 EOF
@@ -180,26 +180,26 @@ install -m 0755 "$ROOT_DIR/scripts/runix-wm-demo.sh" "$ROOTFS_DIR/usr/local/bin/
 install -m 0755 "$ROOT_DIR/scripts/runix-niri-capture.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-capture"
 install -m 0644 "$ROOT_DIR/scripts/niri-config.kdl" "$ROOTFS_DIR/etc/niri/config.kdl"
 install -m 0644 "$ROOT_DIR/scripts/sway-config" "$ROOTFS_DIR/etc/runix/sway/config"
-install -m 0644 "$ROOT_DIR/units/seatd.service" "$ROOTFS_DIR/etc/runix/units/seatd.service"
-install -m 0644 "$ROOT_DIR/units/drm.service" "$ROOTFS_DIR/etc/runix/units/drm.service"
-install -m 0644 "$ROOT_DIR/units/niri.service" "$ROOTFS_DIR/etc/runix/units/niri.service"
-install -m 0644 "$ROOT_DIR/units/sway.service" "$ROOTFS_DIR/etc/runix/units/sway.service"
-install -m 0644 "$ROOT_DIR/units/niri-capture.service" "$ROOTFS_DIR/etc/runix/units/niri-capture.service"
+install -m 0644 "$ROOT_DIR/units/seatd.service" "$ROOTFS_DIR/etc/runix/system/seatd.service"
+install -m 0644 "$ROOT_DIR/units/drm.service" "$ROOTFS_DIR/etc/runix/system/drm.service"
+install -m 0644 "$ROOT_DIR/units/niri.service" "$ROOTFS_DIR/etc/runix/system/niri.service"
+install -m 0644 "$ROOT_DIR/units/sway.service" "$ROOTFS_DIR/etc/runix/system/sway.service"
+install -m 0644 "$ROOT_DIR/units/niri-capture.service" "$ROOTFS_DIR/etc/runix/system/niri-capture.service"
 
 if [ "$ENABLE_WM" = "1" ]; then
     echo "== enabling WM units (seatd, drm, ${WM_COMPOSITOR})"
     for unit in seatd.service drm.service "${WM_COMPOSITOR}.service"; do
-        ln -sfn "/etc/runix/units/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
+        ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
     if [ "$WM_COMPOSITOR" = "niri" ]; then
-        ln -sfn "/etc/runix/units/niri-capture.service" "$ROOTFS_DIR/etc/runix/enabled/niri-capture.service"
+        ln -sfn "/etc/runix/system/niri-capture.service" "$ROOTFS_DIR/etc/runix/enabled/niri-capture.service"
     fi
 fi
 
 install -m 0755 "$ROOT_DIR/scripts/rootfs-boot-test.sh" "$ROOTFS_DIR/etc/runix/boot-test.sh"
 
 for unit in nginx.service sshd.service chronyd.service notify-demo.service oneshot.service; do
-    ln -sfn "/etc/runix/units/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
+    ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
 done
 
 echo "== creating ext4 image ($IMAGE_SIZE)"

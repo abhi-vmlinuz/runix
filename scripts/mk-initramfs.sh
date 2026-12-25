@@ -33,14 +33,14 @@ fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/runix-initramfs.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
-mkdir -p "$WORK"/{bin,dev,proc,sys,run,tmp,root,etc/runix/units}
+mkdir -p "$WORK"/{bin,dev,proc,sys,run,tmp,root,etc/runix/system}
 chmod 1777 "$WORK/tmp"
 
 install -m 0755 "$RUNIX_BIN" "$WORK/init"
 install -m 0755 "$BUSYBOX" "$WORK/bin/busybox"
 install -m 0755 "$RUNIXCTL_BIN" "$WORK/bin/runixctl"
 install -m 0755 "$BOOT_TEST" "$WORK/etc/runix/boot-test.sh"
-install -m 0644 "$ROOT_DIR/units/boot-demo.service" "$WORK/etc/runix/units/boot-demo.service"
+install -m 0644 "$ROOT_DIR/units/boot-demo.service" "$WORK/etc/runix/system/boot-demo.service"
 
 for applet in sh grep sleep cat ls mount umount poweroff reboot; do
     ln -sf busybox "$WORK/bin/$applet"

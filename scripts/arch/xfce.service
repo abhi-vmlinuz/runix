@@ -1,0 +1,17 @@
+[Unit]
+Description=XFCE desktop session as the unprivileged arch user
+After=xorg.service elogind.service user-runtime-dir.service dbus-broker.service
+Requires=xorg.service user-runtime-dir.service
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=1000ms
+User=arch
+Group=arch
+Environment=HOME=/home/arch
+Environment=DISPLAY=:0
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=XDG_SESSION_TYPE=x11
+Environment=LANG=C.UTF-8
+ExecStart=/usr/bin/dbus-run-session -- /usr/bin/startxfce4

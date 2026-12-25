@@ -1,0 +1,10 @@
+[Unit]
+Description=User and session manager (elogind)
+After=dbus-broker.service
+Requires=dbus-broker.service
+
+[Service]
+Type=notify
+Restart=always
+RestartSec=200ms
+ExecStart=/usr/lib/elogind/elogind

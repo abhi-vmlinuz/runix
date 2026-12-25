@@ -144,6 +144,13 @@ impl Service {
     }
 }
 
+/// System power action requested through the control socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedAction {
+    PowerOff,
+    Reboot,
+}
+
 /// The supervisor owns one `Service` per loaded unit.
 pub struct Supervisor {
     services: BTreeMap<String, Service>,
@@ -153,6 +160,8 @@ pub struct Supervisor {
     predecessors: BTreeMap<String, Vec<String>>,
     /// Units queued to start, awaiting dependencies.
     pending_starts: BTreeSet<String>,
+    /// Power action requested via `runixctl`, consumed by the event loop.
+    requested_action: Option<RequestedAction>,
     cgroups: Option<CgroupManager>,
     loader: UnitLoader,
     enabled_dir: PathBuf,
@@ -203,10 +212,16 @@ impl Supervisor {
             order,
             predecessors,
             pending_starts: BTreeSet::new(),
+            requested_action: None,
             cgroups,
             loader,
             enabled_dir,
         })
+    }
+
+    /// Take a pending power action requested via the control socket.
+    pub fn take_requested_action(&mut self) -> Option<RequestedAction> {
+        self.requested_action.take()
     }
 
     /// Earliest pending deadline (restart, start timeout, stop timeout).
@@ -552,6 +567,56 @@ impl Supervisor {
                         Response::Ok(vec![format!("{name}: already disabled")])
                     }
                     Err(err) => Response::Err(format!("cannot disable {name}: {err}")),
+                }
+            }
+            Request::Cat(unit) => {
+                let name = runix_core::units::normalize_unit_name(unit);
+                match self.loader.read_unit_text(&name) {
+                    Ok((path, text)) => {
+                        let mut lines = vec![format!("# {}", path.display())];
+                        lines.extend(text.lines().map(str::to_string));
+                        Response::Ok(lines)
+                    }
+                    Err(err) => Response::Err(format!("cannot read {name}: {err}")),
+                }
+            }
+            Request::PowerOff => {
+                self.requested_action = Some(RequestedAction::PowerOff);
+                Response::Ok(vec!["poweroff requested".to_string()])
+            }
+            Request::Reboot => {
+                self.requested_action = Some(RequestedAction::Reboot);
+                Response::Ok(vec!["reboot requested".to_string()])
+            }
+            Request::Override(unit) => {
+                let name = runix_core::units::normalize_unit_name(unit);
+                let Some(override_dir) = self.loader.dirs().first().cloned() else {
+                    return Response::Err("no unit directories configured".to_string());
+                };
+                let dest = override_dir.join(&name);
+                let source = match self.loader.find_unit_file(&name) {
+                    Some(path) => path,
+                    None => return Response::Err(format!("unit not found: {name}")),
+                };
+                if source == dest {
+                    return Response::Err(format!(
+                        "{name} is already overridden at {}",
+                        dest.display()
+                    ));
+                }
+                if let Err(err) = std::fs::create_dir_all(&override_dir) {
+                    return Response::Err(format!(
+                        "cannot create {}: {err}",
+                        override_dir.display()
+                    ));
+                }
+                match std::fs::copy(&source, &dest) {
+                    Ok(_) => Response::Ok(vec![format!(
+                        "overridden {name}: {} -> {}",
+                        source.display(),
+                        dest.display()
+                    )]),
+                    Err(err) => Response::Err(format!("cannot override {name}: {err}")),
                 }
             }
         }

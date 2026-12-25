@@ -43,6 +43,40 @@ Conventions:
 
 - [ ] **I-032 (2026-12-25)**: PID 1 parks forever on a fatal startup error (`exit_or_park_in_pid1`) instead of attempting a controlled emergency reboot/poweroff; the VM would hang instead of rebooting. Evidence: `crates/runix/src/main.rs::exit_or_park_in_pid1`. Fix idea: on PID 1 fatal error, try `sync()` + `reboot(Restart|PowerOff)` before parking.
 
+- [ ] **I-034 (2026-12-25)**: `Wants=` dependencies are not auto-started. Arch's `sshd.service` has `Wants=sshdgenkeys.service`; the Arch test worked only because `sshdgenkeys.service` was also placed in `/etc/runix/units/` and loaded by `load_all`. In enabled-dir mode you must enable both manually. Evidence: `crates/runix-core/src/units/mod.rs` `UnitSection.wants` and `crates/runix/src/supervisor.rs::advance_starts` only checks `Requires=` and ordering predecessors. Fix idea: enqueue `Wants=` targets (when loaded) before starting the unit, ignoring their failures.
+
+- [ ] **I-035 (2026-12-25)**: `systemd-notify` sends `BARRIER=1` in addition to `READY=1`/`STATUS=`; runix logs it as `notify BARRIER=1` and ignores it (harmless, but noisy). Evidence: Arch test serial log. Fix idea: recognize `BARRIER` silently.
+
+- [ ] **I-036 (2026-12-25)**: The Arch cloud-image test still runs all services as root; no getty/login, no unprivileged user session, no network, and only 4 units are loaded (not the full systemd catalog). Evidence: `scripts/virsh-arch-test.sh` units and `arch-boot-test.sh`. Fix idea: add getty/login, systemd-networkd/dhcpcd, udev, dbus, and an unprivileged Hyprland/niri/sway session.
+
+- [ ] **I-037 (2026-12-25)**: `runix` does not read systemd's `<target>.wants/` / `<target>.requires/` symlink directories or `default.target`; enablement is only `/etc/runix/enabled/`. Evidence: `crates/runix-core/src/units/loader.rs::dropin_files`/`load_units` and `crates/runix/src/supervisor.rs::load_units` only inspect the enabled dir. Fix idea: when the enabled dir is empty (or as an option), enumerate `*.wants/*.service` under the systemd unit dirs for a default target.
+
+- [ ] **I-038 (2026-12-25)**: `runixctl override <unit>` copies only the resolved base unit file into `/etc/runix/system/<unit>.service`; drop-in files (`<unit>.d/*.conf`) stay in their original directories. Evidence: `Supervisor::handle_request` `Request::Override` uses `std::fs::copy(&source, &dest)`. Fix idea: document this clearly or offer copying merged text.
+
+- [x] **I-039 (fixed 2026-12-25 in a87b500)**: XFCE/desktop environment on Arch is not tested yet. Fixed: XFCE 4.20 desktop runs on Arch with runix as PID 1 (Xorg modesetting + software glamor, XFCE as unprivileged `arch`), Artix elogind + libelogind installed, `pam_elogind.so` wired into `/etc/pam.d`, `dbus-broker`, `journald`, `elogind`, `polkit` supervised; `runixctl poweroff`/`reboot` added. `COMPOSITOR=xfce ./scripts/virsh-arch-wm-test.sh` passes 29/29 with a `virsh screenshot` showing the XFCE desktop and terminal with `RUNIX_WM_OK` + `runixctl status`.
+
+- [ ] **I-042 (2026-12-25)**: Arch desktop image has no udev/eudev running; `drm-perms.service` chmods `/dev/dri/card0`, `/dev/dri/renderD128` and `/dev/input/event*` to 0666 as a test workaround. Evidence: `scripts/arch/drm-perms.service`. Fix idea: run `systemd-udevd` or an equivalent device manager with proper rules.
+
+- [ ] **I-043 (2026-12-25)**: Arch desktop image has no getty/login; the compositor is started directly by runix as `User=arch` and `/run/user/1000` is created by a oneshot unit rather than PAM/logind. Evidence: `scripts/arch/user-runtime-dir.service`, `scripts/arch/sway.service`, `scripts/arch/niri.service`. Fix idea: Phase 2 XFCE/login stack (getty + elogind/PAM + `pam_elogind.so`).
+
+- [ ] **I-044 (2026-12-25)**: `dbus-broker-launch` requires an inherited listening socket (systemd `.socket` activation); the desktop image wraps it in `systemd-socket-activate` because runix has no `.socket` support yet. Evidence: `scripts/arch/dbus-broker.service`, log `No listener socket inherited` without the wrapper. Fix idea: implement `.socket` units or start dbus-daemon instead.
+
+- [ ] **I-045 (2026-12-25)**: The Arch desktop build chroot disables pacman signature checking (`SigLevel = Never`) and download sandbox (`DownloadUser = alpm` commented) and `CheckSpace` because of user-namespace/chroot constraints. Evidence: `scripts/build-arch-desktop.sh` pacman.conf edits. Test image only; not signature-verified packages.
+
+- [ ] **I-046 (2026-12-25)**: `scripts/arch/runix-niri-capture.sh` assumes `WAYLAND_DISPLAY=wayland-1` and sleeps 5s before `grim`; a slower niri start or different socket name would break niri capture (same class as I-025 for Void).
+
+- [ ] **I-047 (2026-12-25)**: XFCE runs as unprivileged `arch`, but Xorg itself is started as root by `xorg.service`, and there is no getty/login session through PAM yet; `polkit-gnome` logs `Unable to determine the session we are in: No session for pid ...`. `pam_elogind.so` is installed and configured in `/etc/pam.d`, and `org.freedesktop.login1` is owned by elogind on the system bus (`loginctl list-seats` shows seat0). Evidence: `scripts/arch/xorg.service`, `scripts/arch/xfce.service`, `scripts/arch/session-check.service`. Fix idea: add getty/agetty autologin (or lightdm) and let pam_elogind register a real session, then run `startx`/`Xorg` as the archived user.
+
+- [ ] **I-048 (2026-12-25)**: `xfce4-session` logs `Failed to execute child process "/usr/bin/pm-is-supported"` because `pm-utils` is gone from Arch. Harmless warning; could be silenced by providing a compatible script or a newer package if one exists.
+
+- [ ] **I-049 (2026-12-25)**: `dbus-broker` in the Arch images is run via a wrapper around `systemd-socket-activate` (because runix has no `.socket` units) plus `systemd-journald` as a supervised service; both are workarounds until `.socket` activation exists.
+
+- [x] **I-051 (fixed 2026-12-25 in 43f68a9)**: Arch images had no `/etc/hostname`, so the getty login prompt showed `(none) login:`. Fixed: `build-arch-desktop.sh` writes `/etc/hostname` and `getty-tty1.service` sets `/proc/sys/kernel/hostname` to `runix-arch` before agetty; verified prompt `runix-arch login:` in `target/runix-arch-login.png`.
+
+- [ ] **I-052 (2026-12-25)**: The automated XFCE test runs Xorg as root (`xorg.service`) and only XFCE as the unprivileged `arch` user; starting Xorg unprivileged from a real PAM login session (`pam_elogind` + `startxfce4`/`startx`) is not verified yet, though the interactive image now provides getty/login and `Xorg.wrap` is setuid. Evidence: `scripts/arch/xfce.service`, `scripts/arch/xorg.service`, `scripts/virsh-arch-interactive-test.sh`.
+
+- [ ] **I-053 (2026-12-25)**: niri + DankMaterialShell (DMS) session on Arch is not yet tested. DMS needs a session D-Bus (`dbus-run-session`), PipeWire/WirePlumber, xdg-desktop-portal backends and a polkit agent; `quickshell 0.3.2` is in Arch `extra`, DMS itself is not in official repos (AUR). Evidence: Arch package API queries; `scripts/virsh-arch-wm-test.sh` tests bare niri/sway/XFCE, not DMS. Fix idea: add a niri+DMS image mode or session startup script, wrap niri in `dbus-run-session`, and verify via in-guest `grim` capture.
+
 ## Fixed
 
 - [x] **I-013 (fixed 2026-12-25 in 99dfc63)**: Services inherited the runix process environment instead of a clean one. Evidence: M3 review; `ChildTable::spawn` used `cmd.envs(...)` without `env_clear()`. Fixed with `env_clear()` + `DEFAULT_SERVICE_PATH` + unit env.
@@ -75,3 +109,10 @@ Conventions:
 
 - [x] **I-030 (fixed 2026-12-25 in 337563e)**: Units started in graph order without waiting for `After=` predecessors to finish activating or propagating `Requires=` failures. Fixed with `pending_starts`, `predecessors`, `activation_blocks`, and `advance_starts`; tests `dependency_activation_waits_for_predecessors_and_propagates_requires_failure`, `async_pre_hook_does_not_block_other_services`, `start_timeout_kills_notify_service_that_never_signals_ready`, `timeout_stop_sec_overrides_cli_grace`, and `stalled_and_oversized_control_clients_do_not_block_other_requests` were added.
 
+- [x] **I-033 (fixed 2026-12-25 in 57a6400)**: No systemd-native distro had been booted with runix. Fixed: official Arch Linux cloud image boots with `init=/sbin/runix`, running Arch's own `sshdgenkeys.service` then `sshd.service` (Type=notify-reload mapped to Notify), plus `systemd-notify` and oneshot demo units; `scripts/virsh-arch-test.sh` verifies 25/25 assertions and clean poweroff.
+
+- [x] **I-040 (fixed 2026-12-25 in this commit)**: Default unit search paths did not include systemd directories, so Arch package units had to be copied into `/etc/runix/units`. Fixed in this commit: native namespace `/etc/runix/system` (+ `/run/runix/system`, `/usr/lib/runix/system`) followed by read-only systemd dirs `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system`; added mask support and `runixctl cat/override`; Arch VM test now loads `sshd.service`/`sshdgenkeys.service` directly from `/usr/lib/systemd/system` via enabled symlinks and passes 25/25.
+
+- [x] **I-041 (fixed 2026-12-25 in ad8e97b)**: Arch desktop Phase 1 (Wayland + seatd as unprivileged user) not yet validated. Fixed: `scripts/build-arch-desktop.sh` + `scripts/virsh-arch-wm-test.sh`; sway with pixman on 2D virtio-gpu captured via `virsh screenshot` + OCR (`RUNIX_WM_OK`), and niri with virgl captured in-guest via `grim`; both 28/28 assertions, unprivileged `arch` (uid 1000) in `seatd` logs, `/run/user/1000` mode 0700, `dbus-broker` supervised, `runixctl status` works in the compositor terminal.
+
+- [x] **I-050 (fixed 2026-12-25 in afe5161)**: No interactive console login, network or package installation in the Arch VM. Fixed: `getty-tty1.service` (agetty on tty1), `network.service` (dhcpcd on QEMU user networking after loading virtio_net/net_failover/failover), test passwords `root:runix`/`arch:runix`, and `scripts/virsh-arch-interactive-test.sh` (31/31 PASS: runtime dir 0700, DHCP 10.0.2.15, `pacman -Sy`, installing `sl`, `runixctl poweroff`, clean poweroff).

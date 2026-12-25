@@ -26,6 +26,10 @@ COMMANDS:
     restart <UNIT>     Stop then start a unit
     enable <UNIT>      Enable a unit (symlink in the enabled directory)
     disable <UNIT>     Disable a unit (remove the enabled symlink)
+    cat <UNIT>         Print the resolved unit text (base + drop-ins)
+    override <UNIT>    Copy the resolved unit into the native override directory
+    poweroff            Power off the machine (PID 1) or exit the supervisor (subreaper)
+    reboot              Reboot the machine (PID 1) or exit the supervisor (subreaper)
     -h, --help          Show this help and exit
     -V, --version       Show version and exit
 
@@ -88,7 +92,13 @@ impl Cli {
                 }
                 Request::Status
             }
-            "START" | "STOP" | "RESTART" | "ENABLE" | "DISABLE" => {
+            "POWEROFF" | "REBOOT" => {
+                if !positionals.is_empty() {
+                    return Err(format!("{command} takes no arguments"));
+                }
+                Request::parse(&command)?
+            }
+            "START" | "STOP" | "RESTART" | "ENABLE" | "DISABLE" | "CAT" | "OVERRIDE" => {
                 if positionals.len() != 1 {
                     return Err(format!("{command} requires exactly one unit name"));
                 }
@@ -199,6 +209,18 @@ mod tests {
 
         let cli = Cli::parse(args(&["disable", "demo.service"])).unwrap();
         assert_eq!(cli.request, Some(Request::Disable("demo.service".into())));
+
+        let cli = Cli::parse(args(&["cat", "demo.service"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Cat("demo.service".into())));
+
+        let cli = Cli::parse(args(&["override", "demo.service"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Override("demo.service".into())));
+
+        let cli = Cli::parse(args(&["poweroff"])).unwrap();
+        assert_eq!(cli.request, Some(Request::PowerOff));
+
+        let cli = Cli::parse(args(&["reboot"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Reboot));
     }
 
     #[test]
@@ -235,6 +257,10 @@ mod tests {
         assert_eq!(
             Cli::parse(args(&["status", "extra"])).unwrap_err(),
             "STATUS takes no arguments"
+        );
+        assert_eq!(
+            Cli::parse(args(&["poweroff", "extra"])).unwrap_err(),
+            "POWEROFF takes no arguments"
         );
     }
 

@@ -1,0 +1,22 @@
+[Unit]
+Description=Sway Wayland compositor (runix demo, software rendering)
+After=seatd.service dbus-broker.service user-runtime-dir.service drm-perms.service
+Requires=seatd.service user-runtime-dir.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+User=arch
+Group=arch
+Environment=HOME=/home/arch
+Environment=LANG=C.UTF-8
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=XDG_SESSION_TYPE=wayland
+Environment=WLR_RENDERER=pixman
+Environment=WLR_BACKENDS=drm,libinput
+Environment=WLR_LIBINPUT_NO_DEVICES=1
+Environment=WLR_NO_HARDWARE_CURSORS=1
+Environment=LIBSEAT_BACKEND=seatd
+Environment=SEATD_SOCK=/run/seatd.sock
+ExecStart=/usr/sbin/sway -d -c /etc/runix/sway/config
