@@ -36,6 +36,7 @@ Interactive Arch console fixed on branch `feat/arch-dev-ready` (PR #3, still OPE
 
 ## Open questions / blockers
 - The exact hardware-only getty loop was not reproduced in QEMU (QEMU agetty stayed alive); fix removes the non-canonical `/dev/null` stdin setup and matches systemd getty@.service.
+- DMS + niri confirmed working on the real laptop (user screenshot); `/home/arch/doctor.txt` read via udisks (p6) and its 9 warnings recorded as I-081.
 - Real laptop confirmation of the login prompt, USB tethering and root completions is pending.
 - Exact hardware-only getty loop was not reproduced in QEMU; real tty1 login works in the VM.
 - Prebuilt ESP initramfs is still the cloud-image one until `mkinitcpio -P` is run on the laptop (I-073).
