@@ -1,0 +1,366 @@
+% ============================================================
+% runix Milestone 8 study notes: Arch Linux cloud image
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+% --- Packages ---
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+% --- Code listing style ---
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+% --- Extra listing languages not shipped with every TeX Live ---
+\lstdefinelanguage{Rust}{
+  keywords={as, async, await, break, const, continue, crate, else, enum, extern,
+            false, fn, for, if, impl, in, let, loop, match, mod, move, mut, pub,
+            ref, return, self, Self, static, struct, super, trait, true, type,
+            unsafe, use, where, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+}
+
+% --- Header/footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 8 (Arch Linux)}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Metadata ---
+\title{\Large\textbf{runix --- Milestone 8}\\[0.3em]\large Booting the Official Arch Linux Cloud Image with runix as PID 1}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent This document answers whether the full-OS validation should move from Void Linux to
+Arch Linux, because Arch is systemd-focused and ships real \texttt{.service} unit files for its
+packages. The answer is \textbf{yes for the full-system/desktop compatibility test bed, while
+keeping Void for the minimal rootfs and initramfs tests}. As proof, the official
+\texttt{Arch-Linux-x86\_64-basic.qcow2} image was downloaded, SHA-256 verified, injected with
+static \texttt{runix}/\texttt{runixctl} using \texttt{guestfish} (no host root), and booted as
+PID~1 with the host kernel on its btrfs root. Arch's own
+\texttt{sshdgenkeys.service} and \texttt{sshd.service} units ran,
+\texttt{sshd} sent \texttt{READY=1}, a \texttt{systemd-notify} demo and a \texttt{Type=oneshot}
+marker ran, \texttt{runixctl status} answered, and the VM powered off cleanly: 25/25 serial
+assertions passed.
+\end{abstract}
+
+\pagestyle{empty}
+\newpage
+
+\tableofcontents
+\newpage
+
+\section{Question and Answer}
+
+\textbf{Question:} Should we use Arch Linux instead of Void Linux for the next phase, because Arch
+is focused on systemd and packages already ship \texttt{.service} files, so we don't need to
+write unit wrappers for runit services? Then later we can work on Void compatibility.
+
+\textbf{Answer:} Yes, use Arch Linux as the primary \emph{full-system / systemd-unit
+compatibility} test bed. Void packages ship runit service scripts under
+\texttt{/etc/sv/<svc>/run}, not systemd units, so every Void service needs a hand-written
+\texttt{.service} wrapper. Arch packages ship systemd units (plus targets, drop-ins, etc.), and
+its official repositories contain \texttt{hyprland} (0.57.2), \texttt{niri} (26.04) and
+\texttt{sway} (1.12) in the \texttt{extra} repository. Keep Void for the Tier~2 initramfs test
+and the minimal rootfs test, since it already verifies the same binary on a second glibc distro
+and proves the initramfs path.
+
+\section{Arch Cloud Image Details}
+
+\begin{itemize}[nosep]
+  \item URL:
+        \url{https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-basic.qcow2}
+  \item SHA-256:
+        \texttt{88c9f42aeb42f14f851371cd64e49764fa470970c2397eb3ad89372a33308ae4}
+        (verified against the published \texttt{.SHA256} file)
+  \item Size: 508\,100\,608 bytes (\textasciitilde 485\,MiB)
+  \item Layout (from \texttt{virt-filesystems}):
+        \begin{itemize}[nosep]
+          \item \texttt{/dev/sda1}: 1\,MiB (BIOS boot)
+          \item \texttt{/dev/sda2}: 299\,MiB vfat (EFI system partition)
+          \item \texttt{/dev/sda3}: 40\,GiB btrfs root, with subvolumes
+                \texttt{/var/lib/portables}, \texttt{/var/lib/machines}, \texttt{/swap};
+                the default subvolume is mounted as root.
+        \end{itemize}
+  \item Contents: \texttt{/boot/vmlinuz-linux}, \texttt{/boot/initramfs-linux.img},
+        \texttt{/boot/grub/grub.cfg}, \texttt{/etc/ssh/sshd\_config} (no host keys yet),
+        \texttt{/usr/bin/sshd} (OpenSSH, contains \texttt{READY=1} and
+        \texttt{NOTIFY\_SOCKET}), \texttt{/usr/bin/systemd-notify},
+        \texttt{/usr/bin/agetty}, \texttt{/usr/bin/ssh-keygen}, and the full systemd unit
+        catalog in \texttt{/usr/lib/systemd/system/} (including
+        \texttt{sshd.service}, \texttt{sshdgenkeys.service}, \texttt{getty@.service},
+        \texttt{dbus-broker.service}, \texttt{dbus.socket}, \ldots).
+\end{itemize}
+
+\textbf{Host kernel}: the boot uses the host kernel
+(\texttt{7.3.10-300\_tkg\_alderlake\_preempt.fc45.x86\_64}) with
+\texttt{CONFIG\_BTRFS\_FS=y} and \texttt{CONFIG\_VIRTIO\_BLK=y}, so Arch's initramfs is not
+needed for this test. A real Arch install has its own kernel/initramfs; \texttt{init=/sbin/runix}
+is passed on the kernel command line after the initramfs switches root.
+
+\section{Injecting runix into the Image}
+
+\texttt{scripts/virsh-arch-test.sh} performs the whole flow:
+\begin{enumerate}[nosep]
+  \item Build static musl binaries if missing (\texttt{scripts/build-musl.sh}).
+  \item Download the cloud image into \texttt{target/arch-cache/} (if missing) and verify the
+        SHA-256.
+  \item Copy it to \texttt{target/arch/runix-arch.qcow2} and inject files with
+        \texttt{guestfish --rw -a ... -i}:
+        \begin{lstlisting}[caption={guestfish injection commands}]
+mkdir-p /etc/runix/units
+mkdir-p /etc/runix/enabled
+upload <target/x86_64-unknown-linux-musl/release/runix> /sbin/runix
+chmod 0755 /sbin/runix
+upload <target/x86_64-unknown-linux-musl/release/runixctl> /usr/bin/runixctl
+chmod 0755 /usr/bin/runixctl
+cp /usr/lib/systemd/system/sshd.service /etc/runix/units/sshd.service
+cp /usr/lib/systemd/system/sshdgenkeys.service /etc/runix/units/sshdgenkeys.service
+upload <arch-oneshot.service> /etc/runix/units/arch-oneshot.service
+upload <arch-notify-demo.service> /etc/runix/units/arch-notify-demo.service
+upload <scripts/arch-boot-test.sh> /etc/runix/boot-test.sh
+chmod 0755 /etc/runix/boot-test.sh
+        \end{lstlisting}
+\end{enumerate}
+
+Units installed in \texttt{/etc/runix/units/}:
+\begin{table}[h]
+\centering
+\caption{Units run in the Arch VM}
+\begin{tabular}{p{0.24\textwidth}p{0.68\textwidth}}
+\toprule
+Unit & Source / behavior \\
+\midrule
+\texttt{sshdgenkeys.service} & Copied from Arch's \texttt{/usr/lib/systemd/system/}: \texttt{Type=oneshot}, \texttt{ExecStart=/usr/bin/ssh-keygen -A}, several \texttt{ConditionPathExists=} lines (warnings). \\
+\texttt{sshd.service} & Copied from Arch's \texttt{/usr/lib/systemd/system/}: \texttt{Type=notify-reload} (mapped to \texttt{Notify} with a warning), \texttt{After=network.target sshdgenkeys.service}, \texttt{Wants=sshdgenkeys.service ssh-access.target}, \texttt{ExecStart=/usr/bin/sshd -D}, \texttt{KillMode=process} (ignored), \texttt{Restart=always}. \\
+\texttt{arch-oneshot.service} & Generated: \texttt{Type=oneshot}, writes \texttt{ARCH\_ONESHOT\_OK} to \texttt{/run/arch-oneshot-ran} and logs \texttt{arch-oneshot-ran}. \\
+\texttt{arch-notify-demo.service} & Generated: \texttt{Type=notify}, executes \texttt{systemd-notify --ready --status="arch notify ready"} then \texttt{exec sleep 300}. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Because \texttt{/etc/runix/enabled/} is empty, \texttt{runix} loads all four concrete units from
+\texttt{/etc/runix/units/} (\texttt{load\_all}) and starts them in DAG order.
+\texttt{sshd.service} has an \texttt{After=} dependency on \texttt{sshdgenkeys.service}, so runix
+waits for the oneshot key-generation unit to finish before starting sshd.
+
+\section{Boot Configuration}
+
+Transient libvirt domain \texttt{runix-arch-test}:
+\begin{lstlisting}[language=xml, caption={Arch domain essentials}]
+<domain type='kvm'>
+  <name>runix-arch-test</name>
+  <memory unit='MiB'>1024</memory>
+  <vcpu>2</vcpu>
+  <os>
+    <type arch='x86_64' machine='q35'>hvm</type>
+    <kernel>/boot/vmlinuz-7.3.10-300_tkg_alderlake_preempt.fc45.x86_64</kernel>
+    <cmdline>root=/dev/vda3 rw rootflags=compress=zstd:1 init=/sbin/runix console=ttyS0 panic=1 runix.boot_test=1</cmdline>
+  </os>
+  <features><acpi/></features>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>destroy</on_reboot>
+  <on_crash>destroy</on_crash>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='.../target/arch/runix-arch.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <serial type='pty'>
+      <log file='.../target/runix-arch-serial.log' append='off'/>
+      <target type='isa-serial' port='0'/>
+    </serial>
+    <console type='pty'><target type='serial' port='0'/></console>
+  </devices>
+</domain>
+\end{lstlisting}
+
+\texttt{runix.boot\_test=1} tells runix to spawn \texttt{/etc/runix/boot-test.sh} in PID~1.
+The script checks the early mounts, queries \texttt{runixctl status}, waits up to 10\,s for
+\texttt{sshd.service} and \texttt{arch-notify-demo.service} to reach \texttt{running}, checks
+\texttt{/run/arch-oneshot-ran}, prints the final status and sends \texttt{SIGTERM} to PID~1.
+
+\section{Observed Result}
+
+\texttt{./scripts/virsh-arch-test.sh} exits 0 with \textbf{ARCH TEST PASSED} (25 assertions).
+Selected serial output:
+\begin{lstlisting}[caption={Arch VM serial log excerpt}]
+runix: runix 0.1.0 starting (pid 1, mode Pid1)
+runix: stage 1: mounting early filesystems
+runix: mounted /proc (proc)
+runix: mounted /sys (sysfs)
+runix: /dev already mounted
+runix: mounted /dev/pts (devpts)
+runix: mounted /dev/shm (tmpfs)
+runix: mounted /run (tmpfs)
+runix: mounted /sys/fs/cgroup (cgroup2)
+runix: loaded 4 unit(s)
+runix: cgroups active: /sys/fs/cgroup/runix
+runix: control socket listening: /run/runix/control.sock
+...
+runix: warning: sshd.service: Type=notify-reload mapped to notify
+runix: warning: sshdgenkeys.service: ignored directive [Unit] ConditionPathExists
+...
+runix: sshdgenkeys.service: ssh-keygen: generating new host keys: RSA ECDSA ED25519 MLDSA44-ED25519 
+runix: child 179 (sshdgenkeys.service) exited with code 0
+runix: sshdgenkeys.service: state running -> stopping
+runix: sshdgenkeys.service: state stopping -> stopped
+runix: sshdgenkeys.service: stopped
+runix: sshd.service: state stopped -> starting
+runix: started sshd.service (pid 200, cgroup=/sys/fs/cgroup/runix/sshd.service)
+runix: warning: sshd.service: waiting for READY=1 on NOTIFY_SOCKET
+runix: sshd.service: state starting -> running
+runix: sshd.service: readiness received (READY=1)
+runix: arch-notify-demo.service: state starting -> running
+runix: arch-notify-demo.service: readiness received (READY=1)
+runix: arch-notify-demo.service: status: arch notify ready
+runix: arch-notify-demo.service: notify BARRIER=1
+runix: control request STATUS -> OK (4 line(s))
+ARCH_TEST: sshd ok
+ARCH_TEST: oneshot ok
+ARCH_TEST: notify ok
+ARCH_TEST: final status:
+ARCH_TEST: final status: arch-notify-demo.service state=running pid=176
+ARCH_TEST: final status: arch-oneshot.service state=stopped pid=-
+ARCH_TEST: final status: sshdgenkeys.service state=stopped pid=-
+ARCH_TEST: final status: sshd.service state=running pid=200
+ARCH_TEST: PASSED
+runix: received signal 15, shutting down (poweroff)
+...
+runix: unmounted /sys/fs/cgroup
+runix: unmounted /run
+runix: unmounted /dev/shm
+runix: unmounted /dev/pts
+runix: unmounted /dev
+runix: unmounted /sys
+runix: unmounted /proc
+runix: calling reboot syscall (PowerOff)
+\end{lstlisting}
+
+Assertions passed:
+\begin{lstlisting}[caption={Arch test assertion list}]
+PASS: found 'runix: runix '
+PASS: found 'mounted /proc (proc)'
+PASS: found 'mounted /sys (sysfs)'
+PASS: found 'mounted /run (tmpfs)'
+PASS: found 'mounted /sys/fs/cgroup (cgroup2)'
+PASS: found 'mounted /dev/pts (devpts)'
+PASS: found 'mounted /dev/shm (tmpfs)'
+PASS: found 'cgroups active: /sys/fs/cgroup/runix'
+PASS: found 'control socket listening: /run/runix/control.sock'
+PASS: found 'loaded 4 unit(s)'
+PASS: found 'Type=notify-reload mapped to notify'
+PASS: found 'started sshdgenkeys.service (pid '
+PASS: found 'sshdgenkeys.service: state stopping -> stopped'
+PASS: found 'started sshd.service (pid '
+PASS: found 'sshd.service: readiness received (READY=1)'
+PASS: found 'arch-oneshot.service: arch-oneshot-ran'
+PASS: found 'arch-oneshot.service: state stopping -> stopped'
+PASS: found 'started arch-notify-demo.service (pid '
+PASS: found 'arch-notify-demo.service: readiness received (READY=1)'
+PASS: found 'ARCH_TEST: sshd ok'
+PASS: found 'ARCH_TEST: oneshot ok'
+PASS: found 'ARCH_TEST: notify ok'
+PASS: found 'ARCH_TEST: PASSED'
+PASS: found 'received signal 15, shutting down (poweroff)'
+PASS: found 'calling reboot syscall (PowerOff)'
+== ARCH TEST PASSED
+\end{lstlisting}
+
+\section{Problems Hit and Lessons Learned}
+\begin{enumerate}
+  \item \textbf{guestfish command syntax.} Each guestfish command must be one command per line;
+        chaining with \texttt{;} on one line fails with
+        \texttt{guestfish: command arguments not separated by whitespace}. Also
+        \texttt{ls -l} is not supported; use \texttt{stat <path>}.
+  \item \textbf{Arch's \texttt{sshd.service} is \texttt{Type=notify-reload}.} runix maps it to
+        \texttt{Notify} with a warning and waits for \texttt{READY=1}; Arch's OpenSSH
+        \texttt{sshd} sends it.
+  \item \textbf{\texttt{Wants=} dependencies are not auto-started.} \texttt{sshd.service} has
+        \texttt{Wants=sshdgenkeys.service} + \texttt{After=sshdgenkeys.service}. Because
+        \texttt{/etc/runix/units/} contained \texttt{sshdgenkeys.service} and the enabled dir was
+        empty, \texttt{load\_all} loaded it and the \texttt{After=} edge made sshd wait for it.
+        In an enabled-dir setup, enable \texttt{sshdgenkeys.service} too (runix does not expand
+        \texttt{Wants=} into starts yet).
+  \item \textbf{Missing \texttt{Wants=}/\texttt{After=} external units} (e.g.
+        \texttt{network.target}, \texttt{ssh-access.target}) are warnings only and do not block.
+  \item \textbf{\texttt{systemd-notify} sends \texttt{BARRIER=1}} in addition to
+        \texttt{READY=1} and \texttt{STATUS=}; runix logs unknown notify fields as
+        \texttt{notify BARRIER=1} and ignores them, which is harmless.
+  \item \textbf{Arch root is btrfs.} The default subvolume is root; \texttt{rootflags=compress=zstd:1}
+        matches Arch's grub.cfg, and the host kernel has btrfs built in, so no initramfs was needed.
+        A real Arch install should boot its own kernel + initramfs and pass
+        \texttt{init=/sbin/runix}.
+  \item \textbf{No host root needed.} The injection used \texttt{guestfish} on a qcow2 copy; the
+        appliance handled the btrfs partition and ownership.
+\end{enumerate}
+
+\section{What This Compares To}
+\begin{table}[h]
+\centering
+\caption{Arch vs Void for the runix test matrix}
+\begin{tabular}{p{0.20\textwidth}p{0.36\textwidth}p{0.36\textwidth}}
+\toprule
+Aspect & Arch cloud image & Void ROOTFS \\
+\midrule
+Service files shipped & systemd \texttt{.service} units for packages (real compatibility test) & runit \texttt{/etc/sv/*/run}; needs manual \texttt{.service} wrappers \\
+Repo compositors & \texttt{hyprland} 0.57.2, \texttt{niri} 26.04, \texttt{sway} 1.12 (extra) & \texttt{niri} 26.04, \texttt{sway} 1.12; no Hyprland \\
+Rootfs base & btrfs 40\,G cloud image (ESP + BIOS boot) & tarball; we build ext4 with \texttt{mke2fs -d} \\
+Test role & full glibc systemd-unit compatibility, desktop, usable OS & Tier 2 initramfs, minimal rootfs, second distro, subreaper \\
+Current result & 25/25 assertions, sshd + sshdgenkeys + notify + oneshot + poweroff & Tier 3 28/28; sway WM 19/19; niri WM 20/20 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Next Steps}
+\begin{enumerate}[nosep]
+  \item Extend the Arch VM to a desktop: inject/install a Wayland compositor (\texttt{hyprland},
+        \texttt{niri}, or \texttt{sway} from Arch's repos), DRM/virgl modules, Mesa, seatd/elogind,
+        a terminal, and verify via screenshot. Arch's systemd packages make this the fastest path
+        to testing a WM.
+  \item Add getty/login and networking (systemd-networkd is installed in the Arch image; a
+        \texttt{.service} for dhcpcd/networkd or QEMU user networking) so the guest can install
+        packages and run an unprivileged session.
+  \item Continue the remaining supervisor issues in \texttt{.continuity/ISSUES.md}.
+\end{enumerate}
+
+\section{Conclusion}
+\noindent Yes: switch the full-system/desktop compatibility validation to Arch Linux. The
+official Arch glibc cloud image boots with \texttt{init=/sbin/runix}, and Arch's own systemd
+units (\texttt{sshdgenkeys.service} then \texttt{sshd.service}) run with correct ordering,
+readiness notification, cgroup placement, control socket and clean shutdown. Void stays in the
+matrix for the minimal initramfs and second-distro coverage.
+
+\end{document}

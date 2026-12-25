@@ -1,13 +1,16 @@
 # Auto state (machine-written; do not edit)
 - host: fedora
-- time: 2026-12-25T08:03:49Z
+- time: 2026-12-25T08:54:50Z
 - branch: main
-- head: 337563e feat: harden supervisor with async hooks and dependency activation
+- head: a4c30c1 Merge pull request #1 from abhi-vmlinuz/feat/supervisor-hardening-and-graphical-vm
 ## Changed files (staged or unstaged)
-M  .continuity/ISSUES.md
-M  .continuity/PROGRESS.md
-A  .continuity/sessions/2026-12-25-1335-fedora.md
+A  docs/milestone8.pdf
+A  docs/milestone8.tex
+A  scripts/arch-boot-test.sh
+A  scripts/virsh-arch-test.sh
 ## Recent commits
+a4c30c1 Merge pull request #1 from abhi-vmlinuz/feat/supervisor-hardening-and-graphical-vm
+82a3db2 chore(continuity): record Milestone 7 supervisor hardening
 337563e feat: harden supervisor with async hooks and dependency activation
 79100d5 chore(continuity): record graphical VM validation
 80a1098 feat: run niri and sway on Void with runix as PID 1
