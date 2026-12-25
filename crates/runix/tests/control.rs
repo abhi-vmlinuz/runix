@@ -61,6 +61,21 @@ fn send_ready(runix_pid: u32) {
         .unwrap();
 }
 
+fn wait_for_status(socket: &Path, expected_prefix: &str) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let lines = status_lines(socket);
+        if lines.iter().any(|line| line.starts_with(expected_prefix)) {
+            return lines;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for '{expected_prefix}'; last status: {lines:?}"
+        );
+        sleep(Duration::from_millis(20));
+    }
+}
+
 fn status_lines(socket: &Path) -> Vec<String> {
     match send(socket, "STATUS").unwrap() {
         Response::Ok(lines) => lines,
@@ -190,9 +205,9 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
 
     assert_eq!(
         send(&socket, "STOP notify-demo.service").unwrap(),
-        Response::Ok(vec!["notify-demo.service: stopped".to_string()])
+        Response::Ok(vec!["notify-demo.service: stop requested".to_string()])
     );
-    let lines = status_lines(&socket);
+    let lines = wait_for_status(&socket, "notify-demo.service state=stopped pid=-");
     assert!(
         lines
             .iter()
@@ -235,12 +250,12 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
     sender.send_to(b"READY=1\n", &expected_socket).unwrap();
     wait_for_running(&socket);
 
-    // restart
+    // restart (async: stop, then start again waiting for READY=1)
     assert_eq!(
         send(&socket, "RESTART notify-demo.service").unwrap(),
-        Response::Ok(vec!["notify-demo.service: restarted".to_string()])
+        Response::Ok(vec!["notify-demo.service: restart requested".to_string()])
     );
-    let lines = status_lines(&socket);
+    let lines = wait_for_status(&socket, "notify-demo.service state=starting pid=");
     assert!(
         lines
             .iter()
@@ -287,6 +302,10 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
         "{stderr}"
     );
     assert!(
+        stderr.contains("control request STOP notify-demo.service -> OK"),
+        "{stderr}"
+    );
+    assert!(
         stderr.contains("control request RESTART notify-demo.service -> OK"),
         "{stderr}"
     );
@@ -305,6 +324,105 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn stalled_and_oversized_control_clients_do_not_block_other_requests() {
+    let root = temp_dir("stalled");
+    let units = root.join("units");
+    let enabled = root.join("enabled");
+    let socket = root.join("control.sock");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(
+        units.join("demo.service"),
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'exec sleep 30'\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("demo.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&socket, "control socket");
+    sleep(Duration::from_millis(50));
+
+    // A stalled client (connected, sends nothing) and a partial client.
+    let _stalled = UnixStream::connect(&socket).unwrap();
+    let mut partial = UnixStream::connect(&socket).unwrap();
+    partial.write_all(b"STAT").unwrap();
+
+    // Another client must still get an answer promptly.
+    let started = Instant::now();
+    let response = send(&socket, "STATUS").unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "STATUS took too long with stalled clients: {elapsed:?}"
+    );
+    match response {
+        Response::Ok(lines) => assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("demo.service state=running pid=")),
+            "{lines:?}"
+        ),
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // Completing the partial request works too.
+    partial.write_all(b"US\n").unwrap();
+    let mut partial_response = String::new();
+    partial.read_to_string(&mut partial_response).unwrap();
+    match Response::parse(&partial_response).unwrap() {
+        Response::Ok(lines) => assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("demo.service state=running")),
+            "{lines:?}"
+        ),
+        other => panic!("unexpected partial response: {other:?}"),
+    }
+
+    // Oversized requests are rejected without wedging the server.
+    let mut big = UnixStream::connect(&socket).unwrap();
+    let oversized = format!("{}\n", "A".repeat(5000));
+    big.write_all(oversized.as_bytes()).unwrap();
+    let mut big_response = String::new();
+    big.read_to_string(&mut big_response).unwrap();
+    assert_eq!(
+        Response::parse(&big_response).unwrap(),
+        Response::Err("request too long".to_string())
+    );
+
+    let response = send(&socket, "STATUS").unwrap();
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("subreaper mode: exiting cleanly"),
+        "{stderr}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
 #[test]
 fn enabled_dir_selects_units_at_boot() {
     let root = temp_dir("enabled");

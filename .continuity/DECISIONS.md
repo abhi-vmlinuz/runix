@@ -112,3 +112,30 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Chose: `log.rs` assembles each line into a String and calls `stderr().lock().write_all(...)` once.
 - Over: `writeln!` with `format_args!` (multiple small writes).
 - Because: Kernel printk output could interleave between fragments and split a line (e.g. `started sshd.service (pid[ 1.028] Console: switching ...\n 175, ...)`), breaking serial-log assertions and making the console harder to read.
+
+## D-018: PID 1 never exits on fatal errors (parks forever)
+- Date: 2026-12-25
+- Chose: `main.rs::exit_or_park_in_pid1(mode, code)` logs the fatal error and parks forever when `mode == RunMode::Pid1`; subreaper mode returns the code normally. All early returns after mode detection use it.
+- Over: Returning `ExitCode::from(1)` from PID 1 (which causes a kernel panic: "Attempted to kill init").
+- Because: An init system must never die. `panic_guard.rs` handles Rust panics; this covers startup/mount/event-loop errors.
+- Revisit if: We want a bounded emergency poweroff/reboot attempt before parking.
+
+## D-019: Control socket connections are non-blocking epoll state machines; stop/restart are async
+- Date: 2026-12-25
+- Chose: `ControlConnections` (tokens from 10_000_000) with 5s `CONNECTION_TIMEOUT`, 4096-byte `MAX_REQUEST_LEN`, partial read/write handling, and EPOLLOUT on WouldBlock. `STOP`/`RESTART` return `stop requested`/`restart requested` and complete in the event loop; `restart_after_stop` triggers start after stop finalization.
+- Over: Blocking `handle_connection` with 5s socket timeouts inside the single-threaded event loop.
+- Because: A stalled local client must never pause reaping, restarts or logging.
+- Revisit if: Control plane needs synchronous job completion.
+
+## D-020: Hooks are asynchronous and timeouts are per-unit
+- Date: 2026-12-25
+- Chose: `ExecStartPre=` and `ExecStop=` are spawned through the same captured log pipe mechanism and tracked by `pre_pid` / `stop_exec_pid`; `TimeoutStartSec=` defaults to 90s, `TimeoutStopSec=` overrides `--stop-grace-ms` per unit. Provides `advance_stops` phases ExecStop -> Terminate{deadline} -> Kill{deadline}.
+- Over: Blocking `run_hook` loops with a fixed 10s/grace timeout.
+- Because: A slow hook must not freeze supervision; real units (nginx/sshd/chrony) rely on start/stop timeouts.
+- Revisit if: Hooks need per-hook timeouts beyond TimeoutStartSec/TimeoutStopSec.
+
+## D-021: Dependency-aware activation semantics
+- Date: 2026-12-25
+- Chose: `Supervisor::pending_starts` plus ordering predecessors from `UnitGraph`. A unit starts only when required units and After predecessors are not blocking: queued, `Starting`, or a `Type=oneshot` with running main process. A missing or failed `Requires=` unit fails the dependent (`cannot start <unit>: required unit <dep> failed`); an `After=`-only failed predecessor does not block. `advance_starts` runs each event-loop iteration.
+- Over: Starting all units in topological order without waiting for readiness/completion.
+- Because: Real dependencies (e.g. niri After/Requires seatd+drm, sshd/chronyd Type=notify) need predecessor activation to finish.

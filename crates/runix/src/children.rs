@@ -65,13 +65,6 @@ impl ReapedChild {
     }
 }
 
-/// Result of a non-blocking wait on a child.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WaitOutcome {
-    Running,
-    Exited(Option<ChildExit>),
-}
-
 /// Tracks currently running children by pid with a human readable label.
 pub struct ChildTable {
     names: HashMap<u32, String>,
@@ -147,46 +140,6 @@ impl ChildTable {
             stdout,
             stderr,
         })
-    }
-
-    /// Block until `pid` exits (used for short-lived `ExecStartPre=`/`ExecStop=`
-    /// commands). Returns the decoded exit status.
-    pub fn wait(&mut self, pid: u32) -> io::Result<Option<ChildExit>> {
-        loop {
-            let mut status: libc::c_int = 0;
-            let res = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-            if res == pid as libc::pid_t {
-                self.names.remove(&pid);
-                return Ok(ChildExit::from_wait_status(status));
-            }
-            if res < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    /// Non-blocking wait for one specific child (used by hook log capture).
-    pub fn try_wait(&mut self, pid: u32) -> io::Result<WaitOutcome> {
-        loop {
-            let mut status: libc::c_int = 0;
-            let res = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
-            if res == pid as libc::pid_t {
-                self.names.remove(&pid);
-                return Ok(WaitOutcome::Exited(ChildExit::from_wait_status(status)));
-            }
-            if res == 0 {
-                return Ok(WaitOutcome::Running);
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(err);
-        }
     }
 
     /// Reap every child that has exited, without logging.

@@ -199,7 +199,10 @@ fn nginx_unit_parses() {
             "nss-lookup.target"
         ]
     );
-    for expected in ["KillSignal", "TimeoutStopSec", "KillMode", "PrivateTmp"] {
+    // TimeoutStopSec is a supported directive now; the rest are still ignored.
+    assert_eq!(unit.service.timeout_stop, Some(Duration::from_secs(5)));
+    assert_eq!(unit.service.timeout_start, None);
+    for expected in ["KillSignal", "KillMode", "PrivateTmp"] {
         assert!(unit.warnings.iter().any(|w| w.contains(expected)));
     }
 }

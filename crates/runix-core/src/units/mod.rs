@@ -150,6 +150,10 @@ pub struct ServiceSection {
     pub exec_reload: Vec<ExecCommand>,
     pub restart: RestartPolicy,
     pub restart_sec: Duration,
+    /// `TimeoutStartSec=` override (default 90s when None).
+    pub timeout_start: Option<Duration>,
+    /// `TimeoutStopSec=` override (when None, the supervisor's stop grace is used).
+    pub timeout_stop: Option<Duration>,
     pub user: Option<String>,
     pub group: Option<String>,
     pub working_directory: Option<String>,
@@ -169,6 +173,8 @@ impl Default for ServiceSection {
             exec_reload: Vec::new(),
             restart: RestartPolicy::No,
             restart_sec: DEFAULT_RESTART_SEC,
+            timeout_start: None,
+            timeout_stop: None,
             user: None,
             group: None,
             working_directory: None,
@@ -212,6 +218,11 @@ pub enum ParseError {
         key: &'static str,
         value: String,
     },
+    InvalidTimeout {
+        line: usize,
+        key: &'static str,
+        value: String,
+    },
     InvalidExecCommand {
         line: usize,
         message: String,
@@ -242,6 +253,9 @@ impl fmt::Display for ParseError {
                 write!(f, "line {line}: invalid time span '{value}'")
             }
             ParseError::InvalidStartLimit { line, key, value } => {
+                write!(f, "line {line}: invalid {key}={value}")
+            }
+            ParseError::InvalidTimeout { line, key, value } => {
                 write!(f, "line {line}: invalid {key}={value}")
             }
             ParseError::InvalidExecCommand { line, message } => {
@@ -447,6 +461,8 @@ struct RawUnit {
     raw_exec_reload: Vec<(usize, String)>,
     restart: RestartPolicy,
     restart_sec: Duration,
+    timeout_start: Option<Duration>,
+    timeout_stop: Option<Duration>,
     user: Option<String>,
     group: Option<String>,
     working_directory: Option<String>,
@@ -475,6 +491,8 @@ impl RawUnit {
             raw_exec_reload: Vec::new(),
             restart: RestartPolicy::No,
             restart_sec: DEFAULT_RESTART_SEC,
+            timeout_start: None,
+            timeout_stop: None,
             user: None,
             group: None,
             working_directory: None,
@@ -600,6 +618,32 @@ impl RawUnit {
                         line,
                         value: value.to_string(),
                     })?
+                };
+            }
+            "TimeoutStartSec" => {
+                self.timeout_start = if value.is_empty() {
+                    None
+                } else {
+                    Some(
+                        parse_timespan(value).map_err(|_| ParseError::InvalidTimeout {
+                            line,
+                            key: "TimeoutStartSec",
+                            value: value.to_string(),
+                        })?,
+                    )
+                };
+            }
+            "TimeoutStopSec" => {
+                self.timeout_stop = if value.is_empty() {
+                    None
+                } else {
+                    Some(
+                        parse_timespan(value).map_err(|_| ParseError::InvalidTimeout {
+                            line,
+                            key: "TimeoutStopSec",
+                            value: value.to_string(),
+                        })?,
+                    )
                 };
             }
             "User" => self.user = non_empty(value),
@@ -766,6 +810,8 @@ impl RawUnit {
                 exec_reload,
                 restart: self.restart,
                 restart_sec: self.restart_sec,
+                timeout_start: self.timeout_start,
+                timeout_stop: self.timeout_stop,
                 user: self.user.map(|v| specs.expand(&v)),
                 group: self.group.map(|v| specs.expand(&v)),
                 working_directory: self.working_directory.map(|v| specs.expand(&v)),
@@ -1204,6 +1250,52 @@ ExecStart=/bin/true
                 line: 2,
                 key: "StartLimitIntervalSec",
                 value: "soon".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn timeout_directives() {
+        let text = r#"
+[Service]
+ExecStart=/bin/true
+TimeoutStartSec=250ms
+TimeoutStopSec=2s
+"#;
+        let unit = parse_unit("timeout.service", text).unwrap();
+        assert_eq!(unit.service.timeout_start, Some(Duration::from_millis(250)));
+        assert_eq!(unit.service.timeout_stop, Some(Duration::from_secs(2)));
+
+        // Empty resets to None (defaults apply)
+        let text = "[Service]\nExecStart=/bin/true\nTimeoutStartSec=1s\nTimeoutStopSec=1s\nTimeoutStartSec=\nTimeoutStopSec=\n";
+        let unit = parse_unit("timeout.service", text).unwrap();
+        assert_eq!(unit.service.timeout_start, None);
+        assert_eq!(unit.service.timeout_stop, None);
+
+        let err = parse_unit(
+            "timeout.service",
+            "[Service]\nTimeoutStartSec=soon\nExecStart=/bin/true\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::InvalidTimeout {
+                line: 2,
+                key: "TimeoutStartSec",
+                value: "soon".to_string()
+            }
+        );
+        let err = parse_unit(
+            "timeout.service",
+            "[Service]\nTimeoutStopSec=later\nExecStart=/bin/true\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::InvalidTimeout {
+                line: 2,
+                key: "TimeoutStopSec",
+                value: "later".to_string()
             }
         );
     }

@@ -1,0 +1,370 @@
+% ============================================================
+% runix Milestone 7 study notes
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+% --- Packages ---
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+% --- Code listing style ---
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+% --- Extra listing languages not shipped with every TeX Live ---
+\lstdefinelanguage{Rust}{
+  keywords={as, async, await, break, const, continue, crate, else, enum, extern,
+            false, fn, for, if, impl, in, let, loop, match, mod, move, mut, pub,
+            ref, return, self, Self, static, struct, super, trait, true, type,
+            unsafe, use, where, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+}
+
+% --- Header/footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 7}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Metadata ---
+\title{\Large\textbf{runix --- Milestone 7}\\[0.3em]\large Supervisor Hardening: PID 1 Survival, Non-Blocking Control and Hooks, Timeouts, Dependency-Aware Activation}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent This document records Milestone~7 (``Phase A + B1'') of \texttt{runix}: hardening the
+supervisor so it cannot be stalled or killed by avoidable failure modes, and making service
+activation dependency-aware. Five changes were implemented: (1) PID~1 fatal-error paths log and
+park forever instead of returning from \texttt{main} (which would kernel-panic), (2) control
+socket connections are fully non-blocking and epoll-driven with a 5-second deadline and a
+4096-byte request cap, (3) \texttt{ExecStartPre=} and \texttt{ExecStop=} run asynchronously
+inside the event loop with captured, unit-prefixed logs, (4) \texttt{TimeoutStartSec=} and
+\texttt{TimeoutStopSec=} are parsed and enforced, and (5) units start only after their
+\texttt{After=} predecessors finish activating, with \texttt{Requires=} failure propagation.
+All checks pass: 148 automated tests, clippy clean, static musl build, Tier~2 initramfs VM
+21/21, Tier~3 Void rootfs VM 28/28, sway WM VM 19/19 and niri WM VM 20/20.
+\end{abstract}
+
+\thispagestyle{empty}
+\newpage
+
+\tableofcontents
+\newpage
+
+\section{Scope}
+
+The Milestone~3 review and the follow-up planning identified five changes as the next step toward
+a mature, hard-to-break init:
+
+\begin{enumerate}[nosep]
+  \item \textbf{PID~1 never exits.} Every fatal path in PID~1 must log and park (or recover), never
+        return \texttt{ExitCode} from \texttt{main}.
+  \item \textbf{Non-blocking control connections.} A stalled local client must never pause
+        supervision.
+  \item \textbf{Async hooks.} \texttt{ExecStartPre=} and \texttt{ExecStop=} must not block the event
+        loop while they run.
+  \item \textbf{Start/stop timeouts.} \texttt{TimeoutStartSec=} and \texttt{TimeoutStopSec=} must
+        be parsed and enforced per unit.
+  \item \textbf{Dependency-aware activation.} \texttt{After=}/\texttt{Requires=} must control
+        activation order and failure propagation.
+\end{enumerate}
+
+Items already completed in Milestones~5--6 (drop-ins, configurable start limits,
+\texttt{Type=forking} \texttt{PIDFile=} plus \texttt{cgroup.events}, hook output capture,
+graphical Void VM validation) remain in place and all of their tests still pass.
+
+\section{Starting State}
+
+\begin{itemize}[nosep]
+  \item Milestone~6 complete: 139 automated tests passing, clippy clean, static musl builds.
+  \item Tier~2 initramfs VM 21/21; Tier~3 Void rootfs VM 28/28; sway WM VM 19/19; niri WM VM
+        20/20.
+  \item Known holes: \texttt{main.rs} returned exit code 1 on PID~1 errors; control
+        \texttt{handle\_connection} read and wrote blocking with 5-second socket timeouts inside the
+        epoll loop; \texttt{run\_hook} looped with 2\,ms sleeps until \texttt{ExecStartPre=}/
+        \texttt{ExecStop=} exited; \texttt{Supervisor::start\_initial} spawned units in order
+        without waiting for oneshot completion or notify readiness.
+\end{itemize}
+
+\section{Implementation}
+
+\subsection{PID 1 never exits (\texttt{crates/runix/src/main.rs})}
+A new helper is used for every return path after mode detection:
+\begin{lstlisting}[language=Rust, caption={exit\_or\_park\_in\_pid1}]
+fn exit_or_park_in_pid1(mode: RunMode, code: u8) -> ExitCode {
+    if mode == RunMode::Pid1 {
+        log::error(format_args!(
+            "fatal error in PID 1; refusing to exit (parking forever instead of panicking the kernel)"
+        ));
+        loop {
+            std::thread::park();
+        }
+    }
+    ExitCode::from(code)
+}
+\end{lstlisting}
+It wraps CLI parse errors, \texttt{--help}/\texttt{--version}, early mount failures, the
+\texttt{PR\_SET\_CHILD\_SUBREAPER} failure (subreaper mode only, so it still exits 1), and the
+return value/error of \texttt{event\_loop::run}. Subreaper mode keeps normal exit codes (0, 1, 2)
+so tests and scripts behave as before. \texttt{panic\_guard.rs} remains the last line of defence for
+Rust panics under \texttt{panic = "abort"}.
+
+\texttt{event\_loop::run} now returns \texttt{io::Result<u8>} instead of
+\texttt{io::Result<ExitCode>} so the exit code from startup errors (cycle, unknown unit) is passed
+through correctly.
+
+\subsection{Non-blocking control connections (\texttt{crates/runix/src/control.rs})}
+\texttt{ControlServer} still owns the non-blocking \texttt{UnixListener} (epoll token~3). Accepted
+connections are now wrapped in a \texttt{ControlConnections} registry whose epoll tokens start at
+\texttt{FIRST\_CONTROL\_CONN\_TOKEN = 10\_000\_000} (log pipes start at 1000, notify sockets at
+1\,000\,000). Each connection holds:
+\begin{itemize}[nosep]
+  \item the non-blocking \texttt{UnixStream},
+  \item \texttt{in\_buf} (bounded by \texttt{MAX\_REQUEST\_LEN = 4096}),
+  \item \texttt{out\_buf}/\texttt{out\_pos} for partial non-blocking writes,
+  \item \texttt{request\_done} and \texttt{accepted\_at} for the
+        \texttt{CONNECTION\_TIMEOUT = 5\,s} deadline.
+\end{itemize}
+On \texttt{EPOLLIN} the server reads chunks until a newline, EOF, \texttt{EAGAIN}, or the length
+limit; parses the line with \texttt{Request::parse}, calls
+\texttt{Supervisor::handle\_request}, and buffers the response. Writes are attempted immediately;
+if the kernel returns \texttt{EAGAIN}, the fd is switched to \texttt{EPOLLIN | EPOLLOUT} and
+writing resumes on the next event. Connections are closed after the response is fully written or
+when the deadline expires in \texttt{ControlConnections::expire}; the main loop computes its epoll
+timeout from the earliest connection deadline as well as supervisor deadlines.
+
+\textbf{Bug found:} the length check was initially evaluated after the newline check, so a
+5000-byte request arriving in one read was parsed as a command instead of being rejected. The
+length check now runs first and any over-limit request receives \texttt{ERR request too long}.
+
+\subsection{Asynchronous \texttt{ExecStartPre=} and \texttt{ExecStop=} (\texttt{supervisor.rs})}
+The synchronous \texttt{run\_hook}/\texttt{HookPipe} helper was removed. Hooks are now part of the
+per-service state machine:
+\begin{itemize}[nosep]
+  \item \texttt{Service} tracks \texttt{pre\_index}, \texttt{pre\_pid}, \texttt{stop\_exec\_index}
+        and \texttt{stop\_exec\_pid}.
+  \item Hooks are spawned with \texttt{capture\_output = true} through the same
+        \texttt{spawn\_captured} helper as the main process, so their stdout/stderr is drained by
+        the \texttt{LogRegistry} and emitted as \texttt{runix: <unit>: <line>}.
+  \item \texttt{start\_service} spawns the first \texttt{ExecStartPre=} (if any) and returns to
+        the event loop. On its exit, \texttt{on\_child\_exit} either advances to the next
+        \texttt{ExecStartPre=} or calls \texttt{spawn\_main\_service}. A failing hook aborts the
+        start unless it carries the \texttt{-} prefix.
+  \item \texttt{begin\_stop} spawns the first \texttt{ExecStop=} (if any) asynchronously. When it
+        exits, the next one runs, or \texttt{enter\_terminate\_phase} sends SIGTERM and arms the
+        stop deadline. Stop phases are \texttt{ExecStop} $\to$ \texttt{Terminate \{ deadline \}}
+        $\to$ \texttt{Kill \{ deadline \}}.
+  \item Shutdown uses \texttt{stop\_all\_blocking}, which initiates each stop in reverse graph
+        order and drives reaping, stop phases and log draining in a bounded loop until that unit is
+        \texttt{Stopped}; this is only used after SIGTERM/SIGINT has already been received.
+\end{itemize}
+
+\subsection{Timeouts (\texttt{runix-core/src/state.rs}, \texttt{units/mod.rs}, \texttt{supervisor.rs})}
+\texttt{[Service]} now accepts:
+\begin{itemize}[nosep]
+  \item \texttt{TimeoutStartSec=<timespan>} --- default
+        \texttt{DEFAULT\_TIMEOUT\_START = 90s}; applies from the start of activation (pre-hooks and
+        \texttt{Type=notify} readiness) until the unit is running/ready. On expiry the supervisor logs
+        \texttt{start timed out for <unit> after <N>ms}, kills the unit's cgroup/processes, drops
+        the cgroup and applies the normal failure/restart policy.
+  \item \texttt{TimeoutStopSec=<timespan>} --- overrides the CLI \texttt{--stop-grace-ms} for this
+        unit's SIGTERM grace before \texttt{cgroup.kill}.
+\end{itemize}
+Empty values reset to defaults; invalid values produce \texttt{ParseError::InvalidTimeout}.
+\texttt{Service::start\_timeout()} and \texttt{Service::stop\_timeout(default\_grace)} centralize the
+fallbacks. \texttt{ServiceState::Starting} now means ``activation not finished yet'' and is cleared
+on \texttt{READY=1} or immediate spawn for simple/forking units.
+
+\subsection{Dependency-aware activation (\texttt{supervisor.rs})}
+\texttt{Supervisor} keeps:
+\begin{itemize}[nosep]
+  \item \texttt{predecessors: BTreeMap<String, Vec<String>>} built from the DAG's ordering edges
+        (\texttt{After=}/\texttt{Before=}),
+  \item \texttt{pending\_starts: BTreeSet<String>} of units queued to start.
+\end{itemize}
+\texttt{start\_initial} queues all units and calls \texttt{advance\_starts}. For each pending unit,
+\texttt{advance\_starts}:
+\begin{enumerate}[nosep]
+  \item fails it immediately if a referenced \texttt{Requires=} unit is not loaded (log:
+        \texttt{not starting <unit>: missing required unit(s) ...}),
+  \item fails it if a loaded required unit is in state \texttt{Failed} (log:
+        \texttt{cannot start <unit>: required unit <dep> failed}),
+  \item waits while any required unit or ordering predecessor is still activating
+        (\texttt{activation\_blocks}: queued, state \texttt{Starting}, or a \texttt{Type=oneshot}
+        unit whose main process is still running),
+  \item otherwise removes it from the queue and calls \texttt{start\_service}.
+\end{enumerate}
+\texttt{After=} alone only orders; if an \texttt{After=} predecessor fails and is not required,
+the dependent still starts (systemd-like). \texttt{Requires=} without \texttt{After=} is also
+respected by waiting for the required unit to finish activating. \texttt{advance\_starts} is called
+at the top of every event-loop iteration (so state changes from SIGCHLD or control requests are
+picked up) and after control requests and restarts.
+
+\textbf{Bug found:} the first version did not call \texttt{advance\_starts} after a SIGCHLD
+changed a dependency to \texttt{Stopped}, so units waiting on a oneshot never started; the
+ordering test caught it and the loop now calls \texttt{advance\_starts} every iteration.
+
+\subsection{Asynchronous stop/restart control semantics}
+Control commands no longer block the event loop while a service stops:
+\begin{itemize}[nosep]
+  \item \texttt{STOP <unit>} calls \texttt{begin\_stop} and returns
+        \texttt{<unit>: stop requested} (or \texttt{<unit>: stopped} if there was nothing to
+        stop); the event loop completes the stop in the background.
+  \item \texttt{RESTART <unit>} sets \texttt{restart\_after\_stop = true}, calls
+        \texttt{begin\_stop} and returns \texttt{<unit>: restart requested}; \texttt{finalize\_stop}
+        starts the unit again once the stop finishes.
+  \item \texttt{STATUS} reflects live states while these transitions run.
+\end{itemize}
+
+\section{Tests and Results}
+
+\subsection{New tests in Milestone 7}
+\begin{itemize}[nosep]
+  \item \texttt{runix-core}: \texttt{units::tests::timeout\_directives} (parse, empty reset,
+        invalid values with line numbers).
+  \item \texttt{crates/runix/tests/supervisor.rs}:
+        \begin{itemize}[nosep]
+          \item \texttt{dependency\_activation\_waits\_for\_predecessors\_and\_propagates\_requires\_failure}
+                --- \texttt{app.service} \texttt{After=}+\texttt{Requires=} a 300\,ms oneshot
+                \texttt{setup.service}; \texttt{dep.service} requires a failing unit and must not
+                run; \texttt{soft.service} only has \texttt{After=} the failing unit and still starts.
+          \item \texttt{async\_pre\_hook\_does\_not\_block\_other\_services} --- a 400\,ms
+                \texttt{ExecStartPre=} in \texttt{a-slowpre.service} must not delay
+                \texttt{b-other.service}; the main exec still waits for the pre hook.
+          \item \texttt{start\_timeout\_kills\_notify\_service\_that\_never\_signals\_ready} ---
+                \texttt{TimeoutStartSec=250ms}, \texttt{Type=notify}, no \texttt{READY=1};
+                asserts \texttt{start timed out for slow.service after 250ms} and
+                \texttt{slow.service: state starting -> failed}.
+          \item \texttt{timeout\_stop\_sec\_overrides\_cli\_grace} --- \texttt{TimeoutStopSec=100ms}
+                beats \texttt{--stop-grace-ms 1000} and reaches \texttt{cgroup.kill} in under
+                800\,ms.
+        \end{itemize}
+  \item \texttt{crates/runix/tests/control.rs}:
+        \texttt{stalled\_and\_oversized\_control\_clients\_do\_not\_block\_other\_requests}
+        --- a client that connects and sends nothing, a client that sends a partial request, and a
+        5000-byte request must not prevent another \texttt{STATUS} request from completing in
+        under 500\,ms; the partial request completes successfully and the oversized one gets
+        \texttt{ERR request too long}.
+  \item \texttt{crates/runix/src/control.rs} unit tests:
+        \texttt{bind\_replaces\_stale\_socket\_and\_cleans\_up},
+        \texttt{connections\_have\_deadlines},
+        \texttt{accept\_all\_is\_nonblocking\_on\_empty\_queue},
+        \texttt{std\_listener\_sanity}.
+\end{itemize}
+
+\subsection{Bugs and issues found while implementing Milestone 7}
+\begin{enumerate}
+  \item \textbf{\texttt{main.rs} discarded the event-loop exit code.} Routing
+        \texttt{event\_loop::run} through \texttt{exit\_or\_park\_in\_pid1(mode, 0)} made the
+        fatal unit/cycle tests exit 0; fixed by changing \texttt{event\_loop::run} to return
+        \texttt{io::Result<u8>} and forwarding \texttt{code}.
+  \item \textbf{Missing \texttt{advance\_starts} after SIGCHLD.} \texttt{app.service} waiting on a
+        oneshot predecessor stayed queued forever; fixed by calling \texttt{advance\_starts} on
+        every event-loop iteration.
+  \item \textbf{\texttt{nginx\_unit\_parses} failure.} \texttt{TimeoutStopSec=} is now a supported
+        directive, so the nginx fixture no longer emits a warning for it; the test now asserts
+        \texttt{timeout\_stop == Some(5s)}.
+  \item \textbf{Oversized control request ordering.} See Section~3.2.
+  \item \textbf{Leaked test processes from a panicking test.} A failed control test panicked
+        before signaling its \texttt{runix} child, leaving 3 \texttt{runix} processes and their
+        \texttt{runix-<pid>} cgroups alive. They were killed and cleaned up; a clean passing test
+        run leaves 0 processes, 0 cgroup dirs and 0 temp dirs.
+\end{enumerate}
+
+\subsection{Final verification}
+\begin{lstlisting}[language=bash, caption={cargo test --workspace (summary)}]
+running 32 tests
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+running 18 tests
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.50s
+running 76 tests
+test result: ok. 76 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 10 tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 5 tests
+test result: ok; 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+\end{lstlisting}
+
+\begin{table}[h]
+\centering
+\caption{Verification matrix after Milestone 7}
+\begin{tabular}{p{0.32\textwidth}p{0.38\textwidth}p{0.18\textwidth}}
+\toprule
+Check & Command & Result \\
+\midrule
+Rust test suite & \texttt{cargo test --workspace} & 148 passed \\
+Lints & \texttt{cargo clippy --workspace --all-targets} & 0 warnings \\
+Static musl build & \texttt{./scripts/build-musl.sh} & runix 717\,K, runixctl 385\,K, both static \\
+Initramfs & \texttt{./scripts/mk-initramfs.sh} & 1\,431\,125 bytes \\
+Tier 2 initramfs VM & \texttt{./scripts/virsh-test.sh} & 21/21 PASS \\
+Tier 3 Void rootfs VM & \texttt{./scripts/virsh-rootfs-test.sh} & 28/28 PASS \\
+Sway WM VM & \texttt{COMPOSITOR=sway ./scripts/virsh-wm-test.sh} & 19/19 PASS \\
+Niri WM VM & \texttt{COMPOSITOR=niri ./scripts/virsh-wm-test.sh} & 20/20 PASS \\
+Leftover state & cgroups / temp dirs / processes & 0 / 0 / 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Total automated tests: 148} (32 \texttt{runix} unit + 3 control integration + 4 subreaper
+integration + 18 supervisor integration + 76 \texttt{runix-core} unit + 10 real-unit integration +
+5 \texttt{runixctl} unit).
+
+\section{What Remains}
+\begin{itemize}[nosep]
+  \item Phase C (usable OS): getty/login on the serial console, a normal user session, networking
+        (dhcpcd/udhcpc), unprivileged niri/sway via seatd groups, \texttt{runixctl
+        poweroff}/\texttt{reboot}, and testing on a real small partition.
+  \item Open items in \texttt{.continuity/ISSUES.md}: \texttt{Type=forking} exit-status
+        approximation (I-001), drop-in line numbers (I-002), \texttt{.socket}/\texttt{.timer}
+        units (I-003), getty/login (I-004), \texttt{MAINPID=} override (I-007), control
+        \texttt{START} not starting required deps (I-008), ignored hardening directives (I-009),
+        unprivileged compositor session (I-024), capture-script timing (I-025), QEMU GL
+        screendump limitation (I-026).
+  \item \texttt{runix} currently parks forever on a fatal PID~1 startup error; a future improvement
+        is a bounded emergency shutdown/reboot attempt before parking.
+\end{itemize}
+
+\section{Conclusion}
+\noindent Milestone~7 makes \texttt{runix} substantially harder to break: PID~1 no longer exits
+on fatal errors, control clients and service hooks no longer stall supervision, start/stop timeouts
+are enforced, and activation now respects the dependency graph including failure propagation.
+All existing daemon and graphical VM tests remain green, including the full Void rootfs and
+Wayland compositor boot tests.
+
+\end{document}
