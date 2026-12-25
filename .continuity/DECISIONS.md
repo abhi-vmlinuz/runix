@@ -232,3 +232,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Because: User already created `/dev/nvme0n1p5` (vfat ARCHESP) and `/dev/nvme0n1p6` (ext4 ARCHROOT); the prebuilt rootfs already contains Arch kernel/initramfs, runix, Docker, niri/sway/XFCE, elogind, getty/login and the dev units. This produces a dual-boot ESP (stock systemd or runix) in one command.
 - Verification: Script tested against temporary regular files (6 GiB root, 300 MiB ESP): exit 0, ESP contains systemd-boot + loaders + both entries, ext4 grown 1310720 -> 1572864 4K blocks. Real block-device write not performed in this session.
 - Revisit if: User prefers a fresh archinstall base (then Arch ISO is required).
+
+## D-034: GitHub Actions workflow removed; local scripts/ci.sh is the CI
+- Date: 2026-12-25
+- Chose: Delete `.github/workflows/ci.yml`; run the CI checks with `scripts/ci.sh` (fmt check, clippy `-D warnings`, cargo test, static musl build, man/completion checks; `--vm` for Tier 2/Void Tier 3/Arch interactive VM tests).
+- Over: Keeping `.github/workflows/ci.yml` active.
+- Because: GitHub Actions fails on the user's account due to GitHub billing issues; the workflow was causing failing checks despite the code being green.
+- Revisit if: GitHub Actions becomes available; the same commands can be restored from `scripts/ci.sh`.

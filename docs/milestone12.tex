@@ -172,17 +172,17 @@ The ship MCP exposes a \textbf{release pipeline} tool, not a CI test runner:
 tag, publish, verify), \texttt{ship\_verify}, \texttt{ship\_journal},
 \texttt{ship\_check}/doctor, etc. It does not run tests or GitHub Actions
 workflows. Good use for ship later: cutting signed GitHub releases and packages
-once we have a versioning/release policy. For CI tests I added
-\texttt{.github/workflows/ci.yml} running:
-\begin{lstlisting}[language=bash, caption={CI checks in .github/workflows/ci.yml}]
+once we have a versioning/release policy. CI runs locally with
+\texttt{scripts/ci.sh}, which executes:
+\begin{lstlisting}[language=bash, caption={CI checks run by scripts/ci.sh}]
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ./scripts/build-musl.sh
 \end{lstlisting}
 VM tests remain local/self-hosted because they need KVM and a host kernel.
-
-A local, offline equivalent of the CI checks is also provided:
+(The initial \texttt{.github/workflows/ci.yml} was removed because GitHub
+Actions is unavailable on this account due to billing.)
 \begin{lstlisting}[language=bash, caption={Local offline CI}]
 ./scripts/ci.sh          # fmt check, clippy -D warnings, cargo test, static musl build
 ./scripts/ci.sh --vm     # also Tier 2 initramfs, Void Tier 3 and Arch interactive VM tests

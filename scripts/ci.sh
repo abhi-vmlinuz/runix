@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Local offline CI: runs the same checks as .github/workflows/ci.yml without
+# Local offline CI: runs format check, clippy (deny warnings), unit and
+# integration tests, static musl build, and man/completion validation without
 # needing GitHub Actions. Pass --vm to also run the KVM VM tests (requires
 # /dev/kvm and built images).
 #
