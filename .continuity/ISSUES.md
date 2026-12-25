@@ -77,6 +77,10 @@ Conventions:
 
 - [ ] **I-053 (2026-12-25)**: niri + DankMaterialShell (DMS) session on Arch is not yet tested. DMS needs a session D-Bus (`dbus-run-session`), PipeWire/WirePlumber, xdg-desktop-portal backends and a polkit agent; `quickshell 0.3.2` is in Arch `extra`, DMS itself is not in official repos (AUR). Evidence: Arch package API queries; `scripts/virsh-arch-wm-test.sh` tests bare niri/sway/XFCE, not DMS. Fix idea: add a niri+DMS image mode or session startup script, wrap niri in `dbus-run-session`, and verify via in-guest `grim` capture.
 
+- [ ] **I-055 (2026-12-25)**: The XFCE/sway/niri Arch images still use `drm-perms.service` `chmod 0666` workaround and do not enable the new udev/modules-load/sysctl services; only the interactive/dev image enables them. Evidence: `scripts/build-arch-desktop.sh` enabled lists. Fix idea: enable udev/modules-load/sysctl for all Arch desktop images and drop `drm-perms.service`.
+
+- [ ] **I-056 (2026-12-25)**: `.github/workflows/ci.yml` was added but has not been executed on GitHub; `ship` is a release pipeline tool, not a CI test runner. Evidence: `.github/workflows/ci.yml`, ship MCP tool list (ship_release/verify/journal only). Fix idea: push and verify the workflow, and evaluate `ship` for tagged releases later.
+
 ## Fixed
 
 - [x] **I-013 (fixed 2026-12-25 in 99dfc63)**: Services inherited the runix process environment instead of a clean one. Evidence: M3 review; `ChildTable::spawn` used `cmd.envs(...)` without `env_clear()`. Fixed with `env_clear()` + `DEFAULT_SERVICE_PATH` + unit env.
@@ -116,3 +120,5 @@ Conventions:
 - [x] **I-041 (fixed 2026-12-25 in ad8e97b)**: Arch desktop Phase 1 (Wayland + seatd as unprivileged user) not yet validated. Fixed: `scripts/build-arch-desktop.sh` + `scripts/virsh-arch-wm-test.sh`; sway with pixman on 2D virtio-gpu captured via `virsh screenshot` + OCR (`RUNIX_WM_OK`), and niri with virgl captured in-guest via `grim`; both 28/28 assertions, unprivileged `arch` (uid 1000) in `seatd` logs, `/run/user/1000` mode 0700, `dbus-broker` supervised, `runixctl status` works in the compositor terminal.
 
 - [x] **I-050 (fixed 2026-12-25 in afe5161)**: No interactive console login, network or package installation in the Arch VM. Fixed: `getty-tty1.service` (agetty on tty1), `network.service` (dhcpcd on QEMU user networking after loading virtio_net/net_failover/failover), test passwords `root:runix`/`arch:runix`, and `scripts/virsh-arch-interactive-test.sh` (31/31 PASS: runtime dir 0700, DHCP 10.0.2.15, `pacman -Sy`, installing `sl`, `runixctl poweroff`, clean poweroff).
+
+- [x] **I-054 (fixed 2026-12-25 in e4af7a7)**: Dev-ready Arch VM had no udev/modules-load/sysctl services, cgroup controllers were not enabled, and Docker/K8s were untested. Fixed: Arch's own kernel/initramfs, udev/modules-load/udev-trigger/sysctl services, `enable_controllers_in` in `cgroups.rs`, containerd/docker services and package; interactive test 43/43 PASS including `docker run hello-world` and package install.

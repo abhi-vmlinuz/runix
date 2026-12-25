@@ -3,10 +3,12 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-Interactive Arch VM is working (hostname now `runix-arch`, login prompt verified; latest commit 43f68a9). PR #2 contains the complete Arch desktop/interactive work and is being merged at the user's request. Continuity refreshed after the architecture discussion (D-027, D-028). Decision: defer `.socket` unit activation for now; niri + DMS needs a session D-Bus and user daemons, not PID 1 socket units. Arch guests remain glibc with static-musl runix. `scripts/virsh-arch-interactive-test.sh` passes 31/31 assertions: tty1 getty login, `/run/user/1000` mode 0700, DHCP lease 10.0.2.15 via `dhcpcd`, `pacman -Sy`, installing `sl`, `runixctl poweroff` and clean PowerOff. Persistent domain `runix-arch-live` is running for use in virt-manager (login root/runix or arch/runix). Rust suite: 152 tests pass; clippy clean; static musl binaries; Tier 2 initramfs 21/21; Void Tier 3 28/28; Arch cloud 25/25; Arch sway 28/28; Arch niri 28/28; Arch XFCE 29/29; interactive Arch 31/31.
+Dev-ready Arch VM works and is committed in e4af7a7. The interactive image boots Arch's own kernel 7.3.8-arch1-1 + initramfs with `init=/sbin/runix`; supervised modules-load/udev/udev-trigger/sysctl/containerd/docker, plus journald/dbus-broker/elogind/polkit/control-socket-perms/network/getty-tty1/sshdgenkeys/sshd. `runix` PID 1 enables all cgroup v2 controllers at startup. `scripts/virsh-arch-interactive-test.sh`: **43/43 PASS**: udev ok, sysctl ip_forward=1 ok, cgroup controllers ok, eth0 DHCP + resolv/DNS ok, `pacman -Sy` ok, install `sl` ok, Docker daemon ok, `docker run --rm hello-world` -> "Hello from Docker!", `runixctl poweroff` -> clean PowerOff. Rust suite: **153 tests pass**; clippy `-D warnings` clean. Login prompt screenshot shows `runix-arch login:`; credentials root/runix and arch/runix. Docs: docs/milestone12.tex/pdf.
+
+Latest remote state: PR #2 merged as 7da259f (origin/main); local main additionally has e4af7a7 (to be pushed as PR #3).
 
 ## Current task
-- Goal: none in flight; continuity updated after design discussion about `.socket` and niri+DMS.
+- Goal: none in flight; dev-ready Arch VM delivered.
 - In scope (files/dirs): none.
 - Out of scope: none.
 - Done when: n/a.
@@ -14,27 +16,25 @@ Interactive Arch VM is working (hostname now `runix-arch`, login prompt verified
 
 ## Last session
 - Done:
-  - Added `runixctl poweroff`/`reboot` protocol and CLI (committed in a87b500 earlier in this branch).
-  - Added Arch interactive image mode (`WM_COMPOSITOR=interactive`): `getty-tty1.service`, `network.service` (dhcpcd), virtio_net/net_failover/failover modules, test passwords, interactive boot test.
-  - Fixed dbus-broker wrapper READY ordering (`NOTIFY_SOCKET=` cleared for systemd-socket-activate; wrapper sends READY after chmod 0666) to eliminate polkit restart race.
-  - Verified interactive VM: 31/31 assertions, login screenshot `target/runix-arch-login.png`; live domain `runix-arch-live` running.
-  - Wrote docs/milestone11.tex/pdf.
+  - Booted Arch's own kernel + initramfs with runix (all modules match).
+  - Added modules-load/udev/udev-trigger/sysctl/containerd/docker services and module/sysctl configs; added cgroup controller enablement in `crates/runix/src/cgroups.rs` + unit test.
+  - Fixed interactive boot test: wait for eth0 (docker0 was matching), wait for resolv.conf/DNS before pacman; accept initramfs-pre-mounted /sys and /sys/fs/cgroup.
+  - Verified 43/43 assertions incl Docker hello-world, 153 Rust tests, clippy -D warnings clean; wrote docs/milestone12.tex/pdf and added .github/workflows/ci.yml.
+  - Documented musl NSS caveat in `crates/runix/src/users.rs` and milestone12 doc.
 - Half-finished (files touched, what's missing): none.
 
 ## Next up
-1. Build a niri + DankMaterialShell (DMS) session test on Arch: `dbus-run-session` around niri, spawn PipeWire/WirePlumber/portals/polkit agent/DMS (I-053).
-2. Verify real PAM login session + unprivileged `startxfce4`/Xorg (I-052), then optional lightdm/display manager.
-3. `.socket` activation is deferred (D-027); if needed, implement minimal systemd-compatible subset later (I-003/I-044) or switch guest dbus to `dbus-daemon --system --nofork --nopidfile`.
-4. Address remaining open issues: I-001, I-002, I-003, I-004, I-007, I-008, I-009, I-011, I-012, I-024, I-025, I-026, I-032, I-034, I-035, I-036, I-037, I-038, I-042, I-043, I-044, I-045, I-046, I-047, I-048, I-049, I-051, I-052.
-4. Merge PR #2 after user reviews.
+1. Create PR #3 from main (local commits beyond origin/main) and leave it open for user review/merge.
+2. Real unprivileged desktop session: login as `arch` on tty1, start niri/sway/XFCE using `pam_elogind` session (I-052); test niri + DankMaterialShell under `dbus-run-session` (I-053).
+3. 50 GB bare-metal partition test using Arch's own kernel/initramfs and `init=/sbin/runix`.
+4. Remaining open issues: I-001, I-002, I-003, I-004, I-007, I-008, I-009, I-011, I-012, I-024, I-025, I-026, I-032, I-034, I-035, I-036, I-037, I-038, I-042, I-043, I-044, I-045, I-046, I-047, I-048, I-049, I-051 done, I-052, I-053, I-055, I-056.
 
 ## Open questions / blockers
-- None blocking. Interactive VM uses `(none)` hostname (I-051) and test-only passwords `runix`.
+- None blocking.
 
 ## Noticed, not touched
-- QEMU user networking gives DHCP 10.0.2.15/24 and DNS 10.0.2.3; verified in guest.
-- Sway/niri/XFCE desktop images still use root-started Xorg for XFCE and root-run compositor units; interactive image has login.
-- `.socket` support deferred (D-027); DMS+niri session uses `dbus-run-session`, not PID 1 socket units.
+- Arch initramfs itself runs systemd briefly before switch_root and prints terminal escape sequences to serial; harmless.
+- Interactive test now requires network access to Arch mirror and Docker Hub for `pacman -Sy` / `hello-world`.
 
 ## Don't redo
 - Do not add a background sync agent between systemd and runix directories (D-023).
@@ -47,7 +47,7 @@ Interactive Arch VM is working (hostname now `runix-arch`, login prompt verified
 - guestfish: one command per line, no `;` chaining; use `stat`, not `ls -l`.
 - Arch `sshd.service` is `Type=notify-reload` and requires `sshdgenkeys.service` for host keys.
 - pacman in user-namespace chroot: comment `DownloadUser = alpm`, `CheckSpace`, set `SigLevel = Never` (test image only).
-- `dbus-broker-launch` needs journald socket and inherited listener; systemd-socket-activate sends READY too early, wrapper clears NOTIFY_SOCKET for it and sends READY after chmod 0666.
-- Xorg needs `-keeptty -logfile /dev/stderr` when supervised without a tty; `/tmp/.X11-unix` and `/tmp/.ICE-unix` must be 1777.
-- `$NOTIFY_SOCKET` in ExecStart is expanded by the parser at parse time; use `$$NOTIFY_SOCKET` for shell runtime expansion.
-- Boot test must be opt-in (`runix.boot_test=1`) so the same image can be used live; tests use overlays.
+- `systemd-socket-activate` sends READY too early and creates sockets 0644; wrapper clears NOTIFY_SOCKET and chmods 0666 before sending READY.
+- `$NOTIFY_SOCKET` in ExecStart is expanded at parse time; use `$$NOTIFY_SOCKET` for shell runtime expansion.
+- In Arch VM boot tests, wait for `eth0` explicitly (`docker0` may appear first) and for non-127.0.0.53 resolv.conf/DNS before running pacman/docker.
+- `virsh screenshot` cannot capture virtio-gpu-gl (virgl) scanout; use sway/pixman for QEMU screenshot or in-guest grim for niri.
