@@ -120,6 +120,26 @@ controller setup, which belongs to the cgroup manager.
 
 \subsection{Socket activation: needed? ``too systemd-ish''?}
 \begin{itemize}[nosep]
+  \item \textbf{\texttt{.sock} vs \texttt{.socket}.} They are different things:
+        \texttt{/var/run/docker.sock} (usually a symlink to
+        \texttt{/run/docker.sock}) is the Unix domain socket file created by
+        \texttt{dockerd}, which the \texttt{docker} CLI connects to.
+        \texttt{docker.socket} is a systemd \emph{unit file} describing a
+        listening socket that systemd can create and use for lazy activation;
+        when present, \texttt{docker.service} is started with
+        \texttt{-H fd://} and receives the listening fd. Under runix we do not
+        load \texttt{docker.socket}; we run \texttt{dockerd
+        --host=unix:///var/run/docker.sock} directly and it creates the same
+        \texttt{.sock} file. The CLI is unaffected.
+  \item \textbf{Long-term impact of skipping \texttt{docker.socket}.}
+        Functionally none for local development: Docker works, runix supervises
+        \texttt{dockerd}/\texttt{containerd}, restarts them on failure, and
+        places them in the service cgroup. You only lose systemd's lazy start
+        (dockerd runs from boot instead of starting on first \texttt{docker} CLI
+        connection) and systemd-level socket-unit dependency ordering. You can
+        still avoid running it permanently by not enabling
+        \texttt{docker.service} and starting it with
+        \texttt{runixctl start docker.service}.
   \item \textbf{runit has no socket activation.} Socket activation predates
         systemd (inetd, macOS launchd), but the \texttt{.socket} unit format and
         the \texttt{LISTEN\_FDS}/\texttt{LISTEN\_PID} protocol were popularized
@@ -161,6 +181,14 @@ cargo test --workspace
 ./scripts/build-musl.sh
 \end{lstlisting}
 VM tests remain local/self-hosted because they need KVM and a host kernel.
+
+A local, offline equivalent of the CI checks is also provided:
+\begin{lstlisting}[language=bash, caption={Local offline CI}]
+./scripts/ci.sh          # fmt check, clippy -D warnings, cargo test, static musl build
+./scripts/ci.sh --vm     # also Tier 2 initramfs, Void Tier 3 and Arch interactive VM tests
+\end{lstlisting}
+It runs the same commands locally and prints
+\texttt{== LOCAL CI PASSED} on success; no GitHub payments or network are required for the non-VM checks (VM tests need local images and KVM).
 
 \subsection{Privileged vs unprivileged sessions: how a normal OS does it}
 In a normal Linux system:
@@ -325,6 +353,38 @@ The full Rust test suite is \textbf{153 tests} (33 \texttt{runix} unit, 5
 control integration, 4 subreaper integration, 18 supervisor integration, 78
 \texttt{runix-core} unit, 10 real-unit integration, 5 \texttt{runixctl} unit),
 and clippy is clean.
+
+\section{Installing DMS (Dux Modular Shell) in the Arch VM}
+The interactive Arch image provides a normal tty1 login (\texttt{arch} /
+\texttt{runix}, passwordless sudo via \texttt{/etc/sudoers.d/arch}) with DHCP
+networking. The official DMS/Dux installer is the same command as on any Arch
+machine:
+\begin{lstlisting}[language=bash, caption={Installing DMS from the VM console}]
+# log in on tty1 as arch (password: runix), then:
+curl -fsSL https://install.duxlabs.dev | sh
+\end{lstlisting}
+The script (\texttt{install.duxlabs.dev}) refuses to run as root, downloads
+\texttt{duxinstall-amd64.gz} and its \texttt{.sha256} from the latest
+\texttt{github.com/duxlabs-dev/dux-shell} release, verifies the checksum and
+executes the interactive installer. Arch also carries the packaged shell:
+\texttt{extra/dux-shell 2.2.1} (with \texttt{extra/dux-qt-runtime 0.4.89},
+\texttt{extra/quickshell 0.3.2}, \texttt{extra/matugen 4.2.0}), installable via
+\texttt{sudo pacman -S dux-shell}.
+
+Because \texttt{runix} does not provide a \texttt{systemd --user} instance,
+\texttt{systemctl --user} commands from the installer will fail. Start the
+session manually instead:
+\begin{lstlisting}[language=bash, caption={Manual niri + DMS session without systemd --user}]
+# option A: wrap the compositor in a session bus
+dbus-run-session -- niri
+
+# option B: add to ~/.config/niri/config.kdl
+#   spawn-at-startup "dms" "run"
+# and run niri as usual (optionally with dbus-run-session)
+\end{lstlisting}
+PipeWire/WirePlumber and the \texttt{xdg-desktop-portal} backends should be started
+inside the same session (from niri's \texttt{spawn-at-startup} or a session
+script).
 
 \section{Problems Hit and Fixes}
 \begin{enumerate}

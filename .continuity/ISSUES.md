@@ -81,6 +81,8 @@ Conventions:
 
 - [ ] **I-056 (2026-12-25)**: `.github/workflows/ci.yml` was added but has not been executed on GitHub; `ship` is a release pipeline tool, not a CI test runner. Evidence: `.github/workflows/ci.yml`, ship MCP tool list (ship_release/verify/journal only). Fix idea: push and verify the workflow, and evaluate `ship` for tagged releases later.
 
+- [ ] **I-057 (2026-12-25)**: DMS/Dux Shell + niri has not been installed and rendered inside the runix Arch VM yet. Installer `curl -fsSL https://install.duxlabs.dev | sh` (refuses root, downloads sha256-verified `duxinstall-amd64.gz` from `duxlabs-dev/dux-shell`) and `extra/dux-shell 2.2.1` exist; systemd `--user` steps will fail without a user systemd instance. Evidence: fetched installer script and README; no VM run yet. Fix idea: run the installer as `arch` in a VM, start `dbus-run-session -- niri` with `spawn-at-startup "dms" "run"`, capture via grim.
+
 ## Fixed
 
 - [x] **I-013 (fixed 2026-12-25 in 99dfc63)**: Services inherited the runix process environment instead of a clean one. Evidence: M3 review; `ChildTable::spawn` used `cmd.envs(...)` without `env_clear()`. Fixed with `env_clear()` + `DEFAULT_SERVICE_PATH` + unit env.

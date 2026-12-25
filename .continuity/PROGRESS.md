@@ -5,7 +5,9 @@ _Rewrite this file each session. Don't let it grow forever._
 ## Last known state
 Dev-ready Arch VM works and is committed in e4af7a7. The interactive image boots Arch's own kernel 7.3.8-arch1-1 + initramfs with `init=/sbin/runix`; supervised modules-load/udev/udev-trigger/sysctl/containerd/docker, plus journald/dbus-broker/elogind/polkit/control-socket-perms/network/getty-tty1/sshdgenkeys/sshd. `runix` PID 1 enables all cgroup v2 controllers at startup. `scripts/virsh-arch-interactive-test.sh`: **43/43 PASS**: udev ok, sysctl ip_forward=1 ok, cgroup controllers ok, eth0 DHCP + resolv/DNS ok, `pacman -Sy` ok, install `sl` ok, Docker daemon ok, `docker run --rm hello-world` -> "Hello from Docker!", `runixctl poweroff` -> clean PowerOff. Rust suite: **153 tests pass**; clippy `-D warnings` clean. Login prompt screenshot shows `runix-arch login:`; credentials root/runix and arch/runix. Docs: docs/milestone12.tex/pdf.
 
-Latest remote state: PR #2 merged as 7da259f (origin/main); local main additionally has e4af7a7 (to be pushed as PR #3).
+Latest remote state: PR #2 merged as 7da259f (origin/main); PR #3 is OPEN (branch feat/arch-dev-ready) with e4af7a7 + 1faf424 (and this local CI / DMS doc commit after push).
+Local offline CI: `scripts/ci.sh` (fmt, clippy -D warnings, cargo test 153, static musl build; `--vm` adds Tier 2/Void Tier 3/Arch interactive VM tests) passes.
+DMS/Dux in the live Arch VM: run `curl -fsSL https://install.duxlabs.dev | sh` as `arch` on tty1 (installer refuses root; sha256-verified duxinstall binary from duxlabs-dev/dux-shell); `extra/dux-shell 2.2.1` is also available via pacman. Use `dbus-run-session -- niri` and `spawn-at-startup "dms" "run"` because there is no systemd --user.
 
 ## Current task
 - Goal: none in flight; dev-ready Arch VM delivered.

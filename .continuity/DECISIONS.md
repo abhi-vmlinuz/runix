@@ -200,3 +200,11 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Verification: `./scripts/virsh-arch-interactive-test.sh` -> **43/43 PASS**: udev ok, sysctl ip_forward=1 ok, root subtree_control includes cpu/memory/pids, eth0 DHCP, resolv.conf/DNS ok, pacman -Sy ok, install `sl` ok, Docker daemon ok, `docker run --rm hello-world` prints "Hello from Docker!", runixctl poweroff -> clean PowerOff. Rust suite 153 tests pass; clippy -D warnings clean.
 - Caveat documented: static musl runix resolves User=/Group= via local /etc/passwd and /etc/group only (no glibc NSS modules like SSSD/LDAP); guest rootfs stays glibc so all applications run normally.
 - Revisit if: `.socket` units are needed for systemd packages; then add minimal socket activation rather than embedding systemd.
+
+## D-030: Local offline CI script; DMS/Dux installer requires no change to runix
+- Date: 2026-12-25
+- Chose: Add `scripts/ci.sh` running `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `./scripts/build-musl.sh`, and (with `--vm`) the Tier 2/Tier 3/interactive VM tests. Keep `.github/workflows/ci.yml` for when GitHub Actions is usable; `ship` is a release pipeline (build/package/sign/publish), not a test CI.
+- Chose: Document DMS/Dux installation inside the Arch VM as the normal user flow: log in as `arch` on tty1 (password `runix`, passwordless sudo), run `curl -fsSL https://install.duxlabs.dev | sh` (script refuses root; downloads and sha256-verifies `duxinstall-amd64.gz` from `duxlabs-dev/dux-shell` releases); `extra/dux-shell 2.2.1` also exists in Arch official repos. Since runix has no `systemd --user`, skip `systemctl --user` and use `dbus-run-session -- niri` plus `spawn-at-startup "dms" "run"` in `~/.config/niri/config.kdl`.
+- Over: Requiring GitHub Actions for CI, or adding systemd user-linking to runix.
+- Because: User cannot run GitHub CI due to billing, and DMS needs a user session bus, not PID 1 changes.
+- Revisit if: `.socket` units are implemented or a local CI runner is needed for VM tests.
