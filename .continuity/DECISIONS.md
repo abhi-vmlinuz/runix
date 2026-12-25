@@ -146,3 +146,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Using Void alone for full-system testing, which requires hand-writing a `.service` wrapper for every runit `/etc/sv/<svc>/run` script, and Hyprland is not packaged in Void.
 - Because: Arch packages ship real `.service` units, and Arch `extra` has `hyprland` 0.57.2, `niri` 26.04 and `sway` 1.12. The Arch image boots with `init=/sbin/runix` and ran Arch's own `sshdgenkeys.service` + `sshd.service` with ordering, `READY=1`, cgroup placement, control socket and clean poweroff (25/25 assertions, commit 57a6400).
 - Revisit if: Arch systemd-unit assumptions become too coupled to systemd internals; Void remains the fallback minimal rootfs.
+
+## D-023: Native unit namespace `/etc/runix/system` first, systemd directories read-only fallback, no sync daemon
+- Date: 2026-12-25
+- Chose: `DEFAULT_UNIT_DIRS` = `/etc/runix/system`, `/run/runix/system`, `/usr/lib/runix/system`, then `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system` (highest priority first). Enablement stays explicit via `/etc/runix/enabled/` symlinks. Added `runixctl cat <unit>` (shows resolved base + drop-ins with source path header) and `runixctl override <unit>` (copies the resolved unit file into the first/native unit dir so admins can edit a local copy). Symlinks to `/dev/null` in a higher-priority dir mask the unit. No background sync agent/daemon.
+- Over: A helper daemon syncing `/etc/systemd/system` into `/etc/runix`, only mirroring systemd directory names (no runix identity), or auto-copying all package units into a single directory.
+- Because: Package managers install units naturally (`/usr/lib/systemd/system`), admins override in `/etc/runix/system` (native) or `/etc/systemd/system` (compat), runix keeps an unmistakable footprint, and there is no duplicated state or race with package management. The systemd unit file is only a front-end input format: the init/supervisor/event loop/cgroup/log/notify/control implementation is runix's own, so this is not a wrapper around systemd.
+- Revisit if: `.wants` directory compatibility or a package-manager hook is needed.

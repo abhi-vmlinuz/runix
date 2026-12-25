@@ -23,6 +23,8 @@ pub enum Request {
     Restart(String),
     Enable(String),
     Disable(String),
+    Cat(String),
+    Override(String),
 }
 
 impl Request {
@@ -55,6 +57,8 @@ impl Request {
             "RESTART" => Ok(Request::Restart(single_unit(&rest)?)),
             "ENABLE" => Ok(Request::Enable(single_unit(&rest)?)),
             "DISABLE" => Ok(Request::Disable(single_unit(&rest)?)),
+            "CAT" => Ok(Request::Cat(single_unit(&rest)?)),
+            "OVERRIDE" => Ok(Request::Override(single_unit(&rest)?)),
             other => Err(format!("unknown command: {other}")),
         }
     }
@@ -68,6 +72,8 @@ impl Request {
             Request::Restart(unit) => format!("RESTART {unit}"),
             Request::Enable(unit) => format!("ENABLE {unit}"),
             Request::Disable(unit) => format!("DISABLE {unit}"),
+            Request::Cat(unit) => format!("CAT {unit}"),
+            Request::Override(unit) => format!("OVERRIDE {unit}"),
         }
     }
 }
@@ -153,6 +159,8 @@ mod tests {
             Request::Restart("getty@ttyS0.service".into()),
             Request::Enable("ssh.service".into()),
             Request::Disable("ssh.service".into()),
+            Request::Cat("sshd.service".into()),
+            Request::Override("sshd.service".into()),
         ] {
             let wire = request.to_wire();
             assert_eq!(Request::parse(&wire).unwrap(), request);

@@ -49,6 +49,12 @@ Conventions:
 
 - [ ] **I-036 (2026-12-25)**: The Arch cloud-image test still runs all services as root; no getty/login, no unprivileged user session, no network, and only 4 units are loaded (not the full systemd catalog). Evidence: `scripts/virsh-arch-test.sh` units and `arch-boot-test.sh`. Fix idea: add getty/login, systemd-networkd/dhcpcd, udev, dbus, and an unprivileged Hyprland/niri/sway session.
 
+- [ ] **I-037 (2026-12-25)**: `runix` does not read systemd's `<target>.wants/` / `<target>.requires/` symlink directories or `default.target`; enablement is only `/etc/runix/enabled/`. Evidence: `crates/runix-core/src/units/loader.rs::dropin_files`/`load_units` and `crates/runix/src/supervisor.rs::load_units` only inspect the enabled dir. Fix idea: when the enabled dir is empty (or as an option), enumerate `*.wants/*.service` under the systemd unit dirs for a default target.
+
+- [ ] **I-038 (2026-12-25)**: `runixctl override <unit>` copies only the resolved base unit file into `/etc/runix/system/<unit>.service`; drop-in files (`<unit>.d/*.conf`) stay in their original directories. Evidence: `Supervisor::handle_request` `Request::Override` uses `std::fs::copy(&source, &dest)`. Fix idea: document this clearly or offer copying merged text.
+
+- [ ] **I-039 (2026-12-25)**: XFCE/desktop environment on Arch is not tested yet. Arch official repos have `xorg-server`, `xorg-xinit`, `lightdm`, `lightdm-gtk-greeter`, `xfce4-session`, `xfwm4`, `xfce4-panel`, `xfce4-settings`, `thunar` in `extra`, and `hyprland`/`niri`/`sway`; `elogind` is not in official Arch repos, so an unprivileged Xorg session needs a workaround (root Xorg, AUR elogind, or display manager behavior to be tested). Evidence: Arch package API queries, not yet installed in the VM.
+
 ## Fixed
 
 - [x] **I-013 (fixed 2026-12-25 in 99dfc63)**: Services inherited the runix process environment instead of a clean one. Evidence: M3 review; `ChildTable::spawn` used `cmd.envs(...)` without `env_clear()`. Fixed with `env_clear()` + `DEFAULT_SERVICE_PATH` + unit env.
@@ -82,3 +88,5 @@ Conventions:
 - [x] **I-030 (fixed 2026-12-25 in 337563e)**: Units started in graph order without waiting for `After=` predecessors to finish activating or propagating `Requires=` failures. Fixed with `pending_starts`, `predecessors`, `activation_blocks`, and `advance_starts`; tests `dependency_activation_waits_for_predecessors_and_propagates_requires_failure`, `async_pre_hook_does_not_block_other_services`, `start_timeout_kills_notify_service_that_never_signals_ready`, `timeout_stop_sec_overrides_cli_grace`, and `stalled_and_oversized_control_clients_do_not_block_other_requests` were added.
 
 - [x] **I-033 (fixed 2026-12-25 in 57a6400)**: No systemd-native distro had been booted with runix. Fixed: official Arch Linux cloud image boots with `init=/sbin/runix`, running Arch's own `sshdgenkeys.service` then `sshd.service` (Type=notify-reload mapped to Notify), plus `systemd-notify` and oneshot demo units; `scripts/virsh-arch-test.sh` verifies 25/25 assertions and clean poweroff.
+
+- [x] **I-040 (fixed 2026-12-25 in this commit)**: Default unit search paths did not include systemd directories, so Arch package units had to be copied into `/etc/runix/units`. Fixed in this commit: native namespace `/etc/runix/system` (+ `/run/runix/system`, `/usr/lib/runix/system`) followed by read-only systemd dirs `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system`; added mask support and `runixctl cat/override`; Arch VM test now loads `sshd.service`/`sshdgenkeys.service` directly from `/usr/lib/systemd/system` via enabled symlinks and passes 25/25.

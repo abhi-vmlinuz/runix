@@ -26,6 +26,8 @@ COMMANDS:
     restart <UNIT>     Stop then start a unit
     enable <UNIT>      Enable a unit (symlink in the enabled directory)
     disable <UNIT>     Disable a unit (remove the enabled symlink)
+    cat <UNIT>         Print the resolved unit text (base + drop-ins)
+    override <UNIT>    Copy the resolved unit into the native override directory
     -h, --help          Show this help and exit
     -V, --version       Show version and exit
 
@@ -88,7 +90,7 @@ impl Cli {
                 }
                 Request::Status
             }
-            "START" | "STOP" | "RESTART" | "ENABLE" | "DISABLE" => {
+            "START" | "STOP" | "RESTART" | "ENABLE" | "DISABLE" | "CAT" | "OVERRIDE" => {
                 if positionals.len() != 1 {
                     return Err(format!("{command} requires exactly one unit name"));
                 }
@@ -199,6 +201,12 @@ mod tests {
 
         let cli = Cli::parse(args(&["disable", "demo.service"])).unwrap();
         assert_eq!(cli.request, Some(Request::Disable("demo.service".into())));
+
+        let cli = Cli::parse(args(&["cat", "demo.service"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Cat("demo.service".into())));
+
+        let cli = Cli::parse(args(&["override", "demo.service"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Override("demo.service".into())));
     }
 
     #[test]

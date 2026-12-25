@@ -3,35 +3,37 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-Arch Linux cloud image boot with runix as PID 1 is validated and committed in 57a6400 (after PR #1 merge a4c30c1). All previous checks remain green: 148 Rust tests, clippy clean, static musl builds, Tier 2 initramfs VM 21/21, Tier 3 Void rootfs VM 28/28, sway WM VM 19/19, niri WM VM 20/20, and new Arch cloud image test 25/25. Decision D-022: Arch is the primary full-system/systemd-unit test bed; Void remains for initramfs and second-distro coverage.
+Arch Linux cloud image boots with runix as PID 1 and now resolves Arch's own `/usr/lib/systemd/system` units directly through the systemd-compatible default search path. Native namespace is `/etc/runix/system` (with `/run/runix/system`, `/usr/lib/runix/system`), followed read-only by `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system`; enablement stays `/etc/runix/enabled/` symlinks; `runixctl cat` and `runixctl override` added; `/dev/null` symlink masking supported. 151 Rust tests pass (32 runix unit, 4 control integration, 4 subreaper integration, 18 supervisor integration, 78 runix-core unit, 10 real_units, 5 runixctl unit), clippy clean. VM tests: Tier 2 initramfs 21/21, Void Tier 3 rootfs 28/28, sway WM 19/19, niri WM 20/20, Arch cloud image 25/25. Latest commit: see git log (this session's commit "feat: add /etc/runix/system namespace and runixctl cat/override").
 
 ## Current task
-- Goal: none in flight; Arch base boot validated, awaiting next request (likely Arch desktop / Phase C).
-- In scope (files/dirs): none right now.
+- Goal: none in flight; service search hierarchy and identity question resolved.
+- In scope (files/dirs): none (awaiting next request).
 - Out of scope: none.
 - Done when: n/a.
 - Status: complete.
 
 ## Last session
 - Done:
-  - Initialized continuity after PR #1 merge; downloaded/verified Arch cloud image; injected runix via guestfish; booted Arch btrfs root with host kernel and `init=/sbin/runix`; verified Arch sshdgenkeys + sshd (READY=1), systemd-notify demo, oneshot, runixctl, clean poweroff.
-  - Wrote scripts/virsh-arch-test.sh + scripts/arch-boot-test.sh and docs/milestone8.tex/pdf.
-  - Verified Arch official repos have hyprland 0.57.2, niri 26.04, sway 1.12.
+  - Answered the "systemd wrapper vs runix identity" question: no sync daemon; native `/etc/runix/system` namespace first, systemd unit dirs as read-only fallback; added `runixctl cat` and `runixctl override`; mask support; updated scripts/docs to `/etc/runix/system`.
+  - Verified Arch test (25/25) uses real Arch `sshd.service`/`sshdgenkeys.service` from `/usr/lib/systemd/system` with enabled symlinks; Tier 2 (21/21), Void Tier 3 (28/28), sway WM (19/19), niri WM (20/20) all re-run green.
+  - Updated docs/milestone8.tex/pdf with service discovery and XFCE/compositor guidance.
 - Half-finished (files touched, what's missing): none.
 
 ## Next up
-1. Arch desktop test: install/inject Hyprland (or niri/sway) + Mesa + DRM modules into Arch image and verify graphical session via `virsh screenshot` / in-guest capture.
-2. Arch usable-OS basics: getty/login, network (systemd-networkd or dhcpcd), udev/dbus/elogind, unprivileged user session.
-3. Keep Void tests green (Tier 2, Tier 3, WM) as second distro/initramfs coverage.
-4. Remaining supervisor issues: I-001, I-002, I-003, I-004, I-007, I-008, I-024, I-025, I-026, I-032, I-034, I-035, I-036.
+1. Arch desktop: install a compositor/DE (Hyprland/niri/sway or XFCE) into the Arch VM and verify with a screenshot.
+2. Add getty/login, network (systemd-networkd), udev/dbus/polkit for a usable Arch installation.
+3. Address open issues: I-001, I-002, I-003, I-004, I-007, I-008, I-024, I-025, I-026, I-032, I-034, I-035, I-036, I-037, I-038, I-039.
+4. Push these local commits (`57a6400`, `83e519a`, and this commit) via a PR/merge if desired.
 
 ## Open questions / blockers
 - None blocking.
+- XFCE unprivileged Xorg on Arch: no official elogind; needs testing with root Xorg / lightdm / AUR elogind.
 
 ## Noticed, not touched
-- `Wants=` units are not auto-started (I-034); `BARRIER=1` notify field logged noisily (I-035).
+- `runixctl override` does not copy drop-ins (I-038); systemd `.wants` dirs not read (I-037).
 
 ## Don't redo
+- Do not add a background sync agent between systemd and runix directories (D-023).
 - Do not use `rustix::process::set_child_subreaper(None)` (clears the flag); use `libc::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)`.
 - Do not use `[ -s ]` on cgroupfs/procfs virtual files; read content instead.
 - Do not put `<serial>` outside `<devices>` in libvirt XML.

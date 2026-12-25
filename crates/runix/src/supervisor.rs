@@ -554,6 +554,48 @@ impl Supervisor {
                     Err(err) => Response::Err(format!("cannot disable {name}: {err}")),
                 }
             }
+            Request::Cat(unit) => {
+                let name = runix_core::units::normalize_unit_name(unit);
+                match self.loader.read_unit_text(&name) {
+                    Ok((path, text)) => {
+                        let mut lines = vec![format!("# {}", path.display())];
+                        lines.extend(text.lines().map(str::to_string));
+                        Response::Ok(lines)
+                    }
+                    Err(err) => Response::Err(format!("cannot read {name}: {err}")),
+                }
+            }
+            Request::Override(unit) => {
+                let name = runix_core::units::normalize_unit_name(unit);
+                let Some(override_dir) = self.loader.dirs().first().cloned() else {
+                    return Response::Err("no unit directories configured".to_string());
+                };
+                let dest = override_dir.join(&name);
+                let source = match self.loader.find_unit_file(&name) {
+                    Some(path) => path,
+                    None => return Response::Err(format!("unit not found: {name}")),
+                };
+                if source == dest {
+                    return Response::Err(format!(
+                        "{name} is already overridden at {}",
+                        dest.display()
+                    ));
+                }
+                if let Err(err) = std::fs::create_dir_all(&override_dir) {
+                    return Response::Err(format!(
+                        "cannot create {}: {err}",
+                        override_dir.display()
+                    ));
+                }
+                match std::fs::copy(&source, &dest) {
+                    Ok(_) => Response::Ok(vec![format!(
+                        "overridden {name}: {} -> {}",
+                        source.display(),
+                        dest.display()
+                    )]),
+                    Err(err) => Response::Err(format!("cannot override {name}: {err}")),
+                }
+            }
         }
     }
 

@@ -69,18 +69,20 @@ EOF
 
 GF_SCRIPT="$INJECT_DIR/inject.guestfish"
 cat > "$GF_SCRIPT" <<EOF
-mkdir-p /etc/runix/units
+mkdir-p /etc/runix/system
 mkdir-p /etc/runix/enabled
 upload $RUNIX_BIN /sbin/runix
 chmod 0755 /sbin/runix
 upload $RUNIXCTL_BIN /usr/bin/runixctl
 chmod 0755 /usr/bin/runixctl
-cp /usr/lib/systemd/system/sshd.service /etc/runix/units/sshd.service
-cp /usr/lib/systemd/system/sshdgenkeys.service /etc/runix/units/sshdgenkeys.service
-upload $INJECT_DIR/arch-oneshot.service /etc/runix/units/arch-oneshot.service
-upload $INJECT_DIR/arch-notify-demo.service /etc/runix/units/arch-notify-demo.service
+upload $INJECT_DIR/arch-oneshot.service /etc/runix/system/arch-oneshot.service
+upload $INJECT_DIR/arch-notify-demo.service /etc/runix/system/arch-notify-demo.service
 upload $ROOT_DIR/scripts/arch-boot-test.sh /etc/runix/boot-test.sh
 chmod 0755 /etc/runix/boot-test.sh
+ln-s /usr/lib/systemd/system/sshd.service /etc/runix/enabled/sshd.service
+ln-s /usr/lib/systemd/system/sshdgenkeys.service /etc/runix/enabled/sshdgenkeys.service
+ln-s /etc/runix/system/arch-oneshot.service /etc/runix/enabled/arch-oneshot.service
+ln-s /etc/runix/system/arch-notify-demo.service /etc/runix/enabled/arch-notify-demo.service
 EOF
 
 timeout 300 guestfish --rw -a "$WORK_IMAGE" -i < "$GF_SCRIPT" >/dev/null

@@ -423,6 +423,90 @@ fn stalled_and_oversized_control_clients_do_not_block_other_requests() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cat_and_override_control_commands() {
+    let root = temp_dir("catoverride");
+    let native = root.join("native");
+    let vendor = root.join("vendor");
+    let enabled = root.join("enabled");
+    let socket = root.join("control.sock");
+    fs::create_dir_all(&native).unwrap();
+    fs::create_dir_all(&vendor).unwrap();
+    let vendor_unit = vendor.join("demo.service");
+    let unit_text = "[Unit]\nDescription=Demo\n[Service]\nType=oneshot\nExecStart=/bin/true\n";
+    fs::write(&vendor_unit, unit_text).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&native)
+        .arg("--unit-dir")
+        .arg(&vendor)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("demo.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&socket, "control socket");
+    sleep(Duration::from_millis(50));
+
+    // CAT prints the resolved unit with its source path header.
+    let cat = send(&socket, "CAT demo.service").unwrap();
+    let Response::Ok(lines) = cat else {
+        panic!("CAT failed: {cat:?}");
+    };
+    assert_eq!(lines[0], format!("# {}", vendor_unit.display()));
+    let body = lines[1..].join("\n");
+    assert!(body.contains("Description=Demo"), "{body}");
+    assert!(body.contains("ExecStart=/bin/true"), "{body}");
+
+    // OVERRIDE copies the vendor unit into the first (native) unit dir.
+    let overridden = send(&socket, "OVERRIDE demo.service").unwrap();
+    let native_unit = native.join("demo.service");
+    assert_eq!(
+        overridden,
+        Response::Ok(vec![format!(
+            "overridden demo.service: {} -> {}",
+            vendor_unit.display(),
+            native_unit.display()
+        )])
+    );
+    assert_eq!(fs::read_to_string(&native_unit).unwrap(), unit_text);
+
+    // Overriding again is refused because the override is already the source.
+    let again = send(&socket, "OVERRIDE demo.service").unwrap();
+    match again {
+        Response::Err(msg) => assert!(msg.contains("already overridden"), "{msg}"),
+        other => panic!("expected error, got {other:?}"),
+    }
+
+    // CAT of an unknown unit is an error.
+    let missing = send(&socket, "CAT nope.service").unwrap();
+    match missing {
+        Response::Err(msg) => assert!(msg.contains("cannot read nope.service"), "{msg}"),
+        other => panic!("expected error, got {other:?}"),
+    }
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    let _ = fs::remove_dir_all(&root);
+}
 #[test]
 fn enabled_dir_selects_units_at_boot() {
     let root = temp_dir("enabled");

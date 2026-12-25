@@ -139,22 +139,24 @@ is passed on the kernel command line after the initramfs switches root.
   \item Copy it to \texttt{target/arch/runix-arch.qcow2} and inject files with
         \texttt{guestfish --rw -a ... -i}:
         \begin{lstlisting}[caption={guestfish injection commands}]
-mkdir-p /etc/runix/units
+mkdir-p /etc/runix/system
 mkdir-p /etc/runix/enabled
 upload <target/x86_64-unknown-linux-musl/release/runix> /sbin/runix
 chmod 0755 /sbin/runix
 upload <target/x86_64-unknown-linux-musl/release/runixctl> /usr/bin/runixctl
 chmod 0755 /usr/bin/runixctl
-cp /usr/lib/systemd/system/sshd.service /etc/runix/units/sshd.service
-cp /usr/lib/systemd/system/sshdgenkeys.service /etc/runix/units/sshdgenkeys.service
-upload <arch-oneshot.service> /etc/runix/units/arch-oneshot.service
-upload <arch-notify-demo.service> /etc/runix/units/arch-notify-demo.service
+upload <arch-oneshot.service> /etc/runix/system/arch-oneshot.service
+upload <arch-notify-demo.service> /etc/runix/system/arch-notify-demo.service
 upload <scripts/arch-boot-test.sh> /etc/runix/boot-test.sh
 chmod 0755 /etc/runix/boot-test.sh
+ln-s /usr/lib/systemd/system/sshd.service /etc/runix/enabled/sshd.service
+ln-s /usr/lib/systemd/system/sshdgenkeys.service /etc/runix/enabled/sshdgenkeys.service
+ln-s /etc/runix/system/arch-oneshot.service /etc/runix/enabled/arch-oneshot.service
+ln-s /etc/runix/system/arch-notify-demo.service /etc/runix/enabled/arch-notify-demo.service
         \end{lstlisting}
 \end{enumerate}
 
-Units installed in \texttt{/etc/runix/units/}:
+Units installed in \texttt{/etc/runix/system/}:
 \begin{table}[h]
 \centering
 \caption{Units run in the Arch VM}
@@ -162,18 +164,115 @@ Units installed in \texttt{/etc/runix/units/}:
 \toprule
 Unit & Source / behavior \\
 \midrule
-\texttt{sshdgenkeys.service} & Copied from Arch's \texttt{/usr/lib/systemd/system/}: \texttt{Type=oneshot}, \texttt{ExecStart=/usr/bin/ssh-keygen -A}, several \texttt{ConditionPathExists=} lines (warnings). \\
-\texttt{sshd.service} & Copied from Arch's \texttt{/usr/lib/systemd/system/}: \texttt{Type=notify-reload} (mapped to \texttt{Notify} with a warning), \texttt{After=network.target sshdgenkeys.service}, \texttt{Wants=sshdgenkeys.service ssh-access.target}, \texttt{ExecStart=/usr/bin/sshd -D}, \texttt{KillMode=process} (ignored), \texttt{Restart=always}. \\
+\texttt{sshdgenkeys.service} & Used directly from Arch's \texttt{/usr/lib/systemd/system/} via an enabled symlink: \texttt{Type=oneshot}, \texttt{ExecStart=/usr/bin/ssh-keygen -A}, several \texttt{ConditionPathExists=} lines (warnings). \\
+\texttt{sshd.service} & Used directly from Arch's \texttt{/usr/lib/systemd/system/} via an enabled symlink: \texttt{Type=notify-reload} (mapped to \texttt{Notify} with a warning), \texttt{After=network.target sshdgenkeys.service}, \texttt{Wants=sshdgenkeys.service ssh-access.target}, \texttt{ExecStart=/usr/bin/sshd -D}, \texttt{KillMode=process} (ignored), \texttt{Restart=always}. \\
 \texttt{arch-oneshot.service} & Generated: \texttt{Type=oneshot}, writes \texttt{ARCH\_ONESHOT\_OK} to \texttt{/run/arch-oneshot-ran} and logs \texttt{arch-oneshot-ran}. \\
 \texttt{arch-notify-demo.service} & Generated: \texttt{Type=notify}, executes \texttt{systemd-notify --ready --status="arch notify ready"} then \texttt{exec sleep 300}. \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-Because \texttt{/etc/runix/enabled/} is empty, \texttt{runix} loads all four concrete units from
-\texttt{/etc/runix/units/} (\texttt{load\_all}) and starts them in DAG order.
-\texttt{sshd.service} has an \texttt{After=} dependency on \texttt{sshdgenkeys.service}, so runix
-waits for the oneshot key-generation unit to finish before starting sshd.
+The enabled directory contains one symlink per wanted unit. \texttt{runix} loads those four
+unit names, resolving \texttt{sshd.service} and \texttt{sshdgenkeys.service} through the default
+systemd unit directories (they are not copied into \texttt{/etc/runix/system/}), and starts them
+in DAG order. \texttt{sshd.service} has an \texttt{After=} dependency on
+\texttt{sshdgenkeys.service}, so runix waits for the oneshot key-generation unit to finish before
+starting sshd.
+
+
+\section{Service Discovery and Installation}
+
+\subsection{Unit search order}
+After Milestone~8, \texttt{runix}'s default unit search directories
+(\texttt{runix\_core::paths::DEFAULT\_UNIT\_DIRS}) are, highest priority first:
+\begin{enumerate}[nosep]
+  \item \texttt{/etc/runix/system}
+  \item \texttt{/run/runix/units}
+  \item \texttt{/usr/lib/runix/units}
+  \item \texttt{/etc/systemd/system}
+  \item \texttt{/run/systemd/system}
+  \item \texttt{/usr/lib/systemd/system}
+\end{enumerate}
+The first matching file wins. \texttt{--unit-dir} (repeatable) replaces the default list for
+tests and custom setups. Within every directory, template units (\texttt{getty@.service}) and
+drop-in directories (\texttt{<unit>.d/*.conf}) work as before: for
+\texttt{getty@ttyS0.service} template drop-ins apply before instance drop-ins, files are sorted by
+name, and higher-priority directories shadow same-named files. A symlink to \texttt{/dev/null}
+in a higher-priority directory masks the unit (the lower-priority file is not used), matching
+\texttt{systemctl mask}.
+
+\subsection{How services are installed and enabled}
+\begin{enumerate}[nosep]
+  \item \textbf{Package installation:} a package manager (pacman, xbps, \ldots) places the unit at
+        \texttt{/usr/lib/systemd/system/<unit>.service} (or \texttt{/usr/lib/runix/units}).
+        \texttt{runix} reads it directly; nothing is copied. Admin overrides go to
+        \texttt{/etc/systemd/system/<unit>.service}.
+  \item \textbf{Enablement:} \texttt{runix} decides which units to start from
+        \texttt{/etc/runix/enabled/} (default in PID~1). One entry per unit name; entries are
+        symlinks to the unit file, created either by hand or by \texttt{runixctl enable <unit>}.
+        \texttt{runixctl disable <unit>} removes the entry.
+  \item \textbf{Selection at boot:} with explicit positional \texttt{UNIT} arguments, those units
+        are loaded; otherwise if \texttt{/etc/runix/enabled/} has entries, those unit names are
+        loaded; otherwise runix falls back to \texttt{load\_all()} over all concrete
+        \texttt{*.service} files in the search directories.
+  \item \textbf{Runtime control:} \texttt{runixctl status/start/stop/restart/enable/disable}
+        over \texttt{/run/runix/control.sock}.
+\end{enumerate}
+
+\subsection{What is still missing for full systemd unit management}
+\begin{itemize}[nosep]
+  \item \texttt{runix} does not yet read \texttt{<target>.wants/} or
+        \texttt{<target>.requires/} symlink directories or \texttt{default.target}; enablement
+        currently uses \texttt{/etc/runix/enabled/} instead.
+  \item \texttt{Wants=} dependencies are not auto-started (only \texttt{After=} and
+        \texttt{Requires=} are used for ordering and failure propagation; Arch's
+        \texttt{sshdgenkeys.service} was enabled explicitly).
+  \item \texttt{.socket} activation and \texttt{.timer} units are not implemented; only
+        \texttt{.service} units run.
+  \item \texttt{Condition*=}, \texttt{RequiresMountsFor=} and systemd's cgroup/credential
+        plumbing are warnings/ignored.
+  \item \texttt{Type=notify-reload} maps to \texttt{Notify}; \texttt{Type=idle} and
+        \texttt{Type=exec} map to \texttt{Simple}, each with a warning.
+\end{itemize}
+
+\section{Running a Desktop Environment (XFCE or a Wayland compositor)}
+
+\subsection{Is a full glibc Arch desktop possible?}
+Yes. The Arch cloud image is a full glibc Arch system, and the Arch \texttt{extra} repository
+contains:
+\begin{itemize}[nosep]
+  \item Wayland compositors: \texttt{hyprland} 0.57.2, \texttt{niri} 26.04,
+        \texttt{sway} 1.12,
+  \item XFCE pieces: \texttt{xfce4-session} 4.20.5, \texttt{xfwm4} 4.20.0,
+        \texttt{xfce4-panel} 4.20.9, \texttt{xfce4-settings} 4.20.5, \texttt{thunar} 4.20.11,
+  \item X11: \texttt{xorg-server} 26.1.0, \texttt{xorg-xinit} 1.4.4, \texttt{lightdm} 1.33.1,
+        \texttt{lightdm-gtk-greeter} 2.0.9,
+  \item session/seat: \texttt{seatd} 0.9.3, \texttt{dbus-broker} 37.
+\end{itemize}
+\texttt{elogind} is not in the official Arch repositories (Arch uses systemd-logind).
+
+\subsection{Recommended path}
+\begin{enumerate}
+  \item \textbf{Wayland compositor first (Hyprland / niri / sway):} \texttt{runix} already
+        supports \texttt{User=}/\texttt{Group=} with supplementary groups, \texttt{NOTIFY\_SOCKET}
+        and \texttt{seatd} (via \texttt{libseat}). These compositors use DRM/KMS plus
+        \texttt{libseat} and can run as a normal user with \texttt{seatd}, avoiding
+        \texttt{systemd-logind}. Arch provides Hyprland in \texttt{extra}.
+  \item \textbf{XFCE (X11):} works as root in the VM via Xorg + \texttt{startx}/\texttt{startxfce4}
+        (plus \texttt{dbus-launch}/\texttt{dbus-broker} and the XFCE packages). Unprivileged
+        Xorg normally expects \texttt{systemd-logind} or \texttt{elogind}; since Arch has no
+        official \texttt{elogind}, a non-root XFCE session needs a workaround (display manager,
+        AUR \texttt{elogind}, or running Xorg as root). This needs testing before calling XFCE the
+        non-root daily driver.
+  \item \textbf{Display manager:} \texttt{lightdm} + \texttt{lightdm-gtk-greeter} are available,
+        but they also expect logind/consolekit for session management; starting XFCE directly
+        from a getty login with \texttt{startxfce4} is the simpler first test.
+  \item \textbf{Core services needed for a desktop:} getty/login, udev/eudev (input devices and
+        hotplug), dbus/privacy bus, networking (\texttt{systemd-networkd} is installed in the
+        Arch image), polkit, fontconfig/fonts, Mesa/DRM modules. \texttt{runix} does not start
+        systemd's own units (\texttt{systemd-udevd.service}, \texttt{dbus.socket},
+        \texttt{polkit.service}, etc.) unless suitable \texttt{.service} files are provided.
+\end{enumerate}
 
 \section{Boot Configuration}
 
@@ -310,7 +409,7 @@ PASS: found 'calling reboot syscall (PowerOff)'
         \texttt{sshd} sends it.
   \item \textbf{\texttt{Wants=} dependencies are not auto-started.} \texttt{sshd.service} has
         \texttt{Wants=sshdgenkeys.service} + \texttt{After=sshdgenkeys.service}. Because
-        \texttt{/etc/runix/units/} contained \texttt{sshdgenkeys.service} and the enabled dir was
+        \texttt{/etc/runix/system/} contained \texttt{sshdgenkeys.service} and the enabled dir was
         empty, \texttt{load\_all} loaded it and the \texttt{After=} edge made sshd wait for it.
         In an enabled-dir setup, enable \texttt{sshdgenkeys.service} too (runix does not expand
         \texttt{Wants=} into starts yet).

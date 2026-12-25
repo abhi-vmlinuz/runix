@@ -19,10 +19,18 @@ pub const DEFAULT_TICK_MS: u64 = 1000;
 
 /// Unit search directories used when no `--unit-dir` is given, highest
 /// priority first.
+///
+/// The runix-specific directories come first, followed by the standard
+/// systemd directories in systemd precedence order (`/etc` overrides `/run`
+/// overrides `/usr/lib`), so package-installed `.service` files work without
+/// being copied.
 pub const DEFAULT_UNIT_DIRS: &[&str] = &[
-    "/etc/runix/units",
-    "/run/runix/units",
-    "/usr/lib/runix/units",
+    "/etc/runix/system",
+    "/run/runix/system",
+    "/usr/lib/runix/system",
+    "/etc/systemd/system",
+    "/run/systemd/system",
+    "/usr/lib/systemd/system",
 ];
 
 /// Default time services get to exit after SIGTERM during a stop before
