@@ -133,6 +133,15 @@ and removed by
 .BR "runixctl disable UNIT" .
 Installing a package does not automatically start its service; enable it
 explicitly.
+An installed unit that was not enabled at boot is loaded on demand by
+.BR "runixctl start" ,
+.BR "runixctl stop" ,
+.BR "runixctl restart"
+or
+.BR "runixctl status UNIT" ;
+.B runixctl enable
+also loads the unit into the running supervisor so it can be started without
+rebooting.
 .SH SIGNALS
 .TP
 .B SIGCHLD

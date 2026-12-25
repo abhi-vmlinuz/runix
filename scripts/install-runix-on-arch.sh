@@ -115,6 +115,10 @@ install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$SYSTEM_DIR/getty-t
 install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$SYSTEM_DIR/network.service"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$(in_target /usr/local/bin/runix-dbus-broker)"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$(in_target /usr/local/bin/runix-network)"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$(in_target /usr/local/bin/runix-sync-boot)"
+if [ -d "$(in_target /etc/pacman.d)" ]; then
+    install -Dm0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$(in_target /etc/pacman.d/hooks/95-runix-esp-sync.hook)"
+fi
 
 # user-runtime-dir.service is generated with the detected session uid/gid.
 cat > "$SYSTEM_DIR/user-runtime-dir.service" <<EOF

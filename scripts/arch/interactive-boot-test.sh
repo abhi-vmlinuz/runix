@@ -154,6 +154,96 @@ else
     status=1
 fi
 
+# Dynamically load a unit that was not enabled at boot: create it in the
+# native unit directory, then START and inspect it with per-unit STATUS.
+cat > /etc/runix/system/console-probe.service <<'EOF'
+[Unit]
+Description=Console probe
+[Service]
+Type=simple
+Restart=no
+StandardOutput=null
+ExecStart=/bin/sh -c 'exec sleep 30'
+EOF
+if /bin/runixctl start console-probe > /tmp/probe-start.log 2>&1; then
+    probe_ok=0
+    i=0
+    while [ "$i" -lt 50 ]; do
+        if /bin/runixctl status console-probe > /tmp/probe-status.log 2>&1 \
+            && grep -q '^state: running$' /tmp/probe-status.log; then
+            probe_ok=1
+            break
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    if [ "$probe_ok" -eq 1 ] \
+        && grep -q '^unit: console-probe.service$' /tmp/probe-status.log \
+        && grep -q '^description: Console probe$' /tmp/probe-status.log \
+        && grep -q '^type: simple$' /tmp/probe-status.log \
+        && grep -q '^exec: /bin/sh -c exec sleep 30$' /tmp/probe-status.log \
+        && grep -q '^enabled: no$' /tmp/probe-status.log \
+        && grep -q '^standard-output: null$' /tmp/probe-status.log; then
+        echo "INTERACTIVE_TEST: dynamic unit start/status ok"
+    else
+        echo "INTERACTIVE_TEST: dynamic unit status FAILED"
+        sed 's/^/INTERACTIVE_TEST: probe-status: /' /tmp/probe-status.log 2>/dev/null
+        status=1
+    fi
+    /bin/runixctl stop console-probe >/dev/null 2>&1 || true
+else
+    echo "INTERACTIVE_TEST: dynamic unit start FAILED"
+    sed 's/^/INTERACTIVE_TEST: probe-start: /' /tmp/probe-start.log 2>/dev/null
+    status=1
+fi
+
+# Kernel/initramfs sync to the ARCHESP boot partition. Simulate the ESP with a
+# small vfat loop image when possible.
+if [ -x /usr/local/bin/runix-sync-boot ] && command -v mkfs.vfat >/dev/null 2>&1 \
+    && command -v losetup >/dev/null 2>&1; then
+    rm -f /tmp/runix-esp-test.img
+    dd if=/dev/zero of=/tmp/runix-esp-test.img bs=1M count=128 status=none
+    sync_ok=0
+    if mkfs.vfat -n ARCHESP /tmp/runix-esp-test.img >/tmp/esp-sync.log 2>&1; then
+        loop_dev="$(losetup -f --show /tmp/runix-esp-test.img 2>>/tmp/esp-sync.log || true)"
+        if [ -n "$loop_dev" ]; then
+            mkdir -p /tmp/runix-esp-test-mnt
+            if mount -t vfat "$loop_dev" /tmp/runix-esp-test-mnt >>/tmp/esp-sync.log 2>&1; then
+                rm -f /tmp/runix-esp-test-mnt/vmlinuz-linux /tmp/runix-esp-test-mnt/initramfs-linux.img
+                if RUNIX_ESP_DEV="$loop_dev" /usr/local/bin/runix-sync-boot >>/tmp/esp-sync.log 2>&1 \
+                    && cmp -s /boot/vmlinuz-linux /tmp/runix-esp-test-mnt/vmlinuz-linux \
+                    && cmp -s /boot/initramfs-linux.img /tmp/runix-esp-test-mnt/initramfs-linux.img; then
+                    sync_ok=1
+                fi
+                umount /tmp/runix-esp-test-mnt || true
+            fi
+            losetup -d "$loop_dev" 2>/dev/null || true
+        fi
+    fi
+    rm -f /tmp/runix-esp-test.img
+    rmdir /tmp/runix-esp-test-mnt 2>/dev/null || true
+    if [ "$sync_ok" -eq 1 ]; then
+        echo "INTERACTIVE_TEST: boot sync ok"
+    else
+        echo "INTERACTIVE_TEST: boot sync FAILED"
+        sed 's/^/INTERACTIVE_TEST: esp-sync: /' /tmp/esp-sync.log 2>/dev/null | tail -20
+        status=1
+    fi
+else
+    echo "INTERACTIVE_TEST: boot sync skipped"
+fi
+
+# systemd's tmpfiles.d/systemd.conf expects /var/log/journal to be
+# 2755 root:systemd-journal; otherwise pacman warns on every systemd upgrade.
+jdir="$(stat -c '%a %U:%G' /var/log/journal 2>/dev/null || true)"
+echo "INTERACTIVE_TEST: journal dir: $jdir"
+if [ "$jdir" = "2755 root:systemd-journal" ]; then
+    echo "INTERACTIVE_TEST: journal dir ok"
+else
+    echo "INTERACTIVE_TEST: journal dir FAILED"
+    status=1
+fi
+
 # Shell completions for root's login shell (loaded via /etc/profile ->
 # /etc/bash.bashrc -> bash-completion's lazy _completion_loader). Note that
 # _completion_loader returns 124 to signal a successful dynamic load, so chain

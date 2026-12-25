@@ -85,7 +85,7 @@ if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
         xorg-server xorg-xinit xf86-video-vesa xf86-input-libinput \
         xfce4-session xfwm4 xfce4-panel xfce4-settings xfce4-terminal \
         xfdesktop thunar polkit polkit-gnome dbus kexec-tools dhcpcd docker \
-        bash-completion
+        bash-completion linux-firmware
 ' >"$WORK_DIR/pacman.log" 2>&1; then
     echo "error: pacman failed; log follows:" >&2
     tail -40 "$WORK_DIR/pacman.log" >&2
@@ -170,7 +170,10 @@ install -m 0755 "$RUNIXCTL_BIN" "$ROOTFS_DIR/usr/bin/runixctl"
 install -m 0755 "$ROOT_DIR/scripts/runix-wm-demo.sh" "$ROOTFS_DIR/usr/local/bin/runix-wm-demo"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$ROOTFS_DIR/usr/local/bin/runix-dbus-broker"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$ROOTFS_DIR/usr/local/bin/runix-network"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$ROOTFS_DIR/usr/local/bin/runix-sync-boot"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-capture.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-capture"
+mkdir -p "$ROOTFS_DIR/etc/pacman.d/hooks"
+install -m 0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$ROOTFS_DIR/etc/pacman.d/hooks/95-runix-esp-sync.hook"
 install -m 0644 "$ROOT_DIR/scripts/niri-config.kdl" "$ROOTFS_DIR/etc/niri/config.kdl"
 install -m 0644 "$ROOT_DIR/scripts/sway-config" "$ROOTFS_DIR/etc/runix/sway/config"
 install -m 0644 "$ROOT_DIR/scripts/arch/user-runtime-dir.service" "$ROOTFS_DIR/etc/runix/system/user-runtime-dir.service"
@@ -232,12 +235,21 @@ cp "$ROOTFS_DIR/boot/initramfs-linux.img" "$WORK_DIR/boot/initramfs-linux.img"
 
 echo "== creating ext4 image ($IMAGE_SIZE)"
 rm -f "$RAW_IMAGE"
+JOURNAL_GID="$(awk -F: '$1 == "systemd-journal" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$JOURNAL_GID" ] || JOURNAL_GID=981
 fakeroot -- sh -c '
     chmod -R u+rX "$1"
     chown -R 0:0 "$1"
     chown -R 1000:1000 "$1/home/arch"
+    # systemd package expects /var/log/journal to be 2755 root:systemd-journal
+    # (tmpfiles.d/systemd.conf). Unprivileged tar extraction drops the setgid
+    # bit, which makes pacman warn on every systemd upgrade.
+    if [ -d "$1/var/log/journal" ]; then
+        chown 0:"$4" "$1/var/log/journal"
+        chmod 2755 "$1/var/log/journal"
+    fi
     mke2fs -q -t ext4 -F -L runix-arch -d "$1" "$2" "$3"
-' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE"
+' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE" "$JOURNAL_GID"
 
 echo "== converting to qcow2"
 rm -f "$QCOW2_IMAGE"

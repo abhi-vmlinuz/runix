@@ -80,12 +80,18 @@ printf 'default runix-arch-test.conf\ntimeout 4\n' > "$WORK_DIR/loader-test.conf
 mcopy -i "$esp_img" "$WORK_DIR/loader-test.conf" ::/loader/loader.conf
 
 # Root filesystem image (fakeroot preserves ownership; ext4 for the Arch initramfs).
+JOURNAL_GID="$(awk -F: '$1 == "systemd-journal" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$JOURNAL_GID" ] || JOURNAL_GID=981
 fakeroot -- sh -c '
     chmod -R u+rX "$1"
     chown -R 0:0 "$1"
     chown -R 1000:1000 "$1/home/arch"
+    if [ -d "$1/var/log/journal" ]; then
+        chown 0:"$5" "$1/var/log/journal"
+        chmod 2755 "$1/var/log/journal"
+    fi
     mke2fs -q -t ext4 -F -L runix-root -U "$4" -d "$1" "$2" "$3"
-' sh "$ROOTFS_DIR" "$root_raw" "$IMAGE_SIZE" "$ROOT_UUID"
+' sh "$ROOTFS_DIR" "$root_raw" "$IMAGE_SIZE" "$ROOT_UUID" "$JOURNAL_GID"
 echo "root ext4 built: $(stat -c%s "$root_raw") bytes, UUID $ROOT_UUID"
 
 # GPT: ESP at sector 2048 (300 MiB), root at sector 616448 (5 GiB).
@@ -206,6 +212,9 @@ require "INTERACTIVE_TEST: resolv ok"
 require "INTERACTIVE_TEST: dns ok"
 require "INTERACTIVE_TEST: pacman sync ok"
 require "INTERACTIVE_TEST: package install ok (sl="
+require "INTERACTIVE_TEST: dynamic unit start/status ok"
+require "INTERACTIVE_TEST: boot sync ok"
+require "INTERACTIVE_TEST: journal dir ok"
 require "INTERACTIVE_TEST: bash completion ok"
 require "INTERACTIVE_TEST: docker daemon ok"
 require "INTERACTIVE_TEST: docker run ok"

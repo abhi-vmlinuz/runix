@@ -39,7 +39,7 @@ _runixctl() {
     fi
 
     case "$cmd" in
-        start|stop|restart|enable|disable|cat|override)
+        status|start|stop|restart|enable|disable|cat|override)
             COMPREPLY=( $(compgen -W "$(_runixctl_units)" -- "$cur") )
             return 0
             ;;

@@ -30,8 +30,18 @@ Control socket path (default: /run/runix/control.sock).
 .B status
 Show state and pid of all loaded units, in start order.
 .TP
+.B status " UNIT"
+Show detailed status for one unit (state, pid, type, exec command, unit file,
+enabled flag, user/group, standard streams, restart policy, cgroup and
+ordering/requirement lists).
+If the unit is installed but not loaded yet, it is loaded from the unit
+directories on demand.
+.TP
 .B start " UNIT"
 Request that a unit be started (it is queued behind its dependency ordering).
+An installed unit that was not loaded at boot is loaded from the unit
+directories on demand, so enabling a package unit and starting it works
+without rebooting.
 .TP
 .B stop " UNIT"
 Stop a unit: run ExecStop=, send SIGTERM to all processes in the unit cgroup,
@@ -53,7 +63,8 @@ Request a stop followed by a start (async; response is
 .TP
 .B enable " UNIT"
 Create an enabled-unit symlink in the enabled directory pointing at the
-resolved unit file.
+resolved unit file, and load the unit into the running supervisor so it can
+be started immediately (without waiting for the next boot).
 .TP
 .B disable " UNIT"
 Remove the enabled-unit symlink.
@@ -94,6 +105,10 @@ Command line usage error.
 Show all units:
 .br
 .B runixctl status
+.TP
+Show detailed status for one unit:
+.br
+.B runixctl status keyd.service
 .TP
 Enable and start sshd:
 .br

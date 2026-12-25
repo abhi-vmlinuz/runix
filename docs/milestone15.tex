@@ -432,6 +432,119 @@ Arch Linux 7.3.8-arch1-1 (tty)
 runix-arch login:
 \end{lstlisting}
 
+\section{Follow-up: package-update warnings, firmware, on-demand units and per-unit status}
+After the first real-laptop test the user reported four more findings:
+\begin{enumerate}[nosep]
+  \item \texttt{pacman} warned during a systemd upgrade:
+        \texttt{directory permissions differ on /var/log/journal/ filesystem:
+        755 package: 2755};
+  \item \texttt{runixctl enable keyd} succeeded, but \texttt{runixctl start
+        keyd} reported that the unit was not found;
+  \item \texttt{runixctl status keyd} was rejected with
+        \texttt{STATUS takes no arguments}, and the user asked for per-unit
+        status details instead of only the overview;
+  \item \texttt{mkinitcpio} printed \texttt{Possibly missing firmware for
+        module: 'i915'}, \texttt{'xe'} and \texttt{'nouveau'} while rebuilding
+        the initramfs after a kernel upgrade.
+\end{enumerate}
+
+\subsection{/var/log/journal permissions}
+The Arch cloud image ships \texttt{/var/log/journal} as mode
+\texttt{2755 root:systemd-journal} (matching
+\texttt{/usr/lib/tmpfiles.d/systemd.conf}). The unprivileged
+\texttt{guestfish | tar} extraction in the image build dropped the setgid bit
+and group, so the built image had \texttt{755 root:root}. Both
+\texttt{scripts/build-arch-desktop.sh} and
+\texttt{scripts/virsh-arch-bootloader-test.sh} now explicitly restore
+\texttt{2755} and the \texttt{systemd-journal} gid before \texttt{mke2fs}.
+The in-VM test asserts \texttt{stat -c '\%a \%U:\%G'
+/var/log/journal} equals \texttt{2755 root:systemd-journal}.
+
+\subsection{On-demand unit loading}
+Previously \texttt{runix} loaded only the units in the enabled directory at
+startup, so a unit enabled at runtime (or any package unit not loaded at boot)
+could not be started without rebooting. \texttt{Supervisor} now has
+\texttt{ensure\_unit\_loaded}, which loads the unit through the existing
+\texttt{UnitLoader} when \texttt{START}, \texttt{STOP}, \texttt{RESTART},
+\texttt{STATUS UNIT} or \texttt{ENABLE} names an installed but unloaded unit,
+recursively loading existing \texttt{Requires=}/\texttt{Wants=} dependencies,
+and rebuilds the ordering graph and predecessor map. This fixes the
+\texttt{runixctl enable keyd} followed by \texttt{runixctl start keyd} flow
+without adding any wildcard loading of the entire systemd catalogue.
+\texttt{START} still accepts unit names without the \texttt{.service} suffix.
+
+\subsection{Per-unit status}
+The control protocol now accepts \texttt{STATUS <unit>} in addition to plain
+\texttt{STATUS} (\texttt{Request::StatusUnit} in
+\texttt{crates/runix-core/src/protocol.rs}). \texttt{runixctl status [UNIT]}
+prints detailed fields for one unit: unit name, description, state, pid,
+service type, main \texttt{ExecStart=} command, resolved unit file path,
+enabled flag, user/group, working directory, standard streams and tty path if
+set, restart policy and \texttt{RestartSec=}, consecutive restarts, cgroup
+directory, and \texttt{Requires=}/\texttt{Wants=}/\texttt{After=}/\texttt{Before=}
+lists. The overview \texttt{runixctl status} output is unchanged
+(\texttt{<unit> state=<state> pid=<pid>}).
+
+\subsection{linux-firmware and boot sync}
+\texttt{mkinitcpio} warned about missing firmware because the Arch cloud rootfs
+did not contain the \texttt{linux-firmware} package. The image build now
+installs \texttt{linux-firmware} (the Arch split meta package, including
+\texttt{linux-firmware-intel}, \texttt{amdgpu}, \texttt{nvidia}, Wi-Fi
+firmware and the other non-optional sets; 453\,MB in the rootfs). The firmware
+files for \texttt{i915}, \texttt{xe} and \texttt{nouveau} are present, so a
+target-side \texttt{mkinitcpio -P} can resolve them and includes them in
+future initramfs builds.
+
+Because the image keeps \texttt{/boot} on the \texttt{ARCHROOT} partition while
+systemd-boot reads \texttt{/vmlinuz-linux} and \texttt{/initramfs-linux.img}
+from the FAT ESP (\texttt{ARCHESP}), kernel updates inside the rootfs would not
+be visible at boot. Added \texttt{scripts/arch/runix-sync-boot.sh} and a pacman
+hook \texttt{/etc/pacman.d/hooks/95-runix-esp-sync.hook} (PostTransaction,
+after the \texttt{90-mkinitcpio-install.hook}). The script finds the
+\texttt{ARCHESP} partition, mounts it, copies \texttt{/boot/vmlinuz-*} and
+\texttt{/boot/initramfs-*.img}, syncs and unmounts. If \texttt{/boot} is
+already the ESP, it detects the same filesystem and does nothing. Both
+\texttt{build-arch-desktop.sh} and \texttt{install-runix-on-arch.sh} install
+the script and hook.
+
+\subsection{Updated verification}
+\begin{lstlisting}[language=bash]
+./scripts/ci.sh
+./scripts/virsh-arch-interactive-test.sh
+./scripts/virsh-arch-bootloader-test.sh
+\end{lstlisting}
+Observed:
+\begin{lstlisting}
+Rust tests: 158 passed (runix 35, control 6, subreaper 4, supervisor 20,
+             runix-core 79, real_units 10, runixctl 5)
+== LOCAL CI PASSED
+INTERACTIVE_TEST: dynamic unit start/status ok
+INTERACTIVE_TEST: boot sync ok
+INTERACTIVE_TEST: journal dir: 2755 root:systemd-journal
+INTERACTIVE_TEST: bash completion ok
+== INTERACTIVE TEST PASSED   (47 PASS lines)
+== BOOTLOADER TEST PASSED   (42 PASS lines)
+\end{lstlisting}
+Specifically:
+\begin{itemize}[nosep]
+  \item \texttt{enable\_loads\_unit\_and\_status\_reports\_per\_unit\_details}
+        in \texttt{crates/runix/tests/control.rs} enables a unit that was not
+        loaded at boot, starts it with \texttt{START keyd} (no suffix), checks
+        the detailed \texttt{STATUS keyd} fields, and starts another
+        installed-but-never-enabled unit on demand;
+  \item the interactive VM test creates
+        \texttt{/etc/runix/system/console-probe.service} at runtime,
+        starts it without restarting runix, and checks the detailed
+        \texttt{runixctl status console-probe} output;
+  \item the interactive VM test creates a 128\,MB vfat loop image labelled
+        \texttt{ARCHESP}, calls \texttt{RUNIX\_ESP\_DEV=<loop>
+        /usr/local/bin/runix-sync-boot}, and verifies the copied
+        \texttt{vmlinuz-linux} and \texttt{initramfs-linux.img} match
+        \texttt{/boot};
+  \item the interactive VM test verifies \texttt{/var/log/journal} is
+        \texttt{2755 root:systemd-journal}.
+\end{itemize}
+
 \section{Remaining gaps}
 \begin{itemize}[nosep]
   \item \texttt{.socket} activation is still not implemented (D-027), so

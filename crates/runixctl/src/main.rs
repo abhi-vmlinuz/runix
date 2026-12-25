@@ -20,8 +20,8 @@ USAGE:
     runixctl [--socket <PATH>] <COMMAND> [UNIT]
 
 COMMANDS:
-    status              Show state and pid of all loaded units
-    start <UNIT>       Start a unit
+    status [UNIT]     Show all units, or detailed status for one unit
+    start <UNIT>       Start a unit (loads an installed unit on demand)
     stop <UNIT>        Stop a unit (ExecStop, SIGTERM, grace, then cgroup.kill)
     restart <UNIT>     Stop then start a unit
     enable <UNIT>      Enable a unit (symlink in the enabled directory)
@@ -86,12 +86,11 @@ impl Cli {
         }
         let command = positionals.remove(0).to_ascii_uppercase();
         let request = match command.as_str() {
-            "STATUS" => {
-                if !positionals.is_empty() {
-                    return Err("STATUS takes no arguments".to_string());
-                }
-                Request::Status
-            }
+            "STATUS" => match positionals.len() {
+                0 => Request::Status,
+                1 => Request::StatusUnit(positionals[0].clone()),
+                _ => return Err("STATUS accepts at most one unit name".to_string()),
+            },
             "POWEROFF" | "REBOOT" => {
                 if !positionals.is_empty() {
                     return Err(format!("{command} takes no arguments"));
@@ -192,6 +191,9 @@ mod tests {
         assert_eq!(cli.socket, PathBuf::from(paths::CONTROL_SOCKET));
         assert_eq!(cli.request, Some(Request::Status));
 
+        let cli = Cli::parse(args(&["status", "keyd"])).unwrap();
+        assert_eq!(cli.request, Some(Request::StatusUnit("keyd".into())));
+
         let cli = Cli::parse(args(&["start", "sshd.service"])).unwrap();
         assert_eq!(cli.request, Some(Request::Start("sshd.service".into())));
 
@@ -255,8 +257,8 @@ mod tests {
             "START requires exactly one unit name"
         );
         assert_eq!(
-            Cli::parse(args(&["status", "extra"])).unwrap_err(),
-            "STATUS takes no arguments"
+            Cli::parse(args(&["status", "extra", "more"])).unwrap_err(),
+            "STATUS accepts at most one unit name"
         );
         assert_eq!(
             Cli::parse(args(&["poweroff", "extra"])).unwrap_err(),

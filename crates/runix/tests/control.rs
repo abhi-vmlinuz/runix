@@ -615,3 +615,164 @@ fn enabled_dir_selects_units_at_boot() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn enable_loads_unit_and_status_reports_per_unit_details() {
+    let root = temp_dir("dynamic");
+    let units = root.join("units");
+    let enabled = root.join("enabled");
+    let socket = root.join("control.sock");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(
+        units.join("base.service"),
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'exec sleep 30'\n",
+    )
+    .unwrap();
+    fs::write(
+        units.join("keyd.service"),
+        "[Unit]\nDescription=Key remapping daemon\n[Service]\nType=simple\nRestart=no\nStandardOutput=null\nExecStart=/bin/sh -c 'exec sleep 30'\n",
+    )
+    .unwrap();
+    fs::write(
+        units.join("ondemand.service"),
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'exec sleep 30'\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("base.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&socket, "control socket");
+    sleep(Duration::from_millis(100));
+
+    // Only the unit passed on the command line is loaded initially.
+    let lines = status_lines(&socket);
+    assert!(
+        lines.iter().any(|line| line.starts_with("base.service ")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.starts_with("keyd.service ")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        send(&socket, "STATUS keyd").unwrap(),
+        Response::Ok(vec![
+            "unit: keyd.service".to_string(),
+            "description: Key remapping daemon".to_string(),
+            "state: stopped".to_string(),
+            "pid: -".to_string(),
+            "type: simple".to_string(),
+            "exec: /bin/sh -c exec sleep 30".to_string(),
+            format!("unit-file: {}", units.join("keyd.service").display()),
+            "enabled: no".to_string(),
+            "user: root".to_string(),
+            "group: root".to_string(),
+            "standard-input: null".to_string(),
+            "standard-output: null".to_string(),
+            "standard-error: capture".to_string(),
+            "restart: no (restart-sec 100ms)".to_string(),
+            "consecutive-restarts: 0".to_string(),
+            "requires: -".to_string(),
+            "wants: -".to_string(),
+            "after: -".to_string(),
+            "before: -".to_string(),
+        ])
+    );
+
+    // ENABLE loads the unit into the running supervisor (without starting it).
+    let enabled_response = send(&socket, "ENABLE keyd").unwrap();
+    match enabled_response {
+        Response::Ok(lines) => assert!(
+            lines[0].starts_with("enabled keyd.service -> "),
+            "{lines:?}"
+        ),
+        other => panic!("ENABLE failed: {other:?}"),
+    }
+    let lines = status_lines(&socket);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "keyd.service state=stopped pid=-"),
+        "{lines:?}"
+    );
+
+    // START accepts the unit without the .service suffix.
+    assert_eq!(
+        send(&socket, "START keyd").unwrap(),
+        Response::Ok(vec!["keyd.service: start requested".to_string()])
+    );
+    wait_for_status(&socket, "keyd.service state=running pid=");
+
+    // Per-unit STATUS reports detailed properties.
+    let Response::Ok(details) = send(&socket, "STATUS keyd").unwrap() else {
+        panic!("STATUS keyd failed");
+    };
+    assert!(
+        details.contains(&"unit: keyd.service".to_string()),
+        "{details:?}"
+    );
+    assert!(
+        details.contains(&"description: Key remapping daemon".to_string()),
+        "{details:?}"
+    );
+    assert!(
+        details.contains(&"state: running".to_string()),
+        "{details:?}"
+    );
+    assert!(details.contains(&"enabled: yes".to_string()), "{details:?}");
+    assert!(
+        details.contains(&"standard-output: null".to_string()),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|line| line.starts_with("exec: /bin/sh -c ")),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|line| line.starts_with("pid: ") && line != "pid: -"),
+        "{details:?}"
+    );
+
+    // START also loads an installed-but-never-enabled unit on demand.
+    assert_eq!(
+        send(&socket, "START ondemand").unwrap(),
+        Response::Ok(vec!["ondemand.service: start requested".to_string()])
+    );
+    wait_for_status(&socket, "ondemand.service state=running pid=");
+
+    // Unknown units still report the familiar error.
+    assert_eq!(
+        send(&socket, "STATUS nope.service").unwrap(),
+        Response::Err("unit not found: nope.service".to_string())
+    );
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    let _ = fs::remove_dir_all(&root);
+}

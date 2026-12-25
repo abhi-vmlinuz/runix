@@ -11,7 +11,7 @@ _runixctl_units() {
 _runixctl() {
     local -a commands
     commands=(
-        'status:Show state and pid of all loaded units'
+        'status:Show all units or detailed status for one unit'
         'start:Start a unit'
         'stop:Stop a unit'
         'restart:Stop then start a unit'
@@ -34,7 +34,7 @@ _runixctl() {
             ;;
         args)
             case $words[1] in
-                start|stop|restart|enable|disable|cat|override)
+                status|start|stop|restart|enable|disable|cat|override)
                     _runixctl_units
                     ;;
             esac

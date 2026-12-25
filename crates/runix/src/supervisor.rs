@@ -219,6 +219,155 @@ impl Supervisor {
         })
     }
 
+    /// Load a unit from the unit directories into the running supervisor if it
+    /// is not already loaded, recomputing the ordering graph. Required and
+    /// wanted dependencies that exist on disk are loaded too.
+    fn ensure_unit_loaded(&mut self, name: &str) -> Result<(), String> {
+        let mut visiting = BTreeSet::new();
+        self.ensure_unit_loaded_inner(name, &mut visiting)
+    }
+
+    fn ensure_unit_loaded_inner(
+        &mut self,
+        name: &str,
+        visiting: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        if self.services.contains_key(name) || !visiting.insert(name.to_string()) {
+            return Ok(());
+        }
+        let unit = self.loader.load(name).map_err(|err| err.to_string())?;
+        let deps: Vec<String> = unit
+            .unit
+            .requires
+            .iter()
+            .chain(unit.unit.wants.iter())
+            .cloned()
+            .collect();
+        self.add_loaded_unit(unit)?;
+        for dep in deps {
+            if !self.services.contains_key(&dep) && self.loader.find_unit_file(&dep).is_some() {
+                self.ensure_unit_loaded_inner(&dep, visiting)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Add one parsed unit to the supervisor, rebuild ordering/dependencies
+    /// and register it in the services map.
+    fn add_loaded_unit(&mut self, unit: Unit) -> Result<(), String> {
+        let name = unit.name.clone();
+        for warning in &unit.warnings {
+            log::warn(format_args!("{}: {warning}", unit.name));
+        }
+        let mut units: Vec<Unit> = self.services.values().map(|s| s.unit.clone()).collect();
+        units.push(unit);
+        let graph = UnitGraph::from_units(units);
+        let order = match graph.start_order() {
+            Ok(order) => order,
+            Err(GraphError::Cycle { path }) => {
+                return Err(format!("dependency cycle: {}", path.join(" -> ")));
+            }
+        };
+        let mut predecessors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (before, after) in graph.ordering_edges() {
+            predecessors
+                .entry(after.clone())
+                .or_default()
+                .push(before.clone());
+        }
+        for (unit_name, dep, kind) in graph.missing_requirements() {
+            let verb = match kind {
+                RequirementKind::Requires => "requires",
+                RequirementKind::Wants => "wants",
+            };
+            log::warn(format_args!("{unit_name} {verb} missing unit {dep}"));
+        }
+        let loaded = graph
+            .units()
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| format!("unit not found: {name}"))?;
+        self.services.insert(name, Service::new(loaded));
+        self.order = order;
+        self.predecessors = predecessors;
+        Ok(())
+    }
+
+    /// Detailed, human-readable status lines for one unit.
+    fn unit_status_lines(&self, service: &Service) -> Vec<String> {
+        let unit = &service.unit;
+        let mut lines = Vec::new();
+        lines.push(format!("unit: {}", unit.name));
+        lines.push(format!(
+            "description: {}",
+            unit.unit.description.as_deref().unwrap_or("")
+        ));
+        lines.push(format!("state: {}", service.state));
+        lines.push(format!(
+            "pid: {}",
+            service
+                .pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+        lines.push(format!("type: {}", unit.service.service_type));
+        let exec = unit
+            .service
+            .exec_start
+            .first()
+            .map(|cmd| cmd.argv.join(" "))
+            .unwrap_or_default();
+        lines.push(format!("exec: {exec}"));
+        if let Some(path) = self.loader.find_unit_file(&unit.name) {
+            lines.push(format!("unit-file: {}", path.display()));
+        }
+        lines.push(format!(
+            "enabled: {}",
+            if self.enabled_dir.join(&unit.name).exists() {
+                "yes"
+            } else {
+                "no"
+            }
+        ));
+        lines.push(format!(
+            "user: {}",
+            unit.service.user.as_deref().unwrap_or("root")
+        ));
+        lines.push(format!(
+            "group: {}",
+            unit.service.group.as_deref().unwrap_or("root")
+        ));
+        if let Some(dir) = &unit.service.working_directory {
+            lines.push(format!("working-directory: {dir}"));
+        }
+        lines.push(format!("standard-input: {}", unit.service.standard_input));
+        lines.push(format!("standard-output: {}", unit.service.standard_output));
+        lines.push(format!("standard-error: {}", unit.service.standard_error));
+        if let Some(tty) = &unit.service.tty_path {
+            lines.push(format!("tty-path: {tty}"));
+        }
+        lines.push(format!(
+            "restart: {} (restart-sec {})",
+            unit.service.restart,
+            format_interval(unit.service.restart_sec)
+        ));
+        lines.push(format!(
+            "consecutive-restarts: {}",
+            service.consecutive_restarts
+        ));
+        if let Some(cg) = &service.cgroup_dir {
+            lines.push(format!("cgroup: {}", cg.display()));
+        }
+        lines.push(format!(
+            "requires: {}",
+            format_unit_list(&unit.unit.requires)
+        ));
+        lines.push(format!("wants: {}", format_unit_list(&unit.unit.wants)));
+        lines.push(format!("after: {}", format_unit_list(&unit.unit.after)));
+        lines.push(format!("before: {}", format_unit_list(&unit.unit.before)));
+        lines
+    }
+
     /// Take a pending power action requested via the control socket.
     pub fn take_requested_action(&mut self) -> Option<RequestedAction> {
         self.requested_action.take()
@@ -478,8 +627,21 @@ impl Supervisor {
                     .collect();
                 Response::Ok(lines)
             }
+            Request::StatusUnit(unit) => {
+                let name = runix_core::units::normalize_unit_name(unit);
+                if let Err(err) = self.ensure_unit_loaded(&name) {
+                    return Response::Err(err);
+                }
+                let Some(service) = self.services.get(&name) else {
+                    return Response::Err(format!("unit not found: {name}"));
+                };
+                Response::Ok(self.unit_status_lines(service))
+            }
             Request::Start(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);
+                if let Err(err) = self.ensure_unit_loaded(&name) {
+                    return Response::Err(err);
+                }
                 let Some(service) = self.services.get(&name) else {
                     return Response::Err(format!("unit not found: {name}"));
                 };
@@ -513,8 +675,8 @@ impl Supervisor {
             }
             Request::Stop(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);
-                if !self.services.contains_key(&name) {
-                    return Response::Err(format!("unit not found: {name}"));
+                if let Err(err) = self.ensure_unit_loaded(&name) {
+                    return Response::Err(err);
                 }
                 self.begin_stop(&name, rt, grace, now);
                 let state = self
@@ -530,8 +692,8 @@ impl Supervisor {
             }
             Request::Restart(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);
-                if !self.services.contains_key(&name) {
-                    return Response::Err(format!("unit not found: {name}"));
+                if let Err(err) = self.ensure_unit_loaded(&name) {
+                    return Response::Err(err);
                 }
                 if let Some(service) = self.services.get_mut(&name) {
                     service.restart_after_stop = true;
@@ -544,6 +706,9 @@ impl Supervisor {
                 let Some(path) = self.loader.find_unit_file(&name) else {
                     return Response::Err(format!("unit not found: {name}"));
                 };
+                if let Err(err) = self.ensure_unit_loaded(&name) {
+                    return Response::Err(err);
+                }
                 if let Err(err) = std::fs::create_dir_all(&self.enabled_dir) {
                     return Response::Err(format!(
                         "cannot create enabled dir {}: {err}",
@@ -1607,6 +1772,14 @@ fn format_interval(duration: Duration) -> String {
         format!("{}s", duration.as_secs())
     } else {
         format!("{}ms", duration.as_millis())
+    }
+}
+
+fn format_unit_list(list: &[String]) -> String {
+    if list.is_empty() {
+        "-".to_string()
+    } else {
+        list.join(" ")
     }
 }
 
