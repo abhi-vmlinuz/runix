@@ -71,6 +71,10 @@ Conventions:
 
 - [ ] **I-049 (2026-12-25)**: `dbus-broker` in the Arch images is run via a wrapper around `systemd-socket-activate` (because runix has no `.socket` units) plus `systemd-journald` as a supervised service; both are workarounds until `.socket` activation exists.
 
+- [ ] **I-051 (2026-12-25)**: Arch images have no `/etc/hostname` set, so the getty login prompt shows `(none) login:`. Fix idea: write `/etc/hostname` (e.g. `runix-arch`) in `scripts/build-arch-desktop.sh`.
+
+- [ ] **I-052 (2026-12-25)**: The automated XFCE test runs Xorg as root (`xorg.service`) and only XFCE as the unprivileged `arch` user; starting Xorg unprivileged from a real PAM login session (`pam_elogind` + `startxfce4`/`startx`) is not verified yet, though the interactive image now provides getty/login and `Xorg.wrap` is setuid. Evidence: `scripts/arch/xfce.service`, `scripts/arch/xorg.service`, `scripts/virsh-arch-interactive-test.sh`.
+
 ## Fixed
 
 - [x] **I-013 (fixed 2026-12-25 in 99dfc63)**: Services inherited the runix process environment instead of a clean one. Evidence: M3 review; `ChildTable::spawn` used `cmd.envs(...)` without `env_clear()`. Fixed with `env_clear()` + `DEFAULT_SERVICE_PATH` + unit env.
@@ -108,3 +112,5 @@ Conventions:
 - [x] **I-040 (fixed 2026-12-25 in this commit)**: Default unit search paths did not include systemd directories, so Arch package units had to be copied into `/etc/runix/units`. Fixed in this commit: native namespace `/etc/runix/system` (+ `/run/runix/system`, `/usr/lib/runix/system`) followed by read-only systemd dirs `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system`; added mask support and `runixctl cat/override`; Arch VM test now loads `sshd.service`/`sshdgenkeys.service` directly from `/usr/lib/systemd/system` via enabled symlinks and passes 25/25.
 
 - [x] **I-041 (fixed 2026-12-25 in ad8e97b)**: Arch desktop Phase 1 (Wayland + seatd as unprivileged user) not yet validated. Fixed: `scripts/build-arch-desktop.sh` + `scripts/virsh-arch-wm-test.sh`; sway with pixman on 2D virtio-gpu captured via `virsh screenshot` + OCR (`RUNIX_WM_OK`), and niri with virgl captured in-guest via `grim`; both 28/28 assertions, unprivileged `arch` (uid 1000) in `seatd` logs, `/run/user/1000` mode 0700, `dbus-broker` supervised, `runixctl status` works in the compositor terminal.
+
+- [x] **I-050 (fixed 2026-12-25 in afe5161)**: No interactive console login, network or package installation in the Arch VM. Fixed: `getty-tty1.service` (agetty on tty1), `network.service` (dhcpcd on QEMU user networking after loading virtio_net/net_failover/failover), test passwords `root:runix`/`arch:runix`, and `scripts/virsh-arch-interactive-test.sh` (31/31 PASS: runtime dir 0700, DHCP 10.0.2.15, `pacman -Sy`, installing `sl`, `runixctl poweroff`, clean poweroff).
