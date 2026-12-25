@@ -102,6 +102,17 @@ fn drain_timerfd(fd: &OwnedFd) -> io::Result<u64> {
     Ok(total)
 }
 
+/// True when the kernel command line contains `runix.boot_test=1`.
+fn boot_test_requested() -> bool {
+    std::fs::read_to_string("/proc/cmdline")
+        .map(|cmdline| {
+            cmdline
+                .split_whitespace()
+                .any(|arg| arg == "runix.boot_test=1")
+        })
+        .unwrap_or(false)
+}
+
 fn default_control_socket(cfg: &Config, mode: RunMode) -> PathBuf {
     if let Some(path) = &cfg.control_socket {
         return path.clone();
@@ -252,8 +263,13 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<ExitCode> {
 
         sup.start_initial(&mut rt, Instant::now());
 
-        // Optional boot self-test script (used by the Tier 2 VM test).
-        if mode == RunMode::Pid1 && Path::new(paths::BOOT_TEST_SCRIPT).exists() {
+        // Optional boot self-test script (used by the Tier 2/Tier 3 VM tests).
+        // Opt-in via the kernel command line so a live/manual boot of the same
+        // rootfs stays running instead of powering itself off.
+        if mode == RunMode::Pid1
+            && boot_test_requested()
+            && Path::new(paths::BOOT_TEST_SCRIPT).exists()
+        {
             let argv = vec!["/bin/sh".to_string(), paths::BOOT_TEST_SCRIPT.to_string()];
             let spawned = rt.children.spawn(&SpawnRequest {
                 argv: &argv,

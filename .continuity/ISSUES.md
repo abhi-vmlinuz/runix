@@ -1,0 +1,60 @@
+# Issues
+
+_Append-only register of bugs and gaps spotted while working. Never delete an entry: when something is fixed, mark it fixed. `continuity.sh start` prints every open entry, so the next agent knows what is left to patch._
+
+Conventions:
+- One entry per issue, numbered sequentially (never renumber or reuse):
+  `- [ ] **I-NNN (YYYY-MM-DD)**: short title. Where it shows up, evidence (file:line, command, log line), fix idea if you have one.`
+- When fixed, flip `[ ]` to `[x]` and keep the original text:
+  `- [x] **I-NNN (fixed YYYY-MM-DD in <commit>)**: ...`
+- An entry that no longer matters is closed with the reason, not deleted.
+
+## Open
+
+- [ ] **I-001 (2026-12-25)**: `Type=forking` readiness/exit tracking is still approximate. `crates/runix/src/supervisor.rs` (`on_child_exit` forking branch + `check_cgroups`) reads `PIDFile=` with a 20x10ms retry and polls `cgroup.events` on timer ticks; when no pid is tracked, an empty cgroup is treated as a successful exit because the real exit code cannot be known. Fix idea: use `cgroup.events` plus `PIDFile` presence reporting, or track main pid via cgroup membership when available.
+
+- [ ] **I-002 (2026-12-25)**: Drop-in parse errors report line numbers in the concatenated text (base + drop-ins), not the originating file/line. Evidence: `crates/runix-core/src/units/loader.rs` `UnitLoader::load` concatenates texts before `parse_unit_with_env_file_reader`. Fix idea: parse files with line-offset tracking or a source-map layer.
+
+- [ ] **I-003 (2026-12-25)**: `.socket` activation and `.timer` units are not implemented. `Overview.md` requires neither in the MVP, but real systemd setups (e.g. `dbus.socket`) use them. Evidence: `crates/runix-core/src/units/mod.rs` `UNIT_SUFFIXES` recognizes suffixes, but only `.service` files are parsed. Fix idea: add socket/timer unit types and a watcher subsystem.
+
+- [ ] **I-004 (2026-12-25)**: No getty/login on the Tier 3 Void rootfs image; the live VM console is display-only. Evidence: `scripts/build-rootfs.sh` enabled units are nginx/sshd/chronyd/notify-demo/oneshot; no getty/agetty unit. Fix idea: add a `serial-getty@ttyS0.service` fixture with `Type=simple` + agetty, or a root autologin for interactive testing.
+
+- [ ] **I-005 (2026-12-25)**: No graphical stack (X11/Wayland/WM) validated yet under runix. Evidence: Void rootfs test only runs daemons; no DRM/graphics packages installed. Fix idea: install Mesa/DRM + a compositor or Xorg/WM in the rootfs and capture a `virsh screenshot`.
+
+- [ ] **I-006 (2026-12-25)**: `Type=notify` readiness has no timeout. A unit that never sends `READY=1` stays `Starting` forever (no `TimeoutStartSec=`). Evidence: `crates/runix/src/supervisor.rs` (`start_service` leaves `ServiceState::Starting`; `on_notify` only moves to `Running`). Fix idea: add a `TimeoutStartSec=` default (e.g. 90s) with a timerfd deadline and mark the service failed on expiry.
+
+- [ ] **I-007 (2026-12-25)**: `MAINPID=` in a notify datagram is ignored with a warning if it differs from the spawned pid (`Supervisor::on_notify`). Some notify services fork after sending readiness. Fix idea: reconcile pid tracking with `ChildTable` labels when a different MAINPID is reported.
+
+- [ ] **I-008 (2026-12-25)**: Control `START`/`RESTART` do not start required dependency units; `Requires=` is only checked for missing units. Evidence: `Supervisor::handle_request` (`Request::Start`) checks `missing` but does not recursively start loaded `Requires=` units. Fix idea: compute dependency closure via `UnitGraph` and start in graph order.
+
+- [ ] **I-009 (2026-12-25)**: `SystemCallFilter`, `ProtectSystem`, `CapabilityBoundingSet` and other systemd hardening directives are parsed only as warnings, not enforced. Evidence: `chronyd.service` produces >20 `ignored directive [Service] ...` warnings in Tier 3 boot. Fix idea: implement resource/capability restrictions incrementally (`User=`/`Group=` already supported).
+
+- [ ] **I-010 (2026-12-25)**: `ExecStartPre=`/`ExecStop=` timeouts: ExecStartPre is fixed at 10s (`HOOK_TIMEOUT`) and ExecStop uses the stop grace (default 2s); there is no user-configurable `TimeoutStartSec=`/`TimeoutStopSec=`. Evidence: `crates/runix/src/supervisor.rs` constants and `run_hook` call sites.
+
+- [ ] **I-011 (2026-12-25)**: Nginx in the Tier 3 rootfs is verified by HTTP marker and `runixctl status`, but graceful reload (`ExecReload=`) and restart (`runixctl restart nginx.service`) are not exercised in the VM. Evidence: `scripts/rootfs-boot-test.sh` never calls `restart` or `ExecReload`.
+
+- [ ] **I-012 (2026-12-25)**: The Tier 3 rootfs image is built into `target/rootfs.qcow2` (gitignored) and is not reproducible from a locked Void snapshot: xbps installs current packages while the rootfs base tarball is pinned to 20250202. Evidence: `scripts/build-rootfs.sh` uses `xbps-install -Sy`. Fix idea: record installed package versions or use a dated repository snapshot.
+
+## Fixed
+
+- [x] **I-013 (fixed 2026-12-25 in 99dfc63)**: Services inherited the runix process environment instead of a clean one. Evidence: M3 review; `ChildTable::spawn` used `cmd.envs(...)` without `env_clear()`. Fixed with `env_clear()` + `DEFAULT_SERVICE_PATH` + unit env.
+
+- [x] **I-014 (fixed 2026-12-25 in 99dfc63)**: `User=`/`Group=` did not apply supplementary groups. Evidence: M3 review; `CommandExt::uid/gid` only. Fixed with `Identity { uid, gid, groups }` + `setgroups` in `pre_exec`.
+
+- [x] **I-015 (fixed 2026-12-25 in 99dfc63)**: `Type=oneshot` only ran the first of multiple `ExecStart=` lines. Evidence: M3 review; `exec_start.first()` with warning. Fixed with `pending_exec: VecDeque<ExecCommand>`.
+
+- [x] **I-016 (fixed 2026-12-25 in 99dfc63)**: `Type=notify` was treated as `simple` and never waited for ready. Evidence: M3 code path. Fixed in M4 with per-unit `NOTIFY_SOCKET` and `Starting -> Running` on `READY=1`.
+
+- [x] **I-017 (fixed 2026-12-25 in 99dfc63)**: Drop-in directories were not supported. Evidence: M2 review. Fixed in M5 with `UnitLoader::dropin_files` and concatenation before parsing.
+
+- [x] **I-018 (fixed 2026-12-25 in 99dfc63)**: Start limit burst/interval were hardcoded. Evidence: M3 review. Fixed with `[Unit] StartLimitBurst=` and `StartLimitIntervalSec=`.
+
+- [x] **I-019 (fixed 2026-12-25 in 99dfc63)**: `ExecStartPre=`/`ExecStop=` output bypassed unit log capture. Evidence: M3 review; they used `capture_output: false`. Fixed with `run_hook` + `HookPipe` + `ChildTable::try_wait`.
+
+- [x] **I-020 (fixed 2026-12-25 in 99dfc63)**: `PR_SET_CHILD_SUBREAPER` used `rustix::process::set_child_subreaper(None)` which passed 0 and cleared the flag. Evidence: host subreaper test showed orphan reparented elsewhere; rustix 1.1.7 source. Fixed with `libc::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)`.
+
+- [x] **I-021 (fixed 2026-12-25 in 99dfc63)**: libvirt serial device was silently dropped because `<serial>` was outside `<devices>`. Evidence: Tier 2 VM had no serial log. Fixed XML nesting.
+
+- [x] **I-022 (fixed 2026-12-25 in 99dfc63)**: `[ -s cgroup.procs ]` was always false (cgroupfs `st_size = 0`) in `scripts/boot-test.sh`. Fixed by reading content with `cat` and checking `[ -n "$CGROUP_PIDS" ]`.
+
+- [x] **I-023 (fixed 2026-12-25 in 99dfc63)**: Fatal-error paths (`dependency cycle`, `unknown unit`) leaked empty `runix-<pid>` cgroup dirs. Fixed by loading units before cgroup detection and cleanup on supervisor creation failure, plus EBUSY retry on cgroup removal.

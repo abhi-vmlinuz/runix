@@ -1,0 +1,94 @@
+# Decisions
+
+Append-only. Newest at the bottom. Don't edit old entries; supersede them with a new one.
+
+## D-001: `.service` is the native unit format, with a format-agnostic internal IR
+- Date: 2026-12-24
+- Chose: Keep systemd `.service` files as the primary/native format through Milestone 5; parse into `runix_core::units::Unit` (`crates/runix-core/src/units/mod.rs`). A second native format is only considered post-MVP.
+- Over: Inventing a custom `runix` DSL first or a TOML format as the primary format.
+- Because: Ecosystem compatibility is the main differentiator over runit/s6/dinit, and the supervisor already consumes only `Unit`/`UnitGraph`, not INI text. A new format would be a thin parser front-end later.
+- Revisit if: `.service` syntax cannot express a needed feature (e.g. structured health checks, typed argv arrays, runit-style hooks) after Milestone 5.
+
+## D-002: No async runtime in `crates/runix`; single-threaded epoll + signalfd + timerfd
+- Date: 2026-12-24
+- Chose: `rustix` + `libc` with one epoll loop, signalfd for SIGCHLD/SIGTERM/SIGINT/SIGPWR/SIGQUIT, timerfd for periodic tick. No `tokio`, no `async-std`, no threads.
+- Over: Async runtime or multi-threaded event handling in PID 1.
+- Because: Fork safety and memory overhead in PID 1; the Overview requires it.
+- Revisit if: A future subsystem (e.g. many control connections) needs concurrency, but prefer non-blocking state machines first.
+
+## D-003: Dual execution mode; subreaper uses `libc::prctl(PR_SET_CHILD_SUBREAPER, 1)`
+- Date: 2026-12-24
+- Chose: PID 1 when `pid == 1`, otherwise `prctl(PR_SET_CHILD_SUBREAPER, 1)`. In non-PID-1, SIGTERM/SIGINT/SIGPWR exit cleanly with code 0; in PID 1, SIGTERM/SIGPWR power off, SIGINT/SIGQUIT reboot via the reboot syscall.
+- Over: `rustix::process::set_child_subreaper(None)` (which passes 0 and clears the flag in rustix 1.1.7) and over requiring root for tests.
+- Because: Discovered the rustix wrapper bug during Milestone 1; using the raw prctl with arg 1 is explicit and correct.
+- Revisit if: `rustix` exposes a correct boolean API.
+
+## D-004: Per-unit cgroup v2 placement in `pre_exec`; teardown via SIGTERM/grace/`cgroup.kill`
+- Date: 2026-12-25
+- Chose: Each service gets its own cgroup directory. The child writes its own pid to `cgroup.procs` between fork and exec (`cgroups::write_self_pid_to`). Stop runs `ExecStop=`, SIGTERM to every pid in `cgroup.procs`, waits `--stop-grace-ms` (default 2000), then writes `1` to `cgroup.kill` for survivors.
+- Over: PID-file-only tracking, or spawning then moving the pid afterwards (races with early forks).
+- Because: Eliminates PID-file races and guarantees grandchildren are in the unit cgroup.
+- Revisit if: kernel without `cgroup.kill` needs a fallback tree-walk.
+
+## D-005: Cgroup base paths by mode
+- Date: 2026-12-25
+- Chose: PID 1 uses `/sys/fs/cgroup/runix/<unit>`. Subreaper uses `<cgroup2-mount>/<current-cgroup>/runix-<pid>/<unit>` and falls back to no cgroups with a warning if the delegated cgroup is not writable. PID 1 treats cgroup setup failure as fatal.
+- Over: Fixed `/sys/fs/cgroup/runix` for subreaper tests (would collide between parallel tests and may not be writable) or skipping cgroups in tests.
+- Because: Unprivileged host tests exercise real cgroup v2 via the delegated user cgroup; per-instance pid suffix prevents parallel collisions.
+
+## D-006: Log pipe backpressure policy: non-blocking drain and bounded buffers with drop counter
+- Date: 2026-12-25
+- Chose: Service stdout/stderr are pipes with `O_NONBLOCK` read ends registered in epoll. Complete lines are emitted as `runix: <unit>: <line>`. Incomplete-line buffers are capped at 64 KiB (`LOG_BUFFER_LIMIT`); oldest bytes are dropped and counted, with a rate-limited warning (`LOG_NOTICE_INTERVAL = 1s`). Log rotation is external.
+- Over: Blocking writes from services, unbounded buffers, or per-service logger processes at this stage.
+- Because: The supervision loop must never deadlock a service by capturing its logs.
+- Revisit if: Tier 5 rootfs usage shows the sink is too slow; fallback is an s6-log-style per-service logger process.
+
+## D-007: Restart/backoff/start-limit policy
+- Date: 2026-12-25
+- Chose: `RestartSec=` base delay (default 100 ms), exponential backoff `base * 2^(n-1)` capped at 60 s (`MAX_RESTART_DELAY`), stable-uptime reset at 10 s (`STABLE_UPTIME`), start limit default 5 starts / 10 s (`START_LIMIT_BURST`, `START_LIMIT_INTERVAL`). `[Unit] StartLimitBurst=` and `StartLimitIntervalSec=` override per unit; zero interval disables the limit. Hitting the limit marks the unit `Failed` with log `start limit reached for <unit>: N starts within <interval>; giving up`.
+- Over: Restarting without delay or without a cap (hot crash loops), or hardcoding limits.
+- Because: Matches systemd's common knobs while keeping the supervisor loop responsive; pure logic lives in `runix-core::state` with unit tests.
+
+## D-008: `Type=` compatibility mappings
+- Date: 2026-12-25
+- Chose: Native `simple`, `oneshot`, `forking`, `notify`. Map `idle` and `exec` to `simple`, `notify-reload` to `notify`, each with a warning. `Type=forking`: parent exit 0 reads `PIDFile=` (20x10ms retry) to set the main pid; `check_cgroups` polls `cgroup.events` `populated` on timer ticks and treats an empty cgroup as a successful exit when no pid is tracked. `Type=notify` stays in `Starting` until `READY=1`.
+- Over: Rejecting units with unknown Type values, or treating forking as instantly ready with no pid/cgroup monitoring.
+- Because: Real units use `idle` (`getty@.service`), `notify-reload` (`dbus-broker.service`), and forking daemons (`nginx`); compatibility requires tolerating them.
+- Revisit if: Better forking exit-status tracking is needed (requires monitoring pid or cgroup exit event).
+
+## D-009: `Type=oneshot` executes every `ExecStart=` line sequentially
+- Date: 2026-12-25
+- Chose: `Service.pending_exec: VecDeque<ExecCommand>`; the first ExecStart is spawned, and when a oneshot exits 0 the next is spawned in the same cgroup under the same log prefix. Non-zero clears the queue and follows failure/restart logic.
+- Over: Warning and using only the first ExecStart (previous behavior).
+- Because: systemd allows multiple ExecStart lines only for oneshot and runs them in order.
+
+## D-010: Clean service environment and identity
+- Date: 2026-12-25
+- Chose: `ChildTable::spawn` calls `env_clear()`, sets `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, then applies the unit's `Environment=`/`EnvironmentFile=`. `User=`/`Group=` resolve to `Identity { uid, gid, groups }` via getpwnam/getgrnam/getgrouplist in the parent and are applied in `pre_exec` through `setgroups`/`setgid`/`setuid`.
+- Over: Inheriting the supervisor's environment and only setting primary uid/gid via `CommandExt`.
+- Because: Matches systemd's controlled environment expectation and gives supplementary groups.
+
+## D-011: Control protocol is a one-request-per-connection line protocol
+- Date: 2026-12-25
+- Chose: `runixctl` sends one newline-terminated line (max 4096 bytes) to `/run/runix/control.sock` (PID 1) or `--control-socket` path; `runix` replies with `OK` plus zero or more payload lines or `ERR <message>`, then closes the connection (EOF-framed). Commands: `STATUS`, `START`, `STOP`, `RESTART`, `ENABLE`, `DISABLE`. `runixctl` exit codes: 0 success, 1 server/connection error, 2 usage error.
+- Over: D-Bus or length-prefixed JSON (both allowed by the Overview; line protocol avoids extra dependencies).
+- Because: Trivial to implement, test and debug over the serial console; `runix-core/src/protocol.rs` holds shared parsing with unit tests.
+
+## D-012: `NOTIFY_SOCKET` is per-unit and only exported to `Type=notify`
+- Date: 2026-12-25
+- Chose: Bind one Unix datagram socket per notify unit (`/run/runix/notify/<unit>.sock` in PID 1, `<tmp>/runix-notify-<pid>/<unit>.sock` in subreaper), lazily creating the directory on first registration, and pass its path as `NOTIFY_SOCKET`. Supported fields: `READY=1`, `STATUS=`, `RELOADING=`, `STOPPING=`, `WATCHDOG=` (accepted/ignored), `MAINPID=` (warns if different from spawned pid).
+- Over: A single shared socket requiring `SCM_CREDENTIALS` pid attribution, or a global socket for all service types.
+- Because: Per-unit sockets are simple to attribute and clean up; non-notify services don't need a notify socket.
+
+## D-013: Drop-in directories via concatenation before parsing
+- Date: 2026-12-25
+- Chose: `UnitLoader::dropin_files` collects template drop-ins (`<prefix>@.service.d/*.conf`) then instance drop-ins (`<unit>.d/*.conf`), sorted by filename, with earlier `--unit-dir` directories shadowing same-named files. `UnitLoader::load` concatenates base + drop-ins and parses once, reusing empty-value reset and append semantics.
+- Over: Parsing each file into separate structures and merging fields manually.
+- Because: systemd drop-in semantics (scalars override, lists append, empty resets) already match the parser's directive rules; concatenation is simple and tested.
+- Revisit if: Error line numbers need to point at individual files.
+
+## D-014: VM test strategy (Tier 2 initramfs, Tier 3 Void rootfs, live viewing)
+- Date: 2026-12-25
+- Chose: Tier 2: `scripts/mk-initramfs.sh` + `scripts/virsh-test.sh` (21 serial assertions). Tier 3: `scripts/build-rootfs.sh` builds a Void rootfs qcow2 from the official tarball (SHA-256 verified) with nginx/chrony/socat/curl installed via xbps in a user-namespace chroot; `scripts/virsh-rootfs-test.sh` boots it with `init=/sbin/runix` (28 assertions). The boot-test script is spawned only when kernel cmdline has `runix.boot_test=1`. `scripts/virsh-live.sh` starts a persistent domain with SPICE/VGA console for live viewing.
+- Over: Boot-only checks without assertions, or requiring host root to build images.
+- Because: Unprivileged fakeroot + mke2fs -d + qemu-img + unshare enables complete real-rootfs testing without host root; `runix.boot_test=1` lets the same image be inspected live.
