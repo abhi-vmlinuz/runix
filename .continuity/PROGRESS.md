@@ -3,45 +3,39 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-Dev-ready Arch VM works and is committed in e4af7a7. The interactive image boots Arch's own kernel 7.3.8-arch1-1 + initramfs with `init=/sbin/runix`; supervised modules-load/udev/udev-trigger/sysctl/containerd/docker, plus journald/dbus-broker/elogind/polkit/control-socket-perms/network/getty-tty1/sshdgenkeys/sshd. `runix` PID 1 enables all cgroup v2 controllers at startup. `scripts/virsh-arch-interactive-test.sh`: **43/43 PASS**: udev ok, sysctl ip_forward=1 ok, cgroup controllers ok, eth0 DHCP + resolv/DNS ok, `pacman -Sy` ok, install `sl` ok, Docker daemon ok, `docker run --rm hello-world` -> "Hello from Docker!", `runixctl poweroff` -> clean PowerOff. Rust suite: **153 tests pass**; clippy `-D warnings` clean. Login prompt screenshot shows `runix-arch login:`; credentials root/runix and arch/runix. Docs: docs/milestone12.tex/pdf.
+Installer and real-bootloader test complete (commit after d826701 in this session; push to PR #3 branch feat/arch-dev-ready). `scripts/install-runix-on-arch.sh` idempotently installs runix binaries/docs/units/enabled symlinks into `/` or mounted target, keeps `/sbin/init` untouched, and generates separate `init=/sbin/runix` entries for systemd-boot and GRUB. `scripts/virsh-arch-bootloader-test.sh` builds a GPT disk with vfat ESP + ext4 root and boots it via OVMF UEFI + systemd-boot (no direct kernel boot): 43 in-guest assertions PASS (18 units, udev, sysctl, cgroups, DHCP/DNS, pacman, Docker hello-world, getty, runixctl poweroff) and a second normal-entry boot reached `runix-arch login:` (`target/runix-arch-bootloader-login.png`). Rust suite 153 tests; clippy clean; `scripts/ci.sh` passes.
 
-Latest remote state: PR #2 merged as 7da259f (origin/main); PR #3 is OPEN (branch feat/arch-dev-ready) with e4af7a7, 1faf424, fa1661d and the man/completions commit.
-Docs/completions: man pages `runix(8)`, `runixctl(1)`, `runix.service(5)`; completions for bash, zsh, fish, nushell; `scripts/install-docs.sh` wired into both rootfs builders; `scripts/ci.sh` validates groff/bash/fish/zsh-if-present. `docs/milestone13.tex/pdf` includes the maintenance checklist.
-Local offline CI: `scripts/ci.sh` (fmt, clippy -D warnings, cargo test 153, static musl build; `--vm` adds Tier 2/Void Tier 3/Arch interactive VM tests) passes.
-DMS/Dux in the live Arch VM: run `curl -fsSL https://install.duxlabs.dev | sh` as `arch` on tty1 (installer refuses root; sha256-verified duxinstall binary from duxlabs-dev/dux-shell); `extra/dux-shell 2.2.1` is also available via pacman. Use `dbus-run-session -- niri` and `spawn-at-startup "dms" "run"` because there is no systemd --user.
+Host disk state (for next step): Fedora on nvme0n1 with GRUB; `nvme0n1p4` is btrfs Void (26% used, 133.4G free) and can be shrunk to create a new Arch partition; GRUB is independent of init system and can boot stock systemd Arch or runix via `init=/sbin/runix` entry.
 
 ## Current task
-- Goal: none in flight; dev-ready Arch VM delivered.
-- In scope (files/dirs): none.
-- Out of scope: none.
-- Done when: n/a.
+- Goal: installer + real-bootloader verification.
+- In scope (files/dirs): `scripts/install-runix-on-arch.sh`, `scripts/virsh-arch-bootloader-test.sh`, `docs/milestone14.tex`, `.continuity`.
+- Out of scope: destructive host partition changes (user will perform with creds).
+- Done when: installer implemented and disk boot tested via real bootloader.
 - Status: complete.
 
 ## Last session
 - Done:
-  - Booted Arch's own kernel + initramfs with runix (all modules match).
-  - Added modules-load/udev/udev-trigger/sysctl/containerd/docker services and module/sysctl configs; added cgroup controller enablement in `crates/runix/src/cgroups.rs` + unit test.
-  - Fixed interactive boot test: wait for eth0 (docker0 was matching), wait for resolv.conf/DNS before pacman; accept initramfs-pre-mounted /sys and /sys/fs/cgroup.
-  - Verified 43/43 assertions incl Docker hello-world, 153 Rust tests, clippy -D warnings clean; wrote docs/milestone12.tex/pdf and added .github/workflows/ci.yml.
-  - Documented musl NSS caveat in `crates/runix/src/users.rs` and milestone12 doc.
+  - Implemented `scripts/install-runix-on-arch.sh` with idempotent install of binaries, docs/completions, native units, enabled symlinks, bootloader entries (systemd-boot + GRUB snippet), /sbin/init untouched, env knobs.
+  - Implemented `scripts/virsh-arch-bootloader-test.sh`; built GPT disk with systemd-boot ESP + ext4 root from fresh Arch rootfs; ran installer; booted with OVMF UEFI (no direct kernel boot).
+  - Fixed installer default `rootflags` detection when target is a directory (explicit `RUNIX_ROOTFLAGS=""` override), generic dhcpcd interface handling, missing NIC in test XML, and udev renaming eth0 (test entry uses `net.ifnames=0`).
+  - Verified 43 in-guest assertions PASS + normal boot login screenshot; wrote docs/milestone14.tex/pdf.
 - Half-finished (files touched, what's missing): none.
 
 ## Next up
-1. Create PR #3 from main (local commits beyond origin/main) and leave it open for user review/merge.
-2. Real unprivileged desktop session: login as `arch` on tty1, start niri/sway/XFCE using `pam_elogind` session (I-052); test niri + DankMaterialShell under `dbus-run-session` (I-053).
-3. 50 GB bare-metal partition test using Arch's own kernel/initramfs and `init=/sbin/runix`.
-4. Remaining open issues: I-001, I-002, I-003, I-004, I-007, I-008, I-009, I-011, I-012, I-024, I-025, I-026, I-032, I-034, I-035, I-036, I-037, I-038, I-042, I-043, I-044, I-045, I-046, I-047, I-048, I-049, I-051 done, I-052, I-053, I-055, I-056.
+1. Real 50GB partition test: shrink `nvme0n1p4` btrfs (Void) by e.g. 50G, create new partition, install Arch via archinstall, mount and run `sudo scripts/install-runix-on-arch.sh /mnt`; reboot via Fedora GRUB runix entry.
+2. Verify GRUB boot entry path on real hardware and unprivileged desktop login (I-052), niri+DMS (I-053/I-057), and 50GB storage tests.
+3. Merge PR #3 when user approves.
 
 ## Open questions / blockers
-- None blocking.
+- User needs to perform host partition changes; script and disk-boot path ready.
 
 ## Noticed, not touched
-- Arch initramfs itself runs systemd briefly before switch_root and prints terminal escape sequences to serial; harmless.
-- Interactive test now requires network access to Arch mirror and Docker Hub for `pacman -Sy` / `hello-world`.
+- GRUB entry generated but not boot-tested (I-060).
+- Real 50GB partition not done yet (I-061).
 
 ## Don't redo
-- Do not add a background sync agent between systemd and runix directories (D-023).
-- Do not put D-Bus/logind into runix PID 1 (D-024/D-025).
+- Do not modify `/sbin/init` in the target; keep stock systemd bootable and add separate boot entries.
 - Do not use `rustix::process::set_child_subreaper(None)` (clears flag); use `libc::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)`.
 - Do not use `[ -s ]` on cgroupfs/procfs virtual files; read content instead.
 - Do not put `<serial>` outside `<devices>` in libvirt XML.
@@ -50,7 +44,7 @@ DMS/Dux in the live Arch VM: run `curl -fsSL https://install.duxlabs.dev | sh` a
 - guestfish: one command per line, no `;` chaining; use `stat`, not `ls -l`.
 - Arch `sshd.service` is `Type=notify-reload` and requires `sshdgenkeys.service` for host keys.
 - pacman in user-namespace chroot: comment `DownloadUser = alpm`, `CheckSpace`, set `SigLevel = Never` (test image only).
-- `systemd-socket-activate` sends READY too early and creates sockets 0644; wrapper clears NOTIFY_SOCKET and chmods 0666 before sending READY.
-- `$NOTIFY_SOCKET` in ExecStart is expanded at parse time; use `$$NOTIFY_SOCKET` for shell runtime expansion.
+- `dbus-broker-launch` needs journald socket + inherited listener; wrapper clears NOTIFY_SOCKET for systemd-socket-activate and sends READY after chmod 0666.
+- Xorg needs `-keeptty -logfile /dev/stderr` when supervised without a tty; `/tmp/.X11-unix` and `/tmp/.ICE-unix` must be 1777.
 - In Arch VM boot tests, wait for `eth0` explicitly (`docker0` may appear first) and for non-127.0.0.53 resolv.conf/DNS before running pacman/docker.
-- `virsh screenshot` cannot capture virtio-gpu-gl (virgl) scanout; use sway/pixman for QEMU screenshot or in-guest grim for niri.
+- If using udev with the test boot test, append `net.ifnames=0` to cmdline or the interface is renamed from eth0.

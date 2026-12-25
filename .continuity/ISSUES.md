@@ -85,6 +85,10 @@ Conventions:
 
 - [ ] **I-058 (2026-12-25)**: The zsh and nushell completion files (`completions/zsh/_runix`, `_runixctl`, `completions/nushell/*.nu`) have not been executed because zsh and nushell are not installed in this build environment; bash and fish were validated. Evidence: `scripts/ci.sh` runs `zsh -n` only if `zsh` exists. Fix idea: install zsh/nushell on a dev host or CI and add them to the completion check.
 
+- [ ] **I-060 (2026-12-25)**: GRUB boot entry generation by `install-runix-on-arch.sh` (target `/etc/grub.d/41_runix` + printed Fedora `40_custom` snippet) has been created but not boot-tested; the real-bootloader VM test verified UEFI systemd-boot. Evidence: `scripts/virsh-arch-bootloader-test.sh`. Fix idea: add a BIOS/GRUB VM test or test on the real 50GB Arch partition.
+
+- [ ] **I-061 (2026-12-25)**: Bare-metal 50GB partition validation has not been performed yet; images tested only in KVM. The Fedora host disk has `nvme0n1p4` (btrfs Void, 26% used, 133.4G free) which can be shrunk to create an Arch partition. Evidence: user `lsblk` output. Fix idea: follow docs/milestone14.tex section on btrfs shrink + archinstall + installer.
+
 ## Fixed
 
 - [x] **I-013 (fixed 2026-12-25 in 99dfc63)**: Services inherited the runix process environment instead of a clean one. Evidence: M3 review; `ChildTable::spawn` used `cmd.envs(...)` without `env_clear()`. Fixed with `env_clear()` + `DEFAULT_SERVICE_PATH` + unit env.
@@ -126,3 +130,5 @@ Conventions:
 - [x] **I-050 (fixed 2026-12-25 in afe5161)**: No interactive console login, network or package installation in the Arch VM. Fixed: `getty-tty1.service` (agetty on tty1), `network.service` (dhcpcd on QEMU user networking after loading virtio_net/net_failover/failover), test passwords `root:runix`/`arch:runix`, and `scripts/virsh-arch-interactive-test.sh` (31/31 PASS: runtime dir 0700, DHCP 10.0.2.15, `pacman -Sy`, installing `sl`, `runixctl poweroff`, clean poweroff).
 
 - [x] **I-054 (fixed 2026-12-25 in e4af7a7)**: Dev-ready Arch VM had no udev/modules-load/sysctl services, cgroup controllers were not enabled, and Docker/K8s were untested. Fixed: Arch's own kernel/initramfs, udev/modules-load/udev-trigger/sysctl services, `enable_controllers_in` in `cgroups.rs`, containerd/docker services and package; interactive test 43/43 PASS including `docker run hello-world` and package install.
+
+- [x] **I-059 (fixed 2026-12-25 in this commit)**: No installer script / no real-bootloader disk-boot verification. Fixed: `scripts/install-runix-on-arch.sh` + `scripts/virsh-arch-bootloader-test.sh`; UEFI OVMF + systemd-boot disk boot passes all in-guest checks and normal login prompt screenshot.

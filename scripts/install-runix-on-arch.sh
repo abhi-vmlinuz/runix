@@ -1,0 +1,420 @@
+#!/usr/bin/env bash
+# Idempotent installer/updater for runix on Arch Linux.
+#
+# Usage: sudo scripts/install-runix-on-arch.sh [TARGET_ROOT]
+#        TARGET_ROOT defaults to /.
+#        For a mounted target, e.g.: sudo scripts/install-runix-on-arch.sh /mnt
+#
+# What it does (safe to re-run):
+#   * installs /sbin/runix and /usr/bin/runixctl (static musl binaries)
+#   * installs man pages and bash/zsh/fish/nushell completions
+#   * installs native units into <target>/etc/runix/system/
+#   * recreates enabled symlinks in <target>/etc/runix/enabled/ for the core
+#     unit set (journald, dbus-broker, elogind, polkit, udev, modules-load,
+#     sysctl, seatd, network (dhcpcd), getty, sshd, docker/containerd, niri)
+#   * keeps <target>/sbin/init untouched and writes a separate bootloader entry
+#     for systemd-boot and GRUB using init=/sbin/runix
+#
+# Environment knobs:
+#   RUNIX_BIN            path to static runix binary (default target/x86_64-unknown-linux-musl/release/runix)
+#   RUNIXCTL_BIN         path to static runixctl binary
+#   RUNIX_SESSION_USER   desktop session user (default: uid 1000 user from target /etc/passwd, else "arch")
+#   RUNIX_SESSION_UID    uid for the session user (default: from passwd, else 1000)
+#   RUNIX_SESSION_GID    gid for the session user (default: from passwd, else uid)
+#   RUNIX_NETWORK        space-separated: dhcpcd (default), networkmanager, iwd
+#   RUNIX_ROOT_UUID      override root filesystem UUID used in bootloader entries
+#   RUNIX_ROOTFLAGS      override extra mount options (e.g. rootflags=subvol=@)
+#   RUNIX_EXTRA_CMDLINE  extra kernel command line arguments for the runix entry
+#   RUNIX_SKIP_BOOTLOADER=1  do not generate bootloader entry files
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET="${1:-/}"
+if [ ! -d "$TARGET" ]; then
+    echo "error: target root '$TARGET' does not exist" >&2
+    exit 1
+fi
+TARGET="$(cd "$TARGET" && pwd -P)"
+if [ "$TARGET" = "/" ]; then
+    TARGET_PREFIX=""
+else
+    TARGET_PREFIX="${TARGET%/}"
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "error: this script must be run as root (it writes into $TARGET)" >&2
+    exit 1
+fi
+
+if [ -f "$TARGET/etc/os-release" ]; then
+    if ! grep -q '^ID=arch' "$TARGET/etc/os-release"; then
+        echo "warning: $TARGET does not look like Arch Linux (no ID=arch in /etc/os-release)" >&2
+    fi
+else
+    echo "warning: $TARGET/etc/os-release not found; continuing anyway" >&2
+fi
+
+TARGET_TRIPLE="${TARGET_TRIPLE:-x86_64-unknown-linux-musl}"
+RUNIX_BIN="${RUNIX_BIN:-$ROOT_DIR/target/$TARGET_TRIPLE/release/runix}"
+RUNIXCTL_BIN="${RUNIXCTL_BIN:-$ROOT_DIR/target/$TARGET_TRIPLE/release/runixctl}"
+
+for b in "$RUNIX_BIN" "$RUNIXCTL_BIN"; do
+    if [ ! -x "$b" ]; then
+        echo "error: binary not found or not executable: $b" >&2
+        echo "hint:  run ./scripts/build-musl.sh first" >&2
+        exit 1
+    fi
+done
+
+in_target() {
+    printf '%s%s' "$TARGET_PREFIX" "$1"
+}
+
+SESSION_USER="${RUNIX_SESSION_USER:-}"
+if [ -z "$SESSION_USER" ] && [ -f "$TARGET/etc/passwd" ]; then
+    SESSION_USER="$(awk -F: '$3 == 1000 { print $1; exit }' "$TARGET/etc/passwd" || true)"
+fi
+[ -n "$SESSION_USER" ] || SESSION_USER="arch"
+SESSION_UID="${RUNIX_SESSION_UID:-}"
+if [ -z "$SESSION_UID" ] && [ -f "$TARGET/etc/passwd" ]; then
+    SESSION_UID="$(awk -F: -v u="$SESSION_USER" '$1 == u { print $3; exit }' "$TARGET/etc/passwd" || true)"
+fi
+[ -n "$SESSION_UID" ] || SESSION_UID=1000
+SESSION_GID="${RUNIX_SESSION_GID:-}"
+if [ -z "$SESSION_GID" ] && [ -f "$TARGET/etc/passwd" ]; then
+    SESSION_GID="$(awk -F: -v u="$SESSION_USER" '$1 == u { print $4; exit }' "$TARGET/etc/passwd" || true)"
+fi
+[ -n "$SESSION_GID" ] || SESSION_GID="$SESSION_UID"
+
+SYSTEM_DIR="$(in_target /etc/runix/system)"
+ENABLED_DIR="$(in_target /etc/runix/enabled)"
+mkdir -p "$SYSTEM_DIR" "$ENABLED_DIR"
+
+echo "== installing runix binaries into $TARGET"
+install -d "$(in_target /sbin)" "$(in_target /usr/bin)" "$(in_target /usr/local/bin)"
+install -m 0755 "$RUNIX_BIN" "$(in_target /sbin/runix)"
+install -m 0755 "$RUNIXCTL_BIN" "$(in_target /usr/bin/runixctl)"
+
+echo "== installing man pages and shell completions"
+"$ROOT_DIR/scripts/install-docs.sh" "$TARGET"
+
+echo "== installing native units into $SYSTEM_DIR"
+install -m 0644 "$ROOT_DIR/scripts/arch/journald.service" "$SYSTEM_DIR/journald.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/dbus-broker.service" "$SYSTEM_DIR/dbus-broker.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/modules-load.service" "$SYSTEM_DIR/modules-load.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$SYSTEM_DIR/sysctl.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$SYSTEM_DIR/udev.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$SYSTEM_DIR/udev-trigger.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$SYSTEM_DIR/elogind.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/polkit.service" "$SYSTEM_DIR/polkit.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$SYSTEM_DIR/control-socket-perms.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/containerd.service" "$SYSTEM_DIR/containerd.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/docker.service" "$SYSTEM_DIR/docker.service"
+install -m 0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$SYSTEM_DIR/getty-tty1.service"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$(in_target /usr/local/bin/runix-dbus-broker)"
+
+# user-runtime-dir.service is generated with the detected session uid/gid.
+cat > "$SYSTEM_DIR/user-runtime-dir.service" <<EOF
+[Unit]
+Description=Create /run/user/${SESSION_UID} (XDG_RUNTIME_DIR) for ${SESSION_USER}
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/bin/sh -c 'mkdir -p /run/user/${SESSION_UID} && chown ${SESSION_UID}:${SESSION_GID} /run/user/${SESSION_UID} && chmod 0700 /run/user/${SESSION_UID}'
+EOF
+
+# getty-tty1.service: set the kernel hostname from /etc/hostname if present.
+TARGET_HOSTNAME=""
+if [ -f "$TARGET/etc/hostname" ]; then
+    TARGET_HOSTNAME="$(tr -d ' \t\r\n' < "$TARGET/etc/hostname" || true)"
+fi
+if [ -n "$TARGET_HOSTNAME" ]; then
+    sed "s|^ExecStartPre=.*|ExecStartPre=/bin/sh -c 'echo ${TARGET_HOSTNAME} > /proc/sys/kernel/hostname'|" \
+        "$ROOT_DIR/scripts/arch/getty-tty1.service" > "$SYSTEM_DIR/getty-tty1.service"
+fi
+
+# Generic dhcpcd unit: bring up all non-loopback links, wait for carrier on
+# one of them, then run dhcpcd (IPv4) on the first available interface.
+cat > "$SYSTEM_DIR/network.service" <<'EOF'
+[Unit]
+Description=DHCP client (dhcpcd)
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+ExecStartPre=/bin/sh -c 'ip link set lo up 2>/dev/null || true; for i in /sys/class/net/*; do n=$${i##*/}; [ "$$n" = lo ] && continue; ip link set "$$n" up 2>/dev/null || true; done; for x in 1 2 3 4 5 6 7 8 9 10; do iface=$$(ls /sys/class/net | grep -v "^lo$$" | head -1); [ -n "$$iface" ] && [ "$$(cat /sys/class/net/$$iface/carrier 2>/dev/null)" = "1" ] && break; sleep 0.2; done; iface=$$(ls /sys/class/net | grep -v "^lo$$" | head -1); echo "iface=$$iface carrier=$$(cat /sys/class/net/$$iface/carrier 2>/dev/null)"; ip link show "$$iface"'
+ExecStart=/bin/sh -c 'iface=$$(ls /sys/class/net | grep -v "^lo$$" | head -1); echo "dhcpcd interface=$$iface"; if [ -n "$$iface" ]; then exec /usr/bin/dhcpcd -B -4 -q "$$iface"; else exec /usr/bin/dhcpcd -B -4 -q; fi'
+EOF
+
+cat > "$SYSTEM_DIR/iwd.service" <<'EOF'
+[Unit]
+Description=Wireless daemon (iwd)
+After=dbus-broker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+ExecStart=/usr/lib/iwd/iwd
+EOF
+
+cat > "$SYSTEM_DIR/NetworkManager.service" <<'EOF'
+[Unit]
+Description=Network Manager
+After=dbus-broker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+ExecStart=/usr/bin/NetworkManager --no-daemon
+EOF
+
+cat > "$SYSTEM_DIR/niri.service" <<EOF
+[Unit]
+Description=Niri Wayland compositor (runix)
+After=seatd.service dbus-broker.service user-runtime-dir.service udev-trigger.service
+Requires=seatd.service user-runtime-dir.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+User=${SESSION_USER}
+Environment=HOME=/home/${SESSION_USER}
+Environment=LANG=C.UTF-8
+Environment=XDG_RUNTIME_DIR=/run/user/${SESSION_UID}
+Environment=XDG_SESSION_TYPE=wayland
+Environment=LIBSEAT_BACKEND=seatd
+Environment=SEATD_SOCK=/run/seatd.sock
+Environment=NIRI_LOG=info
+ExecStart=/usr/sbin/niri
+EOF
+
+cat > "$SYSTEM_DIR/sway.service" <<EOF
+[Unit]
+Description=Sway Wayland compositor (runix)
+After=seatd.service dbus-broker.service user-runtime-dir.service udev-trigger.service
+Requires=seatd.service user-runtime-dir.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+User=${SESSION_USER}
+Environment=HOME=/home/${SESSION_USER}
+Environment=LANG=C.UTF-8
+Environment=XDG_RUNTIME_DIR=/run/user/${SESSION_UID}
+Environment=XDG_SESSION_TYPE=wayland
+Environment=WLR_RENDERER=pixman
+Environment=WLR_BACKENDS=drm,libinput
+Environment=WLR_LIBINPUT_NO_DEVICES=1
+Environment=WLR_NO_HARDWARE_CURSORS=1
+Environment=LIBSEAT_BACKEND=seatd
+Environment=SEATD_SOCK=/run/seatd.sock
+ExecStart=/usr/sbin/sway
+EOF
+
+echo "== configuring enabled units in $ENABLED_DIR"
+# Remove only runix-managed entries, then recreate the selected set.
+MANAGED_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service network.service iwd.service NetworkManager.service containerd.service docker.service niri.service sway.service getty-tty1.service sshdgenkeys.service sshd.service"
+for unit in $MANAGED_UNITS; do
+    rm -f "$ENABLED_DIR/$unit"
+done
+
+enable_unit() {
+    local unit="$1"
+    ln -sfn "/etc/runix/system/$unit" "$ENABLED_DIR/$unit"
+}
+
+CORE_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service getty-tty1.service"
+for unit in $CORE_UNITS; do
+    enable_unit "$unit"
+done
+
+NETWORK="${RUNIX_NETWORK:-dhcpcd}"
+for net in $NETWORK; do
+    case "$net" in
+        dhcpcd) enable_unit network.service ;;
+        networkmanager) enable_unit NetworkManager.service ;;
+        iwd) enable_unit iwd.service ;;
+        *)
+            echo "warning: unknown RUNIX_NETWORK entry '$net' (use dhcpcd, networkmanager or iwd)" >&2
+            ;;
+    esac
+done
+
+if [ -f "$(in_target /usr/lib/systemd/system/sshd.service)" ] || [ -f "$(in_target /etc/systemd/system/sshd.service)" ]; then
+    ln -sfn "/usr/lib/systemd/system/sshd.service" "$ENABLED_DIR/sshd.service"
+    ln -sfn "/usr/lib/systemd/system/sshdgenkeys.service" "$ENABLED_DIR/sshdgenkeys.service"
+fi
+if [ -x "$(in_target /usr/bin/dockerd)" ] && [ -x "$(in_target /usr/bin/containerd)" ]; then
+    enable_unit containerd.service
+    enable_unit docker.service
+fi
+if [ -x "$(in_target /usr/sbin/niri)" ] || [ -x "$(in_target /usr/bin/niri)" ]; then
+    enable_unit niri.service
+fi
+
+# Warn about packages the enabled units need but that are absent in the target.
+MISSING=""
+check_bin() {
+    local pkg="$1" path="$2"
+    if [ ! -x "$(in_target "$path")" ]; then
+        MISSING="$MISSING $pkg"
+    fi
+}
+check_bin elogind /usr/lib/elogind/elogind
+check_bin polkit /usr/lib/polkit-1/polkitd
+check_bin seatd /usr/bin/seatd
+check_bin dhcpcd /usr/bin/dhcpcd
+check_bin docker /usr/bin/dockerd
+check_bin niri /usr/sbin/niri
+check_bin util-linux /usr/bin/agetty
+if [ -n "$MISSING" ]; then
+    echo "warning: missing packages in target for enabled units:$MISSING" >&2
+    echo "hint: chroot $TARGET pacman -S$MISSING" >&2
+fi
+
+echo "== /sbin/init left untouched: $(readlink "$TARGET/sbin/init" 2>/dev/null || echo '<regular file>')"
+
+if [ "${RUNIX_SKIP_BOOTLOADER:-0}" = "1" ]; then
+    echo "== skipping bootloader entry generation (RUNIX_SKIP_BOOTLOADER=1)"
+    exit 0
+fi
+
+# ---------------------------------------------------------------- bootloader
+echo "== generating bootloader entries (init=/sbin/runix)"
+ROOT_UUID="${RUNIX_ROOT_UUID:-}"
+if [ -z "$ROOT_UUID" ]; then
+    ROOT_UUID="$(findmnt -no UUID -T "$TARGET" 2>/dev/null || true)"
+fi
+if [ -z "$ROOT_UUID" ]; then
+    echo "error: cannot determine root filesystem UUID for $TARGET; set RUNIX_ROOT_UUID" >&2
+    exit 1
+fi
+
+ROOTFLAGS=""
+if [ "${RUNIX_ROOTFLAGS+set}" = "set" ]; then
+    # Explicit override: empty string means no extra rootflags.
+    ROOTFLAGS="${RUNIX_ROOTFLAGS}"
+else
+    OPTS="$(findmnt -no OPTIONS -T "$TARGET" 2>/dev/null || true)"
+    if [[ "$OPTS" == *subvol=* ]]; then
+        SUBVOL="$(printf '%s' "$OPTS" | sed -n 's/.*subvol=\([^,]*\).*/\1/p')"
+        [ -n "$SUBVOL" ] && ROOTFLAGS="rootflags=subvol=$SUBVOL"
+    fi
+fi
+
+KERNEL_NAME=""
+if [ -f "$TARGET/boot/vmlinuz-linux" ]; then
+    KERNEL_NAME="vmlinuz-linux"
+else
+    KERNEL_NAME="$(find "$TARGET/boot" -maxdepth 1 -name 'vmlinuz-*' -printf '%f\n' 2>/dev/null | head -1)"
+fi
+if [ -z "$KERNEL_NAME" ]; then
+    echo "warning: no /boot/vmlinuz-* in target; skipping bootloader entry generation" >&2
+    exit 0
+fi
+KERNEL_SUFFIX="${KERNEL_NAME#vmlinuz-}"
+INITRD_NAME="initramfs-${KERNEL_SUFFIX}.img"
+if [ ! -f "$TARGET/boot/$INITRD_NAME" ]; then
+    INITRD_NAME="$(find "$TARGET/boot" -maxdepth 1 -name 'initramfs-*.img' -printf '%f\n' 2>/dev/null | head -1)"
+fi
+if [ -z "$INITRD_NAME" ]; then
+    echo "warning: no /boot/initramfs-*.img in target; skipping bootloader entry generation" >&2
+    exit 0
+fi
+
+EXTRA_CMDLINE="${RUNIX_EXTRA_CMDLINE:-}"
+OPTIONS="root=UUID=$ROOT_UUID rw ${ROOTFLAGS:+$ROOTFLAGS }init=/sbin/runix console=tty0${EXTRA_CMDLINE:+ $EXTRA_CMDLINE}"
+
+echo "kernel: /boot/$KERNEL_NAME"
+echo "initrd: /boot/$INITRD_NAME"
+echo "root UUID: $ROOT_UUID"
+echo "runix kernel options: $OPTIONS"
+
+# --- systemd-boot entry
+ESP_DIR=""
+for cand in "$TARGET/boot" "$TARGET/efi" "$TARGET/boot/efi"; do
+    if [ -d "$cand/loader" ] || [ -d "$cand/EFI" ]; then
+        ESP_DIR="$cand"
+        break
+    fi
+done
+if [ -z "$ESP_DIR" ]; then
+    # Common systemd-boot layout: ESP mounted at /boot.
+    ESP_DIR="$TARGET/boot"
+fi
+mkdir -p "$ESP_DIR/loader/entries"
+
+if [ "$ESP_DIR" = "$TARGET/boot" ]; then
+    SD_LINUX="/$KERNEL_NAME"
+    SD_INITRD="/$INITRD_NAME"
+else
+    mkdir -p "$ESP_DIR/runix"
+    cp -f "$TARGET/boot/$KERNEL_NAME" "$ESP_DIR/runix/$KERNEL_NAME"
+    cp -f "$TARGET/boot/$INITRD_NAME" "$ESP_DIR/runix/$INITRD_NAME"
+    SD_LINUX="/runix/$KERNEL_NAME"
+    SD_INITRD="/runix/$INITRD_NAME"
+fi
+
+SD_ENTRY="$ESP_DIR/loader/entries/runix-arch.conf"
+cat > "$SD_ENTRY" <<EOF
+title   runix on Arch Linux
+linux   $SD_LINUX
+initrd  $SD_INITRD
+options $OPTIONS
+EOF
+if [ ! -f "$ESP_DIR/loader/loader.conf" ]; then
+    cat > "$ESP_DIR/loader/loader.conf" <<'EOF'
+timeout 4
+EOF
+fi
+echo "systemd-boot entry written: ${SD_ENTRY#"$TARGET"}"
+
+# --- GRUB custom entry inside the target
+if [ -d "$TARGET/etc/grub.d" ]; then
+    GRUB_ENTRY="$TARGET/etc/grub.d/41_runix"
+    cat > "$GRUB_ENTRY" <<EOF
+#!/bin/sh
+exec tail -n +3 \$0
+# Generated by runix installer; do not edit unless you keep the guard below.
+menuentry 'runix on Arch Linux' --class arch --class gnu-linux --class os \$menuentry_id_option 'runix-arch' {
+    search --no-floppy --fs-uuid --set=root $ROOT_UUID
+    linux /boot/$KERNEL_NAME $OPTIONS
+    initrd /boot/$INITRD_NAME
+}
+EOF
+    chmod 0755 "$GRUB_ENTRY"
+    echo "GRUB entry written: /etc/grub.d/41_runix"
+    echo "  regenerate target GRUB config with:"
+    if [ "$TARGET" = "/" ]; then
+        echo "    grub-mkconfig -o /boot/grub/grub.cfg"
+    else
+        echo "    grub-mkconfig -o $TARGET/boot/grub/grub.cfg  # from matching grub version"
+    fi
+fi
+
+# --- Print GRUB snippet for the host's GRUB (e.g. Fedora's GRUB managing the menu)
+cat <<EOF
+
+== GRUB snippet (for the GRUB that owns your boot menu, e.g. Fedora's /etc/grub.d/40_custom):
+menuentry 'runix on Arch Linux' --class arch --class gnu-linux --class os \$menuentry_id_option 'runix-arch' {
+    search --no-floppy --fs-uuid --set=root $ROOT_UUID
+    linux /boot/$KERNEL_NAME $OPTIONS
+    initrd /boot/$INITRD_NAME
+}
+
+Then regenerate the GRUB config on the system that owns GRUB: sudo grub2-mkconfig -o /boot/grub2/grub.cfg
+(or grub-mkconfig -o /boot/grub/grub.cfg on Arch).
+
+== systemd-boot entry (${SD_ENTRY}):
+$(cat "$SD_ENTRY")
+
+Stock /sbin/init was not changed. Choose the runix entry in the boot menu to boot runix,
+or choose the normal Arch entry to boot systemd.
+EOF
