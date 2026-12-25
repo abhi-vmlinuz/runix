@@ -1,10 +1,11 @@
 #!/bin/sh
 # Start the D-Bus system bus using dbus-broker without systemd socket units.
-# systemd-socket-activate creates the listening socket with mode 0644, so we
-# chmod it to 0666 before telling runix (via sd_notify) that this unit is ready.
+# systemd-socket-activate creates the listening socket with mode 0644 and sends
+# its own READY=1 as soon as it listens, so we clear NOTIFY_SOCKET for that child
+# and chmod the socket to 0666 before sending READY=1 from this wrapper.
 mkdir -p /run/dbus
 rm -f /run/dbus/system_bus_socket
-/usr/bin/systemd-socket-activate \
+NOTIFY_SOCKET= /usr/bin/systemd-socket-activate \
     -l /run/dbus/system_bus_socket \
     /usr/bin/dbus-broker-launch --scope system --audit &
 pid=$!

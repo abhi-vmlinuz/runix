@@ -27,9 +27,9 @@ USER_NAME="arch"
 USER_UID=1000
 
 case "$WM_COMPOSITOR" in
-    sway | niri | xfce) ;;
+    sway | niri | xfce | interactive) ;;
     *)
-        echo "error: WM_COMPOSITOR must be 'sway', 'niri' or 'xfce'" >&2
+        echo "error: WM_COMPOSITOR must be 'sway', 'niri', 'xfce' or 'interactive'" >&2
         exit 2
         ;;
 esac
@@ -84,7 +84,7 @@ if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
         niri sway swaybg foot foot-terminfo ttf-dejavu mesa seatd grim \
         xorg-server xorg-xinit xf86-video-vesa xf86-input-libinput \
         xfce4-session xfwm4 xfce4-panel xfce4-settings xfce4-terminal \
-        xfdesktop thunar polkit polkit-gnome dbus kexec-tools
+        xfdesktop thunar polkit polkit-gnome dbus kexec-tools dhcpcd
 ' >"$WORK_DIR/pacman.log" 2>&1; then
     echo "error: pacman failed; log follows:" >&2
     tail -40 "$WORK_DIR/pacman.log" >&2
@@ -125,12 +125,15 @@ for path in sorted(pam_dir.glob("*")):
         path.write_text(new_text)
 PY
 
-echo "== configuring unprivileged user, groups, machine-id"
+echo "== configuring unprivileged user, groups, machine-id and test passwords"
+TEST_PASSWORD="${TEST_PASSWORD:-runix}"
+export TEST_PASSWORD
 unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     usermod -aG wheel,video,input,render,seat arch
     echo "0123456789abcdef0123456789abcdef" > /etc/machine-id
     rmdir /home/runix 2>/dev/null || true
+    printf "root:%s\narch:%s\n" "$TEST_PASSWORD" "$TEST_PASSWORD" | chpasswd
 '
 
 echo "== copying DRM modules for the host kernel and running depmod"
@@ -140,7 +143,10 @@ mkdir -p "$MOD_DST/kernel/drivers/gpu/drm/virtio" "$MOD_DST/kernel/drivers/virti
 for rel in \
     kernel/drivers/gpu/drm/virtio/virtio-gpu.ko.xz \
     kernel/drivers/virtio/virtio_dma_buf.ko.xz \
-    kernel/drivers/gpu/drm/tiny/bochs.ko.xz; do
+    kernel/drivers/gpu/drm/tiny/bochs.ko.xz \
+    kernel/drivers/net/virtio_net.ko.xz \
+    kernel/drivers/net/net_failover.ko.xz \
+    kernel/net/core/failover.ko.xz; do
     src="/lib/modules/$KVER/$rel"
     if [ -f "$src" ]; then
         out="$MOD_DST/${rel%.xz}"
@@ -174,6 +180,9 @@ install -m 0644 "$ROOT_DIR/scripts/arch/polkit.service" "$ROOTFS_DIR/etc/runix/s
 install -m 0644 "$ROOT_DIR/scripts/arch/xorg.service" "$ROOTFS_DIR/etc/runix/system/xorg.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/xfce.service" "$ROOTFS_DIR/etc/runix/system/xfce.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/session-check.service" "$ROOTFS_DIR/etc/runix/system/session-check.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$ROOTFS_DIR/etc/runix/system/getty-tty1.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$ROOTFS_DIR/etc/runix/system/network.service"
+install -m 0755 "$ROOT_DIR/scripts/arch/interactive-boot-test.sh" "$ROOTFS_DIR/etc/runix/boot-test.sh"
 mkdir -p "$ROOTFS_DIR/home/arch/.config/autostart"
 install -m 0644 "$ROOT_DIR/scripts/arch/runix-demo.desktop" "$ROOTFS_DIR/home/arch/.config/autostart/runix-demo.desktop"
 install -m 0644 "$ROOT_DIR/scripts/arch/polkit-agent.desktop" "$ROOTFS_DIR/home/arch/.config/autostart/polkit-agent.desktop"
@@ -185,6 +194,10 @@ install -m 0644 "$ROOT_DIR/units/drm.service" "$ROOTFS_DIR/etc/runix/system/drm.
 # Enabled units: native runix units plus real Arch systemd units (sshd).
 if [ "$WM_COMPOSITOR" = "xfce" ]; then
     for unit in user-runtime-dir.service journald.service dbus-broker.service elogind.service polkit.service control-socket-perms.service xorg.service xfce.service session-check.service; do
+        ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
+    done
+elif [ "$WM_COMPOSITOR" = "interactive" ]; then
+    for unit in user-runtime-dir.service journald.service dbus-broker.service elogind.service polkit.service control-socket-perms.service network.service getty-tty1.service; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 else

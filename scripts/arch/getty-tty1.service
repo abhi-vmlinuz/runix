@@ -1,0 +1,9 @@
+[Unit]
+Description=Getty on tty1 (interactive console login)
+After=elogind.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=1s
+ExecStart=/usr/bin/agetty --noreset --noclear tty1 linux
