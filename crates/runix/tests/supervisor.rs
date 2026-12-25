@@ -623,6 +623,179 @@ ExecStart=/bin/sh -c 'sleep 0.3 & exit 0'
 }
 
 #[test]
+fn dependency_activation_waits_for_predecessors_and_propagates_requires_failure() {
+    let units = TempUnits::new("activation");
+    units.write(
+        "setup.service",
+        "[Service]\nType=oneshot\nRestart=no\nExecStart=/bin/sh -c 'sleep 0.3; echo setup-done'\n",
+    );
+    units.write(
+        "app.service",
+        "[Unit]\nAfter=setup.service\nRequires=setup.service\n[Service]\nType=oneshot\nRestart=no\nExecStart=/bin/sh -c 'echo app-ran'\n",
+    );
+    units.write(
+        "bad.service",
+        "[Service]\nType=oneshot\nRestart=no\nExecStart=/bin/sh -c 'echo bad-ran; exit 1'\n",
+    );
+    units.write(
+        "dep.service",
+        "[Unit]\nAfter=bad.service\nRequires=bad.service\n[Service]\nType=oneshot\nRestart=no\nExecStart=/bin/sh -c 'echo dep-ran'\n",
+    );
+    units.write(
+        "soft.service",
+        "[Unit]\nAfter=bad.service\n[Service]\nType=oneshot\nRestart=no\nExecStart=/bin/sh -c 'echo soft-ran'\n",
+    );
+    let result = run_runix(&units.dir, &[], Duration::from_millis(900));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    assert!(stderr.contains("loaded 5 unit(s)"), "{stderr}");
+
+    let setup_done = stderr
+        .find("runix: setup.service: setup-done")
+        .unwrap_or_else(|| panic!("setup output missing:\n{stderr}"));
+    let app_started = stderr
+        .find("started app.service (pid ")
+        .unwrap_or_else(|| panic!("app never started:\n{stderr}"));
+    assert!(
+        setup_done < app_started,
+        "app.service must start only after setup.service finishes:\n{stderr}"
+    );
+    assert!(stderr.contains("runix: app.service: app-ran"), "{stderr}");
+
+    assert!(stderr.contains("runix: bad.service: bad-ran"), "{stderr}");
+    assert!(
+        stderr.contains("cannot start dep.service: required unit bad.service failed"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("dep-ran"), "{stderr}");
+
+    // After= without Requires does not propagate failure: soft starts after bad fails.
+    assert!(stderr.contains("runix: soft.service: soft-ran"), "{stderr}");
+}
+
+#[test]
+fn async_pre_hook_does_not_block_other_services() {
+    let units = TempUnits::new("asyncpre");
+    units.write(
+        "a-slowpre.service",
+        "[Service]\nType=oneshot\nRestart=no\nExecStartPre=/bin/sh -c 'sleep 0.4; echo pre-done'\nExecStart=/bin/sh -c 'echo main-ran'\n",
+    );
+    units.write(
+        "b-other.service",
+        "[Service]\nType=oneshot\nRestart=no\nExecStart=/bin/sh -c 'echo other-ran'\n",
+    );
+    let result = run_runix(&units.dir, &[], Duration::from_millis(800));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    let other_ran = stderr
+        .find("runix: b-other.service: other-ran")
+        .unwrap_or_else(|| panic!("other-ran missing:\n{stderr}"));
+    let pre_done = stderr
+        .find("runix: a-slowpre.service: pre-done")
+        .unwrap_or_else(|| panic!("pre-done missing:\n{stderr}"));
+    let main_ran = stderr
+        .find("runix: a-slowpre.service: main-ran")
+        .unwrap_or_else(|| panic!("main-ran missing:\n{stderr}"));
+    assert!(
+        other_ran < pre_done,
+        "b-other.service must start while a-slowpre.service's ExecStartPre is still running:\n{stderr}"
+    );
+    assert!(
+        pre_done < main_ran,
+        "ExecStart must wait for ExecStartPre to finish:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("runix: a-slowpre.service: ExecStartPre exited with code 0"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn start_timeout_kills_notify_service_that_never_signals_ready() {
+    let units = TempUnits::new("starttimeout");
+    units.write(
+        "slow.service",
+        r#"
+[Unit]
+Description=Never ready
+[Service]
+Type=notify
+TimeoutStartSec=250ms
+Restart=no
+ExecStart=/bin/sh -c 'echo slow-started; exec sleep 30'
+"#,
+    );
+    let result = run_runix(&units.dir, &["slow.service"], Duration::from_millis(800));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("runix: slow.service: slow-started"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("start timed out for slow.service after 250ms"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("slow.service: state starting -> failed"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("scheduling restart of slow.service"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn timeout_stop_sec_overrides_cli_grace() {
+    let units = TempUnits::new("stoptimeout");
+    units.write(
+        "stubborn.service",
+        r#"
+[Service]
+Type=simple
+Restart=no
+TimeoutStopSec=100ms
+ExecStart=/bin/sh -c 'trap "" TERM; while true; do sleep 0.5; done'
+"#,
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "1000", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("stubborn.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    let pid = child.id() as i32;
+    sleep(Duration::from_millis(400));
+    let kill_at = std::time::Instant::now();
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let elapsed = kill_at.elapsed();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "TimeoutStopSec=100ms should beat --stop-grace-ms 1000, took {elapsed:?}:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("sent cgroup.kill to stubborn.service"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn dependency_cycle_is_fatal() {
     let units = TempUnits::new("cycle");
     units.write(

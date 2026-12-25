@@ -376,7 +376,7 @@ services start.
   <os>
     <type arch='x86_64' machine='q35'>hvm</type>
     <kernel>/boot/vmlinuz-7.3.10-300_tkg_alderlake_preempt.fc45.x86_64</kernel>
-    <cmdline>root=/dev/vda rw init=/sbin/runix console=ttyS0 panic=1</cmdline>
+    <cmdline>root=/dev/vda rw init=/sbin/runix console=ttyS0 panic=1 runix.boot_test=1</cmdline>
   </os>
   <features><acpi/></features>
   <devices>
@@ -392,6 +392,12 @@ services start.
   </devices>
 </domain>
 \end{lstlisting}
+The boot self-test script is opt-in: \texttt{runix} only spawns
+\texttt{/etc/runix/boot-test.sh} when the kernel command line contains
+\texttt{runix.boot\_test=1}. Omitting the flag keeps the same rootfs running
+for manual inspection; \texttt{scripts/virsh-live.sh} starts such a persistent
+domain with a SPICE/VGA text console for live viewing in virt-manager.
+
 No initramfs is needed because ext4 and virtio-blk are built into the host
 kernel. The kernel mounts the disk as root and runs \texttt{/sbin/runix} as
 PID~1; \texttt{runix} mounts \texttt{/proc}, \texttt{/sys}, \texttt{/dev}

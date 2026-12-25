@@ -20,12 +20,11 @@ use rustix::system::RebootCommand;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use crate::cgroups::CgroupManager;
 use crate::children::{ChildTable, SpawnRequest};
-use crate::control::{self, ControlServer};
+use crate::control::{ControlConnections, ControlServer, FIRST_CONTROL_CONN_TOKEN};
 use crate::log;
 use crate::logs::LogRegistry;
 use crate::mounts;
@@ -102,6 +101,17 @@ fn drain_timerfd(fd: &OwnedFd) -> io::Result<u64> {
     Ok(total)
 }
 
+/// True when the kernel command line contains `runix.boot_test=1`.
+fn boot_test_requested() -> bool {
+    std::fs::read_to_string("/proc/cmdline")
+        .map(|cmdline| {
+            cmdline
+                .split_whitespace()
+                .any(|arg| arg == "runix.boot_test=1")
+        })
+        .unwrap_or(false)
+}
+
 fn default_control_socket(cfg: &Config, mode: RunMode) -> PathBuf {
     if let Some(path) = &cfg.control_socket {
         return path.clone();
@@ -115,7 +125,7 @@ fn default_control_socket(cfg: &Config, mode: RunMode) -> PathBuf {
 }
 
 /// Run the supervision loop until a termination signal arrives.
-pub fn run(cfg: &Config, mode: RunMode) -> io::Result<ExitCode> {
+pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
     let epoll_fd = epoll::create(CreateFlags::CLOEXEC)?;
     let signalfd = signals::setup_signalfd()?;
     let timerfd = create_timerfd(cfg.tick_ms)?;
@@ -168,7 +178,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<ExitCode> {
             Ok(units) => units,
             Err(err) => {
                 log::error(format_args!("{err}"));
-                return Ok(ExitCode::from(1));
+                return Ok(1);
             }
         };
         log::info(format_args!("loaded {} unit(s)", units.len()));
@@ -183,7 +193,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<ExitCode> {
             Err(err) => {
                 if mode == RunMode::Pid1 {
                     log::error(format_args!("cgroup setup failed: {err}"));
-                    return Ok(ExitCode::from(1));
+                    return Ok(1);
                 }
                 log::warn(format_args!(
                     "cgroups unavailable ({err}); continuing without cgroups"
@@ -203,7 +213,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<ExitCode> {
                     let _ = cg.remove_base();
                 }
                 notify.cleanup();
-                return Ok(ExitCode::from(1));
+                return Ok(1);
             }
         };
 
@@ -233,7 +243,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<ExitCode> {
                         let _ = cg.remove_base();
                     }
                     notify.cleanup();
-                    return Ok(ExitCode::from(1));
+                    return Ok(1);
                 }
                 log::warn(format_args!(
                     "cannot bind control socket {}: {err}; continuing without control socket",
@@ -252,8 +262,13 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<ExitCode> {
 
         sup.start_initial(&mut rt, Instant::now());
 
-        // Optional boot self-test script (used by the Tier 2 VM test).
-        if mode == RunMode::Pid1 && Path::new(paths::BOOT_TEST_SCRIPT).exists() {
+        // Optional boot self-test script (used by the Tier 2/Tier 3 VM tests).
+        // Opt-in via the kernel command line so a live/manual boot of the same
+        // rootfs stays running instead of powering itself off.
+        if mode == RunMode::Pid1
+            && boot_test_requested()
+            && Path::new(paths::BOOT_TEST_SCRIPT).exists()
+        {
             let argv = vec!["/bin/sh".to_string(), paths::BOOT_TEST_SCRIPT.to_string()];
             let spawned = rt.children.spawn(&SpawnRequest {
                 argv: &argv,
@@ -280,6 +295,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<ExitCode> {
             rt,
             supervisor,
             control_server,
+            ControlConnections::new(),
             cgroup_cleanup,
         );
     }
@@ -299,6 +315,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<ExitCode> {
         rt,
         supervisor,
         control_server,
+        ControlConnections::new(),
         cgroup_cleanup,
     )
 }
@@ -312,8 +329,9 @@ fn run_loop(
     mut rt: Runtime,
     mut supervisor: Option<Supervisor>,
     control_server: Option<ControlServer>,
+    mut control_conns: ControlConnections,
     cgroup_cleanup: Option<CgroupManager>,
-) -> io::Result<ExitCode> {
+) -> io::Result<u8> {
     log::info(format_args!(
         "entering event loop (tick {} ms)",
         cfg.tick_ms
@@ -324,13 +342,25 @@ fn run_loop(
     let action;
 
     'outer: loop {
-        // Fire any restart timers that are already due before sleeping.
+        // Fire restart/start/stop timers that are already due before sleeping.
+        let now = Instant::now();
         if let Some(sup) = supervisor.as_mut() {
-            sup.process_restarts(&mut rt, Instant::now());
+            sup.process_restarts(&mut rt, now);
+            sup.advance_starts(&mut rt, now);
+            sup.check_timers(&mut rt, now);
         }
+        control_conns.expire(&rt.epoll, now);
 
-        // Wake up early for the next scheduled restart (if any).
-        let timeout = match supervisor.as_ref().and_then(|sup| sup.next_deadline()) {
+        // Wake up early for the next deadline (restart, timeout, control
+        // connection expiry).
+        let next_deadline = match (
+            supervisor.as_ref().and_then(|sup| sup.next_deadline()),
+            control_conns.next_deadline(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let timeout = match next_deadline {
             Some(deadline) => {
                 let wait = deadline.saturating_duration_since(Instant::now());
                 let ms = wait.as_millis().min(i32::MAX as u128) as i64;
@@ -383,30 +413,24 @@ fn run_loop(
                     let now = Instant::now();
                     rt.logs.flush_drop_notices(now);
                     if let Some(sup) = supervisor.as_mut() {
-                        sup.check_cgroups(&mut rt, now);
+                        sup.check_timers(&mut rt, now);
                     }
+                    control_conns.expire(&rt.epoll, now);
                 }
                 TOKEN_CONTROL => {
-                    if let Some(server) = &control_server {
-                        loop {
-                            match server.accept() {
-                                Ok(Some(stream)) => {
-                                    if let Some(sup) = supervisor.as_mut() {
-                                        control::handle_connection(
-                                            stream,
-                                            sup,
-                                            &mut rt,
-                                            Instant::now(),
-                                        );
-                                    }
-                                }
-                                Ok(None) => break,
-                                Err(err) => {
-                                    log::warn(format_args!("control socket accept failed: {err}"));
-                                    break;
-                                }
-                            }
-                        }
+                    if let Some(server) = &control_server
+                        && let Err(err) =
+                            control_conns.accept_all(&rt.epoll, server, Instant::now())
+                    {
+                        log::warn(format_args!("control socket accept failed: {err}"));
+                    }
+                }
+                token if token >= FIRST_CONTROL_CONN_TOKEN => {
+                    if let Some(sup) = supervisor.as_mut()
+                        && let Err(err) =
+                            control_conns.handle_event(token, sup, &mut rt, Instant::now())
+                    {
+                        log::warn(format_args!("control connection error: {err}"));
                     }
                 }
                 token if token >= notify::FIRST_NOTIFY_TOKEN => {
@@ -434,8 +458,9 @@ fn run_loop(
     // children, then unmount and hand control back to the kernel (or exit
     // cleanly in subreaper mode).
     if let Some(sup) = supervisor.as_mut() {
-        sup.stop_all(&mut rt, Duration::from_millis(cfg.stop_grace_ms));
+        sup.stop_all_blocking(&mut rt, Duration::from_millis(cfg.stop_grace_ms));
     }
+    control_conns.cleanup(&rt.epoll);
     let _ = rt.logs.drain_all(&rt.epoll);
     for child in rt.children.terminate_all(CHILD_STOP_GRACE) {
         log::info(format_args!("{}", child.describe()));
@@ -483,7 +508,7 @@ fn run_loop(
         }
         RunMode::Subreaper => {
             log::info(format_args!("subreaper mode: exiting cleanly"));
-            Ok(ExitCode::SUCCESS)
+            Ok(0)
         }
     }
 }

@@ -1,0 +1,23 @@
+[Unit]
+Description=Sway Wayland compositor (runix software-render fallback)
+After=seatd.service drm.service
+Requires=seatd.service drm.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+Environment=HOME=/root
+Environment=XDG_RUNTIME_DIR=/run/user/0
+Environment=XDG_SESSION_TYPE=wayland
+Environment=WLR_RENDERER=pixman
+Environment=WLR_BACKENDS=drm,libinput
+Environment=WLR_LIBINPUT_NO_DEVICES=1
+Environment=WLR_NO_HARDWARE_CURSORS=1
+Environment=LIBSEAT_BACKEND=seatd
+Environment=SEATD_SOCK=/run/seatd.sock
+ExecStartPre=/bin/sh -c 'modprobe virtio_gpu 2>/dev/null || modprobe bochs'
+ExecStartPre=/bin/sleep 1
+ExecStartPre=/bin/mkdir -p /run/user/0
+ExecStartPre=/bin/chmod 0700 /run/user/0
+ExecStart=/usr/sbin/sway -d -c /etc/runix/sway/config

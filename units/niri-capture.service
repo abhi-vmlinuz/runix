@@ -1,0 +1,8 @@
+[Unit]
+Description=Capture a niri screenshot via wlr-screencopy (verification helper)
+After=niri.service
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/usr/local/bin/runix-niri-capture

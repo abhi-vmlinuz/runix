@@ -16,6 +16,9 @@ pub const START_LIMIT_INTERVAL: Duration = Duration::from_secs(10);
 /// is reset.
 pub const STABLE_UPTIME: Duration = Duration::from_secs(10);
 
+/// Default `TimeoutStartSec=` for units that do not set it.
+pub const DEFAULT_TIMEOUT_START: Duration = Duration::from_secs(90);
+
 /// Compute the restart delay for the `consecutive_restarts`-th restart.
 ///
 /// The delay is `base * 2^(consecutive_restarts - 1)`, capped at

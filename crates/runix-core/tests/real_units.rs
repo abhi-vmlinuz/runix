@@ -199,7 +199,10 @@ fn nginx_unit_parses() {
             "nss-lookup.target"
         ]
     );
-    for expected in ["KillSignal", "TimeoutStopSec", "KillMode", "PrivateTmp"] {
+    // TimeoutStopSec is a supported directive now; the rest are still ignored.
+    assert_eq!(unit.service.timeout_stop, Some(Duration::from_secs(5)));
+    assert_eq!(unit.service.timeout_start, None);
+    for expected in ["KillSignal", "KillMode", "PrivateTmp"] {
         assert!(unit.warnings.iter().any(|w| w.contains(expected)));
     }
 }
@@ -266,9 +269,14 @@ fn loader_loads_all_concrete_fixtures_and_skips_template() {
             "boot-demo.service",
             "chronyd.service",
             "dbus-broker.service",
+            "drm.service",
             "nginx.service",
+            "niri-capture.service",
+            "niri.service",
             "oneshot.service",
-            "sshd.service"
+            "seatd.service",
+            "sshd.service",
+            "sway.service"
         ]
     );
 }
@@ -299,7 +307,7 @@ ExecStart=/usr/bin/app
     let graph = UnitGraph::from_units(units);
     // dbus-broker has After=dbus.socket (not loaded) -> ignored for ordering,
     // but Requires=dbus.socket is reported as a missing requirement.
-    assert_eq!(graph.len(), 8);
+    assert_eq!(graph.len(), 13);
     let missing = graph.missing_requirements();
     assert!(missing.contains(&(
         "dbus-broker.service".to_string(),
@@ -332,17 +340,28 @@ ExecStart=/usr/bin/app
     );
 
     let order = graph.start_order().unwrap();
-    assert_eq!(order.len(), 8);
+    assert_eq!(order.len(), 13);
     let pos = |name: &str| order.iter().position(|u| u == name).unwrap();
     assert!(pos("sshd.service") < pos("app.service"));
     assert!(pos("chronyd.service") < pos("app.service"));
-    // Deterministic alphabetical order among the rest.
+    // niri/sway ordering dependencies from their real unit files.
+    assert!(pos("seatd.service") < pos("niri.service"));
+    assert!(pos("drm.service") < pos("niri.service"));
+    assert!(pos("seatd.service") < pos("sway.service"));
+    assert!(pos("drm.service") < pos("sway.service"));
+    assert!(pos("niri.service") < pos("niri-capture.service"));
+    // Deterministic alphabetical order among the units without ordering edges.
     let rest: Vec<&str> = order
         .iter()
         .filter(|u| {
             !matches!(
                 u.as_str(),
-                "sshd.service" | "chronyd.service" | "app.service"
+                "sshd.service"
+                    | "chronyd.service"
+                    | "app.service"
+                    | "niri-capture.service"
+                    | "niri.service"
+                    | "sway.service"
             )
         })
         .map(String::as_str)

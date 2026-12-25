@@ -1,0 +1,7 @@
+[Unit]
+Description=Load the DRM kernel module for the runix WM demo
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/bin/sh -c 'modprobe virtio_gpu 2>/dev/null || modprobe bochs; ls -l /dev/dri'

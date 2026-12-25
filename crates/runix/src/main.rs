@@ -33,18 +33,20 @@ fn main() -> ExitCode {
     let cfg = match Config::parse(args) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("runix: {err}");
-            eprint!("{HELP}");
-            return ExitCode::from(2);
+            log::error(format_args!("{err}"));
+            if mode != RunMode::Pid1 {
+                eprint!("{HELP}");
+            }
+            return exit_or_park_in_pid1(mode, 2);
         }
     };
     if cfg.help {
         print!("{HELP}");
-        return ExitCode::SUCCESS;
+        return exit_or_park_in_pid1(mode, 0);
     }
     if cfg.version {
         println!("runix {VERSION}");
-        return ExitCode::SUCCESS;
+        return exit_or_park_in_pid1(mode, 0);
     }
 
     log::info(format_args!(
@@ -59,7 +61,7 @@ fn main() -> ExitCode {
                 log::info(format_args!("stage 1: mounting early filesystems"));
                 if let Err(err) = mounts::mount_early() {
                     log::error(format_args!("{err}"));
-                    return ExitCode::from(1);
+                    return exit_or_park_in_pid1(mode, 1);
                 }
             }
         }
@@ -73,7 +75,7 @@ fn main() -> ExitCode {
                     "PR_SET_CHILD_SUBREAPER failed: {}",
                     std::io::Error::last_os_error()
                 ));
-                return ExitCode::from(1);
+                return exit_or_park_in_pid1(mode, 1);
             }
             log::info(format_args!("PR_SET_CHILD_SUBREAPER enabled"));
         }
@@ -87,10 +89,26 @@ fn main() -> ExitCode {
     }
 
     match event_loop::run(&cfg, mode) {
-        Ok(code) => code,
+        Ok(code) => exit_or_park_in_pid1(mode, code),
         Err(err) => {
             log::error(format_args!("fatal: {err}"));
-            ExitCode::from(1)
+            exit_or_park_in_pid1(mode, 1)
         }
     }
+}
+
+/// Return normally in subreaper mode, but never return in PID 1 mode.
+///
+/// Exiting PID 1 makes the kernel panic with "Attempted to kill init", so any
+/// fatal path in PID 1 logs and parks forever instead.
+fn exit_or_park_in_pid1(mode: RunMode, code: u8) -> ExitCode {
+    if mode == RunMode::Pid1 {
+        log::error(format_args!(
+            "fatal error in PID 1; refusing to exit (parking forever instead of panicking the kernel)"
+        ));
+        loop {
+            std::thread::park();
+        }
+    }
+    ExitCode::from(code)
 }

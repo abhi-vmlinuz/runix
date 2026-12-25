@@ -46,6 +46,20 @@ const EARLY_MOUNTS: &[MountSpec] = &[
         data: Some(c"mode=0755"),
     },
     MountSpec {
+        target: "/dev/pts",
+        source: "devpts",
+        fstype: "devpts",
+        flags: MountFlags::empty(),
+        data: Some(c"mode=0620,ptmxmode=0666"),
+    },
+    MountSpec {
+        target: "/dev/shm",
+        source: "tmpfs",
+        fstype: "tmpfs",
+        flags: MountFlags::empty(),
+        data: Some(c"mode=1777"),
+    },
+    MountSpec {
         target: "/run",
         source: "tmpfs",
         fstype: "tmpfs",
@@ -80,6 +94,18 @@ pub fn mount_early() -> Result<(), String> {
             }
         }
     }
+
+    // glibc/musl openpty() uses /dev/ptmx; provide the standard symlink when
+    // devtmpfs did not create the device node.
+    let ptmx = std::path::Path::new("/dev/ptmx");
+    if !ptmx.exists() {
+        match std::os::unix::fs::symlink("/dev/pts/ptmx", ptmx) {
+            Ok(()) => log::info(format_args!("created /dev/ptmx -> /dev/pts/ptmx")),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => log::warn(format_args!("cannot create /dev/ptmx: {e}")),
+        }
+    }
+
     Ok(())
 }
 

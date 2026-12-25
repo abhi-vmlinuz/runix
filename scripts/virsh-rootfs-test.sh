@@ -38,7 +38,7 @@ cat > "$XML" <<EOF
   <os>
     <type arch='x86_64' machine='q35'>hvm</type>
     <kernel>$KERNEL</kernel>
-    <cmdline>root=/dev/vda rw init=/sbin/runix console=ttyS0 panic=1</cmdline>
+    <cmdline>root=/dev/vda rw init=/sbin/runix console=ttyS0 panic=1 runix.boot_test=1</cmdline>
   </os>
   <features>
     <acpi/>
