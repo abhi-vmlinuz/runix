@@ -253,3 +253,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: `timeout 2` and `quiet loglevel=3` from D-035.
 - Because: User wants no kernel messages at all on console, and considers the 4-second boot menu acceptable; only post-menu boot time matters.
 - Verification: Full UEFI disk boot with timeout 4s -> getty in 13.06s; post-menu direct boot (kernel + Arch initramfs + 18 services) -> getty in 4.39s, runix first line at 4.23s and event loop at 4.29s; 0 timer tick lines; UEFI systemd-boot bootloader test and local CI pass.
+
+## D-037: write-arch-image-to-partitions.sh deduplicates efibootmgr entries
+- Date: 2026-12-26
+- Chose: Before `efibootmgr -c`, delete every existing UEFI boot entry whose label matches `* Arch Linux (runix)` (parse `efibootmgr` output with grep/cut/sed and run `efibootmgr -b <num> -B`), then create one entry.
+- Over: Letting each run of the script append another `Arch Linux (runix)` entry (duplicates observed as Boot0001 and Boot0005 on the host).
+- Because: `efibootmgr -c` is not idempotent; repeated installs produced duplicate NVRAM entries.
+- Verification: Dedupe pipeline selects 0001 and 0005 from the current host efibootmgr output; `bash -n` and scripts/ci.sh pass. Existing duplicate can be removed manually with `sudo efibootmgr -b 0001 -B` (keeping Boot0005 in BootOrder).

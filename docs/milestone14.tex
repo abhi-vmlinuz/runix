@@ -314,6 +314,14 @@ ESP contains \texttt{EFI/BOOT/BOOTX64.EFI}, \texttt{loader/loader.conf},
 \texttt{resize2fs} grew the ext4 filesystem from 1310720 to 1572864 4K blocks.
 Writing to real block devices was not performed from this session.
 
+The script also keeps the firmware boot entries tidy: before calling
+\texttt{efibootmgr -c} it deletes every existing UEFI entry labelled
+\texttt{Arch Linux (runix)}, so re-running the script does not accumulate
+duplicate boot entries (efibootmgr creates a new entry on every \texttt{-c}).
+The current host already had two such entries from two runs; removing the stale
+one is \texttt{sudo efibootmgr -b 0001 -B} (keep the one that is in
+\texttt{BootOrder}).
+
 \section{Console Noise and Boot Time}
 \subsection{Timer tick spam fix}
 The event loop previously logged \texttt{runix: timer tick N} on every timerfd

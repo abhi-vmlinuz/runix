@@ -155,8 +155,15 @@ if [ -b "$ESP_DEV" ] && [ "$(id -u)" -eq 0 ] && [ -d /sys/firmware/efi/efivars ]
     PKNAME="$(lsblk -no PKNAME "$ESP_DEV" | head -1)"
     PARTN="$(lsblk -no PARTN "$ESP_DEV" | head -1)"
     if [ -n "$PKNAME" ] && [ -n "$PARTN" ]; then
+        BOOT_LABEL="Arch Linux (runix)"
+        # Remove previous entries with the same label so repeated runs stay
+        # idempotent (efibootmgr -c always creates a new entry).
+        for bootnum in $(efibootmgr 2>/dev/null | grep -F "* ${BOOT_LABEL}" | cut -d'*' -f1 | sed 's/^Boot//' || true); do
+            echo "== removing previous UEFI boot entry Boot$bootnum"
+            efibootmgr -b "$bootnum" -B >/dev/null 2>&1 || true
+        done
         echo "== registering UEFI boot entry (efibootmgr)"
-        efibootmgr -c -d "/dev/$PKNAME" -p "$PARTN" -L "Arch Linux (runix)" \
+        efibootmgr -c -d "/dev/$PKNAME" -p "$PARTN" -L "$BOOT_LABEL" \
             -l '\EFI\BOOT\BOOTX64.EFI' || echo "warning: efibootmgr failed; use the firmware boot menu (F12/F9/etc.) to pick the ARCHESP entry" >&2
     fi
 fi
