@@ -70,9 +70,18 @@ if [ -b "$ROOT_DEV" ] || [ -b "$ESP_DEV" ]; then
     fi
 fi
 
+size_bytes() {
+    if [ -b "$1" ]; then
+        blockdev --getsize64 "$1"
+    else
+        stat -c%s "$1"
+    fi
+}
+
 # Check the root partition can hold the image.
 IMG_VIRTUAL_SIZE="$(qemu-img info --output=json "$IMAGE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["virtual-size"])')"
-ROOT_BYTES="$(stat -c%s "$ROOT_DEV")"
+ROOT_BYTES="$(size_bytes "$ROOT_DEV")"
+ESP_BYTES="$(size_bytes "$ESP_DEV")"
 if [ "$ROOT_BYTES" -lt "$IMG_VIRTUAL_SIZE" ]; then
     echo "error: $ROOT_DEV is smaller ($ROOT_BYTES bytes) than the image ($IMG_VIRTUAL_SIZE bytes)" >&2
     exit 1
@@ -80,7 +89,7 @@ fi
 
 echo "This will OVERWRITE:"
 echo "  root partition: $ROOT_DEV ($(numfmt --to=iec "$ROOT_BYTES" 2>/dev/null || echo "$ROOT_BYTES bytes"))"
-echo "  ESP partition:  $ESP_DEV ($(stat -c%s "$ESP_DEV") bytes)"
+echo "  ESP partition:  $ESP_DEV ($(numfmt --to=iec "$ESP_BYTES" 2>/dev/null || echo "$ESP_BYTES bytes"))"
 echo "  image:           $IMAGE"
 echo "  contents:        Arch Linux rootfs with runix as PID 1, Docker, niri/sway/XFCE, getty login"
 echo "  test logins:    root / runix   and   arch / runix"
