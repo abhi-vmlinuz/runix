@@ -79,7 +79,7 @@ Conventions:
 
 - [ ] **I-055 (2026-12-25)**: The XFCE/sway/niri Arch images still use `drm-perms.service` `chmod 0666` workaround and do not enable the new udev/modules-load/sysctl services; only the interactive/dev image enables them. Evidence: `scripts/build-arch-desktop.sh` enabled lists. Fix idea: enable udev/modules-load/sysctl for all Arch desktop images and drop `drm-perms.service`.
 
-- [ ] **I-056 (2026-12-25)**: `.github/workflows/ci.yml` was added but has not been executed on GitHub; `ship` is a release pipeline tool, not a CI test runner. Evidence: `.github/workflows/ci.yml`, ship MCP tool list (ship_release/verify/journal only). Fix idea: push and verify the workflow, and evaluate `ship` for tagged releases later.
+- [x] **I-056 (fixed 2026-12-25 in f69ed4b)**: `.github/workflows/ci.yml` was added but has not been executed on GitHub; `ship` is a release pipeline tool, not a CI test runner. Fixed by removing the workflow because GitHub Actions fails on this account due to GitHub billing; `scripts/ci.sh` is the canonical local CI. Evidence: commit f69ed4b, `scripts/ci.sh`, D-034.
 
 - [ ] **I-057 (2026-12-25)**: DMS/Dux Shell + niri has not been installed and rendered inside the runix Arch VM yet. Installer `curl -fsSL https://install.duxlabs.dev | sh` (refuses root, downloads sha256-verified `duxinstall-amd64.gz` from `duxlabs-dev/dux-shell`) and `extra/dux-shell 2.2.1` exist; systemd `--user` steps will fail without a user systemd instance. Evidence: fetched installer script and README; no VM run yet. Fix idea: run the installer as `arch` in a VM, start `dbus-run-session -- niri` with `spawn-at-startup "dms" "run"`, capture via grim.
 
