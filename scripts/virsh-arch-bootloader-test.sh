@@ -51,7 +51,7 @@ echo "== [1/5] running scripts/install-runix-on-arch.sh on $ROOTFS_DIR"
 unshare -r env \
     RUNIX_ROOT_UUID="$ROOT_UUID" \
     RUNIX_ROOTFLAGS="" \
-    RUNIX_EXTRA_CMDLINE="console=ttyS0 quiet loglevel=0 net.ifnames=0" \
+    RUNIX_EXTRA_CMDLINE="console=ttyS0 quiet loglevel=0 net.ifnames=0 runix.log_level=info" \
     bash "$ROOT_DIR/scripts/install-runix-on-arch.sh" "$ROOTFS_DIR" \
     > "$WORK_DIR/installer.log" 2>&1
 echo "installer exit=$?"

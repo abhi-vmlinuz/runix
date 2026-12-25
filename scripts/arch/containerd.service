@@ -6,4 +6,6 @@ After=network.service udev-trigger.service
 Type=notify
 Restart=always
 RestartSec=1s
-ExecStart=/usr/bin/containerd
+StandardOutput=null
+StandardError=null
+ExecStart=/usr/bin/containerd --log-level warn

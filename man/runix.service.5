@@ -148,6 +148,59 @@ and later files override earlier ones.
 PID file used by
 .B Type=forking
 to find the daemon process after the parent exits.
+.TP
+.B StandardInput=
+Where standard input comes from: 
+.B null
+(default),
+.B tty
+(also
+.B tty-force
+and
+.B tty-fail
+) or
+.B inherit .
+With
+.BR tty ,
+runix starts the child in a new session, opens
+.B TTYPath
+(read/write), makes it the controlling terminal and connects it to fd 0.
+This is what
+.B agetty
+expects when invoked with the
+.B \-
+port argument, as in systemd's
+.BR getty@.service .
+.TP
+.B StandardOutput=, StandardError=
+Where standard output/error go:
+.B capture
+(default; the runix equivalent of
+.BR journal ,
+piped and forwarded to the console as
+.B runix: <unit>: <line> ),
+.B null
+(discard),
+.B tty
+(the
+.B TTYPath
+terminal) or
+.B inherit
+(the runix process's stream).
+.B journal
+and
+.B kmsg
+map to
+.B capture
+because runix has no binary journal.
+.TP
+.B TTYPath=
+Terminal device used by
+.B StandardInput=tty
+or
+.B StandardOutput=tty
+(default
+.BR /dev/console ).
 .SH [INSTALL] SECTION
 .TP
 .B WantedBy=

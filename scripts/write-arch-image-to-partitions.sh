@@ -135,7 +135,7 @@ cat > "$TMP_DIR/runix-arch.conf" <<EOF
 title   runix on Arch Linux
 linux   /vmlinuz-linux
 initrd  /initramfs-linux.img
-options root=UUID=$ROOT_UUID rw init=/sbin/runix console=ttyS0 console=tty0 quiet loglevel=0 net.ifnames=0
+options root=UUID=$ROOT_UUID rw init=/sbin/runix console=ttyS0 console=tty0 quiet loglevel=0 runix.log_level=warn net.ifnames=0
 EOF
 cat > "$TMP_DIR/arch-stock.conf" <<EOF
 title   Arch Linux (systemd)
@@ -181,7 +181,7 @@ Login on the console: root / runix  or  arch / runix
 Optional GRUB entry for the GRUB that owns your menu (e.g. Fedora /etc/grub.d/40_custom):
 menuentry 'runix on Arch Linux' --class arch --class gnu-linux --class os \$menuentry_id_option 'runix-arch' {
     search --no-floppy --fs-uuid --set=root $ROOT_UUID
-    linux /boot/vmlinuz-linux root=UUID=$ROOT_UUID rw init=/sbin/runix console=ttyS0 console=tty0 net.ifnames=0
+    linux /boot/vmlinuz-linux root=UUID=$ROOT_UUID rw init=/sbin/runix console=ttyS0 console=tty0 quiet loglevel=0 runix.log_level=warn net.ifnames=0
     initrd /boot/initramfs-linux.img
 }
 EOF

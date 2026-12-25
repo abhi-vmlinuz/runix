@@ -168,6 +168,28 @@ logs one
 .B timer tick N
 line per timerfd expiration.
 This is intended for event-loop tests and debugging only; by default ticks are not logged (avoiding console spam on long-running PID 1).
+.TP
+.B RUNIX_LOG_LEVEL
+Console log level: one of
+.BR debug ,
+.BR info
+(default),
+.BR warn ,
+.BR error
+or
+.BR quiet .
+The kernel command line option
+.B runix.log_level=
+overrides this value (last occurrence wins), for example
+.B runix.log_level=warn
+in a bootloader entry.
+At
+.BR warn
+and above, runix's per-unit lifecycle lines and captured service output are not written to the console, which keeps the getty login prompt visible.
+Service logs can also be discarded per unit with
+.B StandardOutput=null
+and
+.BR StandardError=null .
 .SH FILES
 .TP
 .I /etc/runix/system

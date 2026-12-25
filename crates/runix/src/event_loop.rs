@@ -12,7 +12,7 @@
 use runix_core::RunMode;
 use runix_core::cli::Config;
 use runix_core::paths;
-use runix_core::units::UnitLoader;
+use runix_core::units::{StandardInput, StandardOutput, UnitLoader};
 use rustix::buffer::spare_capacity;
 use rustix::event::Timespec;
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
@@ -159,7 +159,10 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
             argv,
             label: &label,
             cgroup_procs: None,
-            capture_output: false,
+            standard_input: StandardInput::Inherit,
+            standard_output: StandardOutput::Inherit,
+            standard_error: StandardOutput::Inherit,
+            tty_path: None,
             env: None,
             working_directory: None,
             identity: None,
@@ -274,7 +277,10 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
                 argv: &argv,
                 label: "boot-test",
                 cgroup_procs: None,
-                capture_output: false,
+                standard_input: StandardInput::Inherit,
+                standard_output: StandardOutput::Inherit,
+                standard_error: StandardOutput::Inherit,
+                tty_path: None,
                 env: None,
                 working_directory: None,
                 identity: None,

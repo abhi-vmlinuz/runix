@@ -796,6 +796,123 @@ ExecStart=/bin/sh -c 'trap "" TERM; while true; do sleep 0.5; done'
 }
 
 #[test]
+fn standard_input_tty_connects_service_to_tty_and_reads_input() {
+    let units = TempUnits::new("tty");
+    // Allocate a pseudo-terminal to stand in for /dev/tty1.
+    let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    assert!(master >= 0, "posix_openpt failed");
+    unsafe {
+        assert_eq!(libc::grantpt(master), 0, "grantpt failed");
+        assert_eq!(libc::unlockpt(master), 0, "unlockpt failed");
+    }
+    let slave_name = unsafe {
+        std::ffi::CStr::from_ptr(libc::ptsname(master))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let result = units.dir.join("tty-result");
+    // `$$` is runix's escape for a literal dollar sign in a unit.
+    let script = format!(
+        "[ -t 0 ] && echo IN >> {r}; [ -t 1 ] && echo OUT >> {r}; [ -t 2 ] && echo ERR >> {r}; read line; echo \"READ:$$line\" >> {r}",
+        r = result.display()
+    );
+    units.write(
+        "tty.service",
+        &format!(
+            "[Service]\nType=simple\nRestart=no\nStandardInput=tty\nStandardOutput=tty\nStandardError=tty\nTTYPath={slave_name}\nExecStart=/bin/sh -c '{script}'\n"
+        ),
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("tty.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    let pid = child.id() as i32;
+    sleep(Duration::from_millis(400));
+    let input = b"hello-tty\n";
+    let written =
+        unsafe { libc::write(master, input.as_ptr() as *const libc::c_void, input.len()) };
+    assert_eq!(written, input.len() as isize, "write to pty master failed");
+    sleep(Duration::from_millis(600));
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let status = child.wait().expect("wait runix");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    unsafe {
+        libc::close(master);
+    }
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(stderr.contains("started tty.service (pid "), "{stderr}");
+    assert!(
+        !stderr.contains("scheduling restart of tty.service"),
+        "tty.service should stay running:\n{stderr}"
+    );
+    let observed = fs::read_to_string(&result).unwrap_or_default();
+    assert!(observed.contains("IN"), "stdin was not a tty: {observed:?}");
+    assert!(
+        observed.contains("OUT"),
+        "stdout was not a tty: {observed:?}"
+    );
+    assert!(
+        observed.contains("ERR"),
+        "stderr was not a tty: {observed:?}"
+    );
+    assert!(
+        observed.contains("READ:hello-tty"),
+        "child did not read input from tty: {observed:?}"
+    );
+}
+
+#[test]
+fn log_level_warn_suppresses_info_and_service_output() {
+    let units = TempUnits::new("loglevel");
+    units.write(
+        "chatty.service",
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'echo chatty-output; exec sleep 30'\n",
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("chatty.service")
+        .env("RUNIX_LOG_LEVEL", "warn")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    let pid = child.id() as i32;
+    sleep(Duration::from_millis(500));
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let status = child.wait().expect("wait runix");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(!stderr.contains("loaded 1 unit(s)"), "{stderr}");
+    assert!(!stderr.contains("started chatty.service"), "{stderr}");
+    assert!(!stderr.contains("chatty-output"), "{stderr}");
+}
+
+#[test]
 fn dependency_cycle_is_fatal() {
     let units = TempUnits::new("cycle");
     units.write(

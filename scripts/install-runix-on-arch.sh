@@ -131,7 +131,7 @@ if [ -f "$TARGET/etc/hostname" ]; then
     TARGET_HOSTNAME="$(tr -d ' \t\r\n' < "$TARGET/etc/hostname" || true)"
 fi
 if [ -n "$TARGET_HOSTNAME" ]; then
-    sed "s|^ExecStartPre=.*|ExecStartPre=/bin/sh -c 'echo ${TARGET_HOSTNAME} > /proc/sys/kernel/hostname'|" \
+    sed "s|echo runix-arch > /proc/sys/kernel/hostname|echo ${TARGET_HOSTNAME} > /proc/sys/kernel/hostname|" \
         "$ROOT_DIR/scripts/arch/getty-tty1.service" > "$SYSTEM_DIR/getty-tty1.service"
 fi
 
@@ -330,7 +330,7 @@ if [ -z "$INITRD_NAME" ]; then
 fi
 
 EXTRA_CMDLINE="${RUNIX_EXTRA_CMDLINE:-}"
-OPTIONS="root=UUID=$ROOT_UUID rw ${ROOTFLAGS:+$ROOTFLAGS }init=/sbin/runix console=tty0 quiet loglevel=0${EXTRA_CMDLINE:+ $EXTRA_CMDLINE}"
+OPTIONS="root=UUID=$ROOT_UUID rw ${ROOTFLAGS:+$ROOTFLAGS }init=/sbin/runix console=tty0 quiet loglevel=0 runix.log_level=warn${EXTRA_CMDLINE:+ $EXTRA_CMDLINE}"
 
 # The kernel/initrd may live on a separate /boot filesystem (for example the
 # ESP mounted at /boot with systemd-boot). GRUB must search that filesystem

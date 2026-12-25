@@ -25,6 +25,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let pid = std::process::id();
     let mode = RunMode::from_pid(pid);
+    log::init();
     // Install before anything else can panic: a Rust panic in PID 1 must not
     // abort the process and panic the kernel.
     panic_guard::install(mode);

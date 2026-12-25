@@ -7,4 +7,6 @@ Requires=containerd.service
 Type=notify
 Restart=always
 RestartSec=1s
-ExecStart=/usr/bin/dockerd --host=unix:///var/run/docker.sock --containerd=/run/containerd/containerd.sock
+StandardOutput=null
+StandardError=null
+ExecStart=/usr/bin/dockerd --log-level=warn --host=unix:///var/run/docker.sock --containerd=/run/containerd/containerd.sock

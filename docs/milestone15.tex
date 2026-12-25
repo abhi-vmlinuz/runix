@@ -1,0 +1,410 @@
+% ============================================================
+% runix Milestone 15 study notes: real getty tty, instant login,
+% quiet background daemons and console log control
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 15 (console and getty)}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{\Large\textbf{runix --- Milestone 15}\\[0.3em]\large Real tty getty, instant login prompt and quiet background services}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+\noindent On a real laptop the interactive Arch image printed the login prompt
+and then looped with \texttt{getty-tty1.service} exiting with code 0, while
+Docker/containerd output and runix's own lifecycle lines flooded tty1. The
+login prompt was unusable. This milestone fixes the causes:
+\begin{enumerate}[nosep]
+  \item \texttt{runix} now implements systemd's \texttt{StandardInput=},
+        \texttt{StandardOutput=}, \texttt{StandardError=} and \texttt{TTYPath=}
+        directives, so \texttt{getty-tty1.service} gets a real controlling tty
+        in a fresh session and runs the canonical
+        \texttt{agetty --noreset - linux} command (like systemd's
+        \texttt{getty@.service}) instead of being spawned with stdin
+        \texttt{/dev/null} and pipe stdout/stderr.
+  \item \texttt{getty-tty1.service} has no \texttt{After=} dependency on
+        \texttt{elogind} or any other daemon. It is the first unit dispatched
+        and clears the screen to a clean prompt.
+  \item \texttt{RUNIX\_LOG\_LEVEL} / \texttt{runix.log\_level=} controls console
+        logging; generated Arch entries use \texttt{runix.log\_level=warn}, so
+        lifecycle info and service output do not overwrite the prompt.
+  \item Docker and containerd units run with \texttt{StandardOutput=null},
+        \texttt{StandardError=null} and reduced daemon log levels, so starting
+        them in the background does not spam the console.
+\end{enumerate}
+The UEFI systemd-boot disk test, the 43-assertion interactive VM test and a
+real \texttt{virsh send-key} login as \texttt{root} all pass. The post-menu boot
+still spends about 4.85\,s in the kernel and Arch's stock 53\,MiB initramfs;
+runix adds about 50\,ms to spawn getty.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{Symptoms}
+The user booted the interactive Arch image on a laptop and saw the tty1
+console repeating:
+\begin{lstlisting}[caption={Observed console behaviour (from the user's screenshot)}]
+runix-arch login:
+runix: child 809 (getty-tty1.service) exited with code 0
+...
+\end{lstlisting}
+Typing \texttt{root} did not produce a password prompt: the screen was
+overwritten by the getty restart block, and Docker/containerd messages were
+interleaved as well. This is a usability failure: a login prompt that the
+user cannot reach or use.
+
+\section{Root causes}
+\subsection{agetty was not connected to a tty}
+\texttt{ChildTable::spawn} connected service main processes with
+\texttt{Stdio::null()} on stdin and pipes on stdout/stderr, so the unit
+executed:
+\begin{lstlisting}
+ExecStart=/usr/bin/agetty --noreset --noclear tty1 linux
+\end{lstlisting}
+without a controlling terminal and without systemd's \texttt{StandardInput=tty}
+setup. Upstream \texttt{getty@.service} does not pass a port name; it sets
+\texttt{StandardInput=tty}, \texttt{StandardOutput=tty},
+\texttt{TTYPath=/dev/tty1} and runs \texttt{agetty --noreset --noclear - linux}.
+The \texttt{-} port tells agetty to use its already-open standard input, and
+systemd guarantees that stdin is the tty opened in a new session and made the
+controlling terminal. The old custom unit was written because runix did not
+parse those directives (D-026), and util-linux \texttt{agetty} exits with
+status 0 after a read error/EOF, which produced the restart loop. The QEMU
+test VM did not reproduce the loop (agetty survived in the VM), but the unit
+was clearly not the canonical tty setup and the real-hardware failure was
+in the \texttt{agetty} process, as the exit label shows.
+
+\subsection{getty waited for elogind, D-Bus and journald}
+The old unit had \texttt{After=elogind.service}, and
+\texttt{elogind} is \texttt{After=dbus-broker.service}, which is
+\texttt{After=journald.service}. All three are \texttt{Type=notify}, so getty
+was not even dispatched until journald, dbus-broker and elogind had each
+signalled readiness. The login prompt should not depend on any of them.
+
+\subsection{System logs filled the only console}
+When \texttt{ttyS0} is absent (real laptop), the kernel's
+\texttt{console=ttyS0 console=tty0} ends up with \texttt{/dev/console} on
+\texttt{tty0}, i.e.\ the active virtual console, tty1. runix writes its own
+lines to \texttt{/dev/console} and forwards every service's stdout/stderr with
+the unit prefix. At boot that produced hundreds of lines: Docker and containerd
+alone emitted around 200 lines, and runix's lifecycle lines add dozens more.
+On a 25--67 row text console the prompt is scrolled off, and later Docker output
+keeps overwriting it. In the QEMU tests with a working serial port the logs went
+to the serial console, which is why the VGA screenshots looked clean.
+
+\subsection{\texttt{--noclear} kept old output}
+Even after all services became quiet, \texttt{agetty --noclear} leaves the
+boot log on screen above the prompt. Removing \texttt{--noclear} lets agetty
+issue the normal VT clear sequence (\texttt{ESC[r ESC[H ESC[J}) before drawing
+the issue and prompt, giving a clean login screen.
+
+\section{Implementation}
+\subsection{StandardInput/StandardOutput/StandardError/TTYPath}
+\texttt{crates/runix-core/src/units/mod.rs} adds:
+\begin{itemize}[nosep]
+  \item \texttt{StandardInput}: \texttt{null} (default), \texttt{tty}
+        (accepts \texttt{tty}, \texttt{tty-force}, \texttt{tty-fail}) and
+        \texttt{inherit};
+  \item \texttt{StandardOutput} and \texttt{StandardError}:
+        \texttt{capture} (default; runix's console-forwarded log pipe,
+        equivalent to systemd \texttt{journal}), \texttt{null},
+        \texttt{tty} and \texttt{inherit}. \texttt{journal},
+        \texttt{journal+console}, \texttt{kmsg} and \texttt{kmsg+console} map
+        to \texttt{capture};
+  \item \texttt{TTYPath=}: tty device path, default
+        \texttt{/dev/console}.
+\end{itemize}
+Unsupported values become warnings and leave the default in place, matching
+runix's compatibility rule for unknown unit syntax.
+
+\texttt{crates/runix/src/children.rs} applies the streams when spawning:
+\begin{lstlisting}[language=C, caption={Conceptual pre-exec sequence for tty streams}]
+setsid();
+fd = open(TTYPath, O_RDWR | O_NOCTTY);
+if (fd < 0) fail;
+ioctl(fd, TIOCSCTTY, 0);        /* best effort controlling tty */
+if (StandardInput  == tty) dup2(fd, 0);
+if (StandardOutput == tty) dup2(fd, 1);
+if (StandardError  == tty) dup2(fd, 2);
+if (fd > 2) close(fd);
+/* then drop User=/Group= privileges as before */
+\end{lstlisting}
+\texttt{StandardOutput=capture} keeps the old non-blocking pipe and
+\texttt{runix: <unit>: <line>} forwarding; \texttt{null} discards the
+stream. \texttt{spawn\_captured} in \texttt{crates/runix/src/supervisor.rs}
+passes the unit's stream settings to \texttt{SpawnRequest} for main processes
+and hooks.
+
+\subsection{Console log level}
+\texttt{crates/runix/src/log.rs} adds a process-wide atomic level:
+\begin{itemize}[nosep]
+  \item \texttt{RUNIX\_LOG\_LEVEL=debug|info|warn|error|quiet}
+        (environment);
+  \item kernel command line \texttt{runix.log\_level=...} (last occurrence
+        wins and overrides the environment);
+  \item default is \texttt{info}. At \texttt{warn} and above, runix's
+        lifecycle info lines and forwarded service lines are suppressed;
+        warnings and errors remain visible. \texttt{quiet} suppresses all
+        console output.
+\end{itemize}
+Generated Arch boot entries
+(\texttt{scripts/write-arch-image-to-partitions.sh} and
+\texttt{scripts/install-runix-on-arch.sh}) now append
+\texttt{runix.log\_level=warn}. The VM bootloader test passes
+\texttt{runix.log\_level=info} after it so its serial-log assertions keep
+seeing the full lifecycle. Tests that do not set the option keep the
+\texttt{info} default, so no existing test was weakened.
+
+\subsection{Getty and background daemon units}
+\texttt{scripts/arch/getty-tty1.service} is now:
+\begin{lstlisting}
+[Unit]
+Description=Getty on tty1 (interactive console login)
+Before=elogind.service polkit.service docker.service containerd.service sshd.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=1s
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+ExecStart=/bin/sh -c 'echo runix-arch > /proc/sys/kernel/hostname; exec /usr/bin/agetty --noreset - linux'
+\end{lstlisting}
+There is no \texttt{After=} on elogind, D-Bus, networking or container
+daemons. The shell writes the hostname and \texttt{exec}s agetty in the same
+pid (no extra hook wait). The \texttt{Before=} edges only ensure the heavy
+units are ordered after getty has been dispatched; they do not delay getty.
+\texttt{scripts/install-runix-on-arch.sh} substitutes the target's
+\texttt{/etc/hostname} into the same line.
+
+\texttt{scripts/arch/docker.service} and
+\texttt{scripts/arch/containerd.service} add
+\texttt{StandardOutput=null}, \texttt{StandardError=null},
+\texttt{--log-level=warn} (dockerd) and \texttt{--log-level warn}
+(containerd). They still start automatically in the background and remain
+usable without a manual \texttt{runixctl start}, but they no longer write
+their startup logs over the login prompt.
+
+\subsection{Documentation}
+\texttt{man/runix.service.5} documents \texttt{StandardInput=},
+\texttt{StandardOutput=}, \texttt{StandardError=} and \texttt{TTYPath=}.
+\texttt{man/runix.8} documents \texttt{RUNIX\_LOG\_LEVEL} and
+\texttt{runix.log\_level=}.
+
+\section{Verification}
+All commands were run in
+\texttt{/home/elish4h/projects/runix} on \texttt{feat/arch-dev-ready}.
+
+\subsection{Host CI: parser, tty handling, supervisor and static build}
+\begin{lstlisting}[language=bash, caption={Local CI}]
+./scripts/ci.sh
+\end{lstlisting}
+Observed test totals (157 Rust tests total):
+\begin{lstlisting}
+runix unit:        34 passed
+control:             5 passed
+subreaper:           4 passed
+supervisor:        20 passed
+runix-core unit:   79 passed
+real_units:         10 passed
+runixctl:            5 passed
+== static musl build
+	statically linked
+== LOCAL CI PASSED
+\end{lstlisting}
+New tests include:
+\begin{itemize}[nosep]
+  \item \texttt{standard\_stream\_directives} in
+        \texttt{crates/runix-core/src/units/mod.rs}: parses
+        \texttt{StandardInput=tty}, \texttt{StandardOutput=tty},
+        \texttt{StandardError=null}, \texttt{TTYPath=/dev/tty1}, maps
+        journal/kmsg to capture and warns on unsupported values;
+  \item \texttt{getty\_template\_instantiates\_and\_maps\_type\_idle} in
+        \texttt{crates/runix-core/tests/real\_units.rs}: asserts the real
+        upstream \texttt{getty@.service} now yields
+        \texttt{StandardInput=Tty}, \texttt{StandardOutput=Tty} and
+        \texttt{TTYPath=/dev/ttyS0} instead of warnings;
+  \item \texttt{standard\_input\_tty\_connects\_service\_to\_tty\_and\_reads\_input}
+        in \texttt{crates/runix/tests/supervisor.rs}: allocates a pty with
+        \texttt{posix\_openpt}, starts a unit with \texttt{StandardInput=tty},
+        \texttt{StandardOutput=tty}, \texttt{StandardError=tty} and
+        \texttt{TTYPath=} pointing to the slave, verifies the child sees
+        \texttt{[ -t 0/1/2 ]} true, writes \texttt{hello-tty} to the master
+        and asserts the child's \texttt{read} returns it;
+  \item \texttt{log\_level\_warn\_suppresses\_info\_and\_service\_output}:
+        with \texttt{RUNIX\_LOG\_LEVEL=warn}, info lines and service output
+        are absent from stderr while the service still runs and shuts down
+        cleanly.
+\end{itemize}
+
+\subsection{Interactive Arch VM test (43 assertions)}
+\begin{lstlisting}[language=bash, caption={Interactive VM test}]
+./scripts/virsh-arch-interactive-test.sh
+\end{lstlisting}
+Observed:
+\begin{lstlisting}
+PASS: found 'started getty-tty1.service (pid '
+PASS: found 'started containerd.service (pid '
+PASS: found 'started docker.service (pid '
+PASS: found 'INTERACTIVE_TEST: docker run ok'
+PASS: found 'INTERACTIVE_TEST: PASSED'
+PASS: login screenshot .../target/runix-arch-login.png is a PNG
+== INTERACTIVE TEST PASSED
+\end{lstlisting}
+43 PASS lines in total. In the resulting serial log:
+\begin{lstlisting}
+getty restarts: 0
+runix: getty-tty1.service: state stopped -> starting
+runix: started getty-tty1.service (pid 165, cgroup=/sys/fs/cgroup/runix/getty-tty1.service)
+runix: getty-tty1.service: state starting -> running
+runix: started containerd.service (pid 267, ...)
+runix: started docker.service (pid 289, ...)
+docker.service: time= lines in serial: 0
+\end{lstlisting}
+The login screenshot OCR is clean:
+\begin{lstlisting}
+Arch Linux 7.3.8-arch1-1 (tty)
+
+runix-arch login: _
+\end{lstlisting}
+
+\subsection{Real interactive login on tty1}
+The automated test's boot-test powers off before a human logs in, so I booted
+the interactive image with a VGA display, waited for getty, and sent keys
+through the QEMU monitor with \texttt{virsh send-key}:
+\texttt{root}, Enter, \texttt{runix}, Enter, then
+\texttt{id}, Enter. OCR of the VGA screenshots:
+\begin{lstlisting}
+Arch Linux 7.3.8-arch1-1 (tty)
+
+runix-arch login: root
+Password:
+[root@runix-arch ~]# id
+uid=0(root) gid=0(root) groups=0(root)
+[root@runix-arch ~]#
+\end{lstlisting}
+This confirms that getty stays running, asks for the password, and starts a
+working root shell on the real tty1 login path.
+
+\subsection{Boot timing and warning-only console}
+Post-menu direct boot of the rebuilt interactive image (kernel + Arch
+initramfs + 16 services, no firmware/menu), measured by polling the serial log:
+\begin{lstlisting}[caption={Post-menu boot, rebuilt image}]
+start -> first runix line:    4.85s
+start -> getty started:       4.90s
+start -> entering event loop: 4.93s
+getty restarts:               0
+\end{lstlisting}
+The earlier measurement on the 18-unit test image was 4.23\,s first runix
+line, 4.39\,s getty; the difference is normal VM boot variance. In both cases
+the ~4.8--4.9\,s is almost entirely the kernel plus Arch's stock 53\,MiB
+mkinitcpio initramfs (which runs systemd in early userspace before
+\texttt{switch\_root}); runix's own first line to getty dispatch is about
+50\,ms.
+
+Booting the same image with \texttt{runix.log\_level=warn} produced 18 serial
+lines (all warnings; zero info/service lines):
+\begin{lstlisting}
+runix: warning: sshd.service: ignored directive [Unit] Documentation
+runix: warning: sshd.service: Type=notify-reload mapped to notify
+...
+runix: warning: docker.service: waiting for READY=1 on NOTIFY_SOCKET
+\end{lstlisting}
+and the VGA screenshot OCR was exactly:
+\begin{lstlisting}
+Arch Linux 7.3.8-arch1-1 (tty)
+
+runix-arch login:
+\end{lstlisting}
+Because agetty runs with \texttt{--noreset} (without \texttt{--noclear}), it
+clears the screen before printing the prompt; warnings appear before the clear
+and later logs are suppressed at the warning level.
+
+\subsection{UEFI systemd-boot disk test}
+\begin{lstlisting}[language=bash]
+./scripts/virsh-arch-bootloader-test.sh
+\end{lstlisting}
+Observed:
+\begin{lstlisting}
+PASS: found 'started getty-tty1.service (pid '
+PASS: found 'INTERACTIVE_TEST: docker run ok'
+PASS: found 'INTERACTIVE_TEST: PASSED'
+PASS: found 'calling reboot syscall (PowerOff)'
+== BOOTLOADER TEST (runix.boot_test=1) PASSED
+PASS: login screenshot .../target/runix-arch-bootloader-login.png captured
+== BOOTLOADER TEST PASSED
+\end{lstlisting}
+The normal-entry screenshot OCR is:
+\begin{lstlisting}
+Arch Linux 7.3.8-arch1-1 (tty)
+
+runix-arch login:
+\end{lstlisting}
+
+\section{Remaining gaps}
+\begin{itemize}[nosep]
+  \item \texttt{.socket} activation is still not implemented (D-027), so
+        Docker/containerd/sshd are still auto-started in the background rather
+        than lazily on first use. They now start after getty has been
+        dispatched, run quietly, and do not block the login prompt. On-demand
+        startup via \texttt{runixctl start} already works if a deployment
+        disables them.
+  \item The exact real-hardware getty loop could not be reproduced in QEMU
+        (QEMU's agetty stayed alive); the fix removes the non-canonical
+        \texttt{/dev/null} stdin setup and matches systemd's
+        \texttt{getty@.service} tty semantics, and real tty1 login was verified
+        in the VM.
+  \item The post-menu delay is dominated by the stock Arch initramfs. A leaner
+        initramfs (or a kernel with built-in storage/filesystem drivers) could
+        reduce it further, but the stock initramfs is safer for real laptop
+        hardware and was kept.
+  \item Kernel messages remain hidden with \texttt{quiet loglevel=0}; runix
+        logs can be brought back by removing \texttt{runix.log\_level=warn}
+        from the boot entry or setting \texttt{runix.log\_level=info}.
+\end{itemize}
+
+\section{Conclusion}
+\noindent Getty now runs on a real controlling tty with no daemon
+dependencies, and is the first unit dispatched. Background daemons run quietly
+and no longer flood the console. The login path was verified both by the
+automated 43-assertion VM test and by an actual \texttt{root}/\texttt{runix}
+login on tty1; the UEFI systemd-boot disk test still passes.
+\end{document}

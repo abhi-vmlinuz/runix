@@ -6,9 +6,12 @@
 //! placement in the child between `fork` and `exec`.
 
 use runix_core::ChildExit;
+use runix_core::units::{StandardInput, StandardOutput};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::CString;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -32,8 +35,14 @@ pub struct SpawnRequest<'a> {
     /// If set, the child writes its own pid to this `cgroup.procs` before
     /// exec (no race with early forks).
     pub cgroup_procs: Option<&'a Path>,
-    /// Capture stdout/stderr into pipes instead of inheriting the console.
-    pub capture_output: bool,
+    /// Where standard input comes from (`StandardInput=`).
+    pub standard_input: StandardInput,
+    /// Where standard output goes (`StandardOutput=`).
+    pub standard_output: StandardOutput,
+    /// Where standard error goes (`StandardError=`).
+    pub standard_error: StandardOutput,
+    /// Terminal device used by tty streams (`TTYPath=`, default `/dev/console`).
+    pub tty_path: Option<&'a Path>,
     /// Extra environment variables to apply on top of the inherited env.
     pub env: Option<&'a BTreeMap<String, String>>,
     /// Working directory (`WorkingDirectory=`).
@@ -102,11 +111,32 @@ impl ChildTable {
         if let Some(dir) = req.working_directory {
             cmd.current_dir(dir);
         }
-        if req.capture_output {
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-        }
+        cmd.stdin(match req.standard_input {
+            StandardInput::Null | StandardInput::Tty => Stdio::null(),
+            StandardInput::Inherit => Stdio::inherit(),
+        });
+        cmd.stdout(match req.standard_output {
+            StandardOutput::Capture => Stdio::piped(),
+            StandardOutput::Null | StandardOutput::Tty => Stdio::null(),
+            StandardOutput::Inherit => Stdio::inherit(),
+        });
+        cmd.stderr(match req.standard_error {
+            StandardOutput::Capture => Stdio::piped(),
+            StandardOutput::Null | StandardOutput::Tty => Stdio::null(),
+            StandardOutput::Inherit => Stdio::inherit(),
+        });
+
+        let want_tty_stdin = req.standard_input == StandardInput::Tty;
+        let want_tty_stdout = req.standard_output == StandardOutput::Tty;
+        let want_tty_stderr = req.standard_error == StandardOutput::Tty;
+        let tty_path = if want_tty_stdin || want_tty_stdout || want_tty_stderr {
+            let path = req.tty_path.unwrap_or_else(|| Path::new("/dev/console"));
+            Some(CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "TTYPath contains a NUL byte")
+            })?)
+        } else {
+            None
+        };
 
         let cgroup_cstring = match req.cgroup_procs {
             Some(path) => Some(cgroups::cstring_path(path)?),
@@ -116,12 +146,41 @@ impl ChildTable {
 
         // SAFETY: pre_exec runs between fork and exec. The closure only calls
         // async-signal-safe operations: sigemptyset/pthread_sigmask, raw
-        // open/write/close for cgroup.procs, and setgroups/setgid/setuid.
+        // open/write/close for cgroup.procs, setsid/open/ioctl/dup2/close for
+        // tty streams, and setgroups/setgid/setuid.
         unsafe {
             cmd.pre_exec(move || {
                 signals::reset_mask_in_child();
                 if let Some(ref cgroup_path) = cgroup_cstring {
                     cgroups::write_self_pid_to(cgroup_path)?;
+                }
+                if let Some(ref tty_path) = tty_path {
+                    // A fresh session lets the child acquire the tty as its
+                    // controlling terminal (like systemd's StandardInput=tty).
+                    let _ = libc::setsid();
+                    let fd = libc::open(tty_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+                    if fd < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // Best effort: make the tty this session's controlling
+                    // terminal so job control and /dev/tty work for agetty
+                    // and the login shell.
+                    let _ = libc::ioctl(fd, libc::TIOCSCTTY, 0);
+                    let targets = [
+                        (want_tty_stdin, libc::STDIN_FILENO),
+                        (want_tty_stdout, libc::STDOUT_FILENO),
+                        (want_tty_stderr, libc::STDERR_FILENO),
+                    ];
+                    for (wanted, target) in targets {
+                        if wanted && libc::dup2(fd, target) < 0 {
+                            let err = io::Error::last_os_error();
+                            libc::close(fd);
+                            return Err(err);
+                        }
+                    }
+                    if fd > libc::STDERR_FILENO {
+                        libc::close(fd);
+                    }
                 }
                 if let Some(ref identity) = identity {
                     crate::users::apply_in_child(identity)?;
