@@ -1,3 +1,3 @@
 # Minimal sway config for the runix graphical VM test (software rendering fallback).
 output * bg #1e1e2e solid_color
-exec /usr/sbin/foot -e /usr/local/bin/runix-wm-demo
+exec /usr/sbin/foot -f monospace:size=12 -e /usr/local/bin/runix-wm-demo

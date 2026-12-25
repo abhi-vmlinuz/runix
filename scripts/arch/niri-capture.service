@@ -1,0 +1,13 @@
+[Unit]
+Description=Capture a niri screenshot via wlr-screencopy (verification helper)
+After=niri.service
+Requires=niri.service
+
+[Service]
+Type=oneshot
+Restart=no
+User=arch
+Group=arch
+Environment=HOME=/home/arch
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/usr/local/bin/runix-niri-capture

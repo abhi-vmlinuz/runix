@@ -1,0 +1,7 @@
+[Unit]
+Description=Create /run/user/1000 (XDG_RUNTIME_DIR) for the unprivileged arch user
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/bin/sh -c 'mkdir -p /run/user/1000 && chown 1000:1000 /run/user/1000 && chmod 0700 /run/user/1000'

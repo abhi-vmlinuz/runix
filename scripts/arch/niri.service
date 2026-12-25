@@ -1,0 +1,20 @@
+[Unit]
+Description=Niri Wayland compositor (runix demo, virgl)
+After=seatd.service dbus-broker.service user-runtime-dir.service drm-perms.service
+Requires=seatd.service user-runtime-dir.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+User=arch
+Group=arch
+Environment=HOME=/home/arch
+Environment=LANG=C.UTF-8
+Environment=XDG_CONFIG_HOME=/home/arch/.config
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=XDG_SESSION_TYPE=wayland
+Environment=LIBSEAT_BACKEND=seatd
+Environment=SEATD_SOCK=/run/seatd.sock
+Environment=NIRI_LOG=info
+ExecStart=/usr/sbin/niri -c /etc/niri/config.kdl

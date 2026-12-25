@@ -1,0 +1,7 @@
+[Unit]
+Description=Allow the unprivileged arch user to access runixctl (root:wheel 0660)
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/bin/sh -c 'chmod 0660 /run/runix/control.sock && chgrp wheel /run/runix/control.sock'

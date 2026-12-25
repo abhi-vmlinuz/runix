@@ -1,0 +1,9 @@
+[Unit]
+Description=D-Bus system bus (dbus-broker via systemd-socket-activate)
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=200ms
+ExecStartPre=/bin/mkdir -p /run/dbus
+ExecStart=/bin/sh -c 'umask 000; exec /usr/bin/systemd-socket-activate -l /run/dbus/system_bus_socket /usr/bin/dbus-broker-launch --scope system --audit'

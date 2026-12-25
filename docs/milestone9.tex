@@ -1,0 +1,429 @@
+% ============================================================
+% runix Milestone 9 study notes: Arch desktop WM (Wayland + seatd)
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+% --- Packages ---
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+% --- Code listing style ---
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+% --- Extra listing language for Rust/config snippets ---
+\lstdefinelanguage{Rust}{
+  keywords={as, async, await, break, const, continue, crate, else, enum, extern,
+            false, fn, for, if, impl, in, let, loop, match, mod, move, mut, pub,
+            ref, return, self, Self, static, struct, super, trait, true, type,
+            unsafe, use, where, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+}
+
+% --- Header/footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 9 (Arch desktop)}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Metadata ---
+\title{\Large\textbf{runix --- Milestone 9}\\[0.3em]\large Arch Desktop VM: Wayland Compositors as an Unprivileged User via seatd}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent This document records Phase~1 of the Arch desktop validation: booting
+the official Arch Linux cloud-image rootfs under \texttt{runix} as PID~1 with
+\texttt{seatd}, \texttt{dbus-broker} and a Wayland compositor running as the
+unprivileged \texttt{arch} user (uid~1000), while
+\texttt{/run/user/1000} is created with mode~0700 by a supervised oneshot
+unit. Two compositors were verified: \textbf{sway} (wlroots pixman software
+renderer on 2D virtio-gpu) and \textbf{niri} (GL via virtio-vga-gl/virgl).
+Both displays show a \texttt{foot} terminal with \texttt{RUNIX\_WM\_OK}, the
+service's own cgroup, and the output of \texttt{runixctl status} executed as the
+unprivileged user. The sway screenshot is captured directly with
+\texttt{virsh screenshot} and OCR-checked; niri's is captured inside the guest
+with \texttt{grim} because QEMU screendump cannot read a virgl GL scanout. Both
+automated VM tests pass 28/28 assertions.
+\end{abstract}
+
+\pagestyle{empty}
+\newpage
+
+\tableofcontents
+\newpage
+
+\section{Goal}
+
+Proceed with the two-phase Arch desktop plan, starting with Phase~1:
+
+\begin{enumerate}[nosep]
+  \item keep D-Bus and \texttt{logind} out of \texttt{runix} PID~1 (the
+        compositor uses \texttt{seatd} through \texttt{libseat});
+  \item build and boot an Arch desktop VM with \texttt{seatd},
+        \texttt{dbus-broker} and \texttt{niri}/\texttt{sway} running as an
+        unprivileged user;
+  \item create \texttt{/run/user/1000} (\texttt{XDG\_RUNTIME\_DIR}, mode
+        \texttt{0700}) as a supervised unit because there is no
+        \texttt{systemd-logind}/PAM;
+  \item capture a \texttt{virsh screenshot} to verify rendering.
+\end{enumerate}
+
+\section{Image Build}
+
+\subsection{Base}
+The official Arch cloud image
+\texttt{Arch-Linux-x86\_64-basic.qcow2}
+(SHA-256
+\texttt{88c9f42aeb42f14f851371cd64e49764fa470970c2397eb3ad89372a33308ae4})
+was extracted with \texttt{guestfish tar-out} into
+\texttt{target/arch/rootfs/}. \texttt{scripts/build-arch-desktop.sh} rebuilds
+this from scratch.
+
+\subsection{Installing packages in a user-namespace chroot}
+Arch's official repository was used to install:
+\begin{lstlisting}[language=bash, caption={Packages installed into the Arch desktop rootfs}]
+pacman -Sy --noconfirm --needed \
+    niri sway swaybg foot foot-terminfo ttf-dejavu mesa seatd grim
+\end{lstlisting}
+Three workarounds were needed because the image is prepared unprivileged in a
+user namespace (not because of runix):
+
+\begin{enumerate}
+  \item \textbf{pacman 7 download sandbox.} Pacman defaults to
+        \texttt{DownloadUser = alpm} and tries to \texttt{chown} its temporary
+        download directory to the \texttt{alpm} user; that user is not mapped in
+        an unprivileged user namespace, causing
+        \texttt{error: failed to chown temporary download directory
+        /var/lib/pacman/sync/download-...: Invalid argument}. Fixed by
+        commenting out \texttt{DownloadUser = alpm} in the build rootfs's
+        \texttt{/etc/pacman.conf}.
+  \item \textbf{\texttt{CheckSpace} without \texttt{/etc/mtab}.} In a chroot with
+        no \texttt{/proc}, pacman's \texttt{CheckSpace} fails with
+        \texttt{could not open file: /etc/mtab}. Commented out for the build
+        chroot.
+  \item \textbf{Package signatures.} The cloud image's keyring was older than
+        current repo signatures in this environment; the test rootfs build sets
+        \texttt{SigLevel = Never} (documented limitation: the desktop test image
+        is not signature-verified during \texttt{pacman}). Package caches are
+        kept in \texttt{target/arch-cache/pkgs/} for repeatable rebuilds.
+\end{enumerate}
+
+\subsection{User, runtime directory and DRM modules}
+\begin{itemize}[nosep]
+  \item Existing cloud-image user \texttt{arch} (uid 1000) is used;
+        \texttt{usermod -aG wheel,video,input,render,seat arch}.
+  \item \texttt{/etc/machine-id} is set to
+        \texttt{0123456789abcdef0123456789abcdef} (the image had none).
+  \item Host DRM modules (\texttt{virtio-gpu.ko} +
+        \texttt{virtio\_dma\_buf.ko} from
+        \texttt{/lib/modules/\$(uname -r)}) are copied uncompressed into the
+        image and \texttt{depmod -a} is run, because the VM boots the host
+        kernel without the Arch initramfs.
+  \item The rootfs is turned into an ext4 3\,GiB image with
+        \texttt{mke2fs -d} under \texttt{fakeroot}, converting to qcow2
+        (1\,792\,278\,528 bytes). Before \texttt{mke2fs} the script runs
+        \texttt{chmod -R u+rX} (the extracted root directory is mode 0555 and
+        one file, \texttt{dbus-daemon-launch-helper}, is mode 0110), then
+        \texttt{chown -R 0:0} and \texttt{chown -R 1000:1000 /home/arch}.
+\end{itemize}
+
+\section{Supervised Units}
+
+The desktop images use \texttt{/etc/runix/system/} for native units and
+\texttt{/etc/runix/enabled/} symlinks for enablement, with real Arch systemd
+units read directly from \texttt{/usr/lib/systemd/system/} (\texttt{sshd.service},
+\texttt{sshdgenkeys.service}).
+
+\begin{table}[h]
+\centering
+\caption{Units in the Arch desktop image}
+\begin{tabular}{p{0.26\textwidth}p{0.14\textwidth}p{0.50\textwidth}}
+\toprule
+Unit & User & Purpose \\
+\midrule
+\texttt{user-runtime-dir.service} & root & Oneshot: \texttt{mkdir -p /run/user/1000; chown 1000:1000 /run/user/1000; chmod 0700 /run/user/1000} (replaces logind's runtime dir). \\
+\texttt{dbus-broker.service} & root & Runs \texttt{dbus-broker-launch --scope system --audit} through \texttt{systemd-socket-activate} (it needs an inherited listener socket) with \texttt{umask 000} so the system bus socket is world-connectable. \\
+\texttt{seatd.service} & root & \texttt{/usr/sbin/seatd -g wheel}; \texttt{arch} is in \texttt{wheel}. Provides the seat to Wayland without logind. \\
+\texttt{drm.service} & root & Oneshot: \texttt{modprobe virtio\_gpu} (fallback \texttt{bochs}) and lists \texttt{/dev/dri}. \\
+\texttt{drm-perms.service} & root & Oneshot: \texttt{chmod 0666 /dev/dri/card0 /dev/dri/renderD128 /dev/input/event*} (no udev in this test image yet). \\
+\texttt{control-socket-perms.service} & root & Oneshot: \texttt{chmod 0660 /run/runix/control.sock; chgrp wheel ...} so the unprivileged \texttt{arch} user can use \texttt{runixctl}. \\
+\texttt{sway.service} & arch:arch & sway 1.12 with \texttt{WLR\_RENDERER=pixman}, \texttt{WLR\_BACKENDS=drm,libinput}, \texttt{WLR\_LIBINPUT\_NO\_DEVICES=1}, \texttt{WLR\_NO\_HARDWARE\_CURSORS=1}, \texttt{LIBSEAT\_BACKEND=seatd}, \texttt{SEATD\_SOCK=/run/seatd.sock}, \texttt{XDG\_RUNTIME\_DIR=/run/user/1000}. \\
+\texttt{niri.service} & arch:arch & niri 26.04 with the same seatd/runtime environment, \texttt{NIRI\_LOG=info}, config \texttt{/etc/niri/config.kdl} spawning foot. \\
+\texttt{niri-capture.service} & arch:arch & Oneshot after niri: runs \texttt{grim} into \texttt{/run/user/1000/niri-screen.png} and prints the PNG as base64 through its captured log (used because QEMU's \texttt{screendump} cannot read virgl scanouts). \\
+\texttt{sshdgenkeys.service}, \texttt{sshd.service} & root & Real Arch systemd units loaded directly from \texttt{/usr/lib/systemd/system/}; sshd reports \texttt{READY=1}. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The sway image has 9 enabled units (all of the above except
+\texttt{niri.service} and \texttt{niri-capture.service}); the niri image has 10
+enabled units (sway disabled).
+
+\subsection{Default PATH and locale}
+\texttt{ChildTable::spawn} gives services a clean environment with
+\texttt{PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin},
+so \texttt{foot} finds its binary; the compositor units additionally set
+\texttt{HOME}, \texttt{LANG=C.UTF-8} and \texttt{XDG\_RUNTIME\_DIR}.
+
+\section{Running the Tests}
+
+\begin{lstlisting}[language=bash, caption={Build and run the Arch Wayland desktop tests}]
+cd /home/elish4h/projects/runix
+./scripts/build-musl.sh
+
+# sway (software pixman renderer, 2D virtio-gpu, virsh screenshot + OCR)
+WM_COMPOSITOR=sway ./scripts/build-arch-desktop.sh target/arch/runix-desktop-sway.qcow2
+COMPOSITOR=sway ./scripts/virsh-arch-wm-test.sh
+
+# niri (virgl renderer, virtio-vga-gl, in-guest grim capture)
+WM_COMPOSITOR=niri ./scripts/build-arch-desktop.sh target/arch/runix-desktop-niri.qcow2
+COMPOSITOR=niri ./scripts/virsh-arch-wm-test.sh
+\end{lstlisting}
+
+The sway test boots the image with a 2D virtio-gpu device and captures
+\texttt{target/runix-arch-wm.png} using \texttt{virsh screenshot}; it then runs
+Tesseract OCR to assert that \texttt{RUNIX\_WM\_OK} is visible in the image.
+The niri test uses \texttt{virtio-vga-gl} with SPICE \texttt{gl=on}, waits for
+the in-guest capture, base64-decodes the PNG into
+\texttt{target/runix-arch-niri.png}, and checks it is a non-trivial PNG.
+
+\section{Observed Results}
+
+\subsection{sway (software rendering, \texttt{virsh screenshot})}
+\texttt{COMPOSITOR=sway ./scripts/virsh-arch-wm-test.sh} exits 0:
+\begin{lstlisting}[caption={sway test output (assertions)}]
+PASS: found 'mounted /proc (proc)'
+PASS: found 'mounted /sys (sysfs)'
+PASS: found 'mounted /run (tmpfs)'
+PASS: found 'mounted /sys/fs/cgroup (cgroup2)'
+PASS: found 'mounted /dev/pts (devpts)'
+PASS: found 'mounted /dev/shm (tmpfs)'
+PASS: found 'cgroups active: /sys/fs/cgroup/runix'
+PASS: found 'control socket listening: /run/runix/control.sock'
+PASS: found 'loaded 9 unit(s)'
+PASS: found 'started user-runtime-dir.service (pid '
+PASS: found 'started dbus-broker.service (pid '
+PASS: found 'started seatd.service (pid '
+PASS: found 'started drm.service (pid '
+PASS: found 'started drm-perms.service (pid '
+PASS: found 'started control-socket-perms.service (pid '
+PASS: found 'started sway.service (pid '
+PASS: found 'started sshdgenkeys.service (pid '
+PASS: found 'started sshd.service (pid '
+PASS: found 'sshd.service: readiness received (READY=1)'
+PASS: found 'drm-perms.service: crw'
+PASS: found 'renderD128'
+PASS: found 'seatd.service: '
+PASS: found 'sway.service: state starting -> running'
+PASS: found 'Created pixman buffer'
+PASS: sway.service did not crash-loop
+PASS: no PTY errors
+PASS: screenshot /home/elish4h/projects/runix/target/runix-arch-wm.png is a non-trivial PNG
+PASS: OCR found RUNIX_WM_OK in the screenshot
+== ARCH WM TEST PASSED (sway)
+\end{lstlisting}
+The screenshot \texttt{target/runix-arch-wm.png} shows a sway window with a
+foot terminal containing:
+\begin{lstlisting}[caption={Text rendered inside the sway/foot session}]
+RUNIX_WM_OK
+runix init on Arch Linux
+cgroup: 0::/runix/sway.service
+--- runixctl status ---
+control-socket-perms.service state=stopped pid=-
+dbus-broker.service state=running pid=171
+drm.service state=stopped pid=-
+drm-perms.service state=stopped pid=-
+seatd.service state=running pid=166
+sshdgenkeys.service state=stopped pid=-
+sshd.service state=running pid=184
+user-runtime-dir.service state=stopped pid=-
+sway.service state=running pid=180
+--- end status ---
+\end{lstlisting}
+
+\subsection{niri (virgl GL, in-guest grim capture)}
+\texttt{COMPOSITOR=niri ./scripts/virsh-arch-wm-test.sh} exits 0 with 28/28
+PASS, including:
+\begin{lstlisting}[caption={niri test output (selected)}]
+PASS: found 'loaded 10 unit(s)'
+PASS: found 'started niri.service (pid '
+PASS: found 'sshd.service: readiness received (READY=1)'
+PASS: found 'seatd.service: '
+PASS: found 'niri.service: state starting -> running'
+PASS: found 'niri-capture.service: NIRI_CAPTURE: grim_rc=0'
+PASS: found 'niri-capture.service: NIRI_CAPTURE: png_bytes='
+PASS: niri.service did not crash-loop
+PASS: no PTY errors
+PASS: screenshot /home/elish4h/projects/runix/target/runix-arch-niri.png is a non-trivial PNG
+== ARCH WM TEST PASSED (niri)
+\end{lstlisting}
+The niri compositor log shows the unprivileged seat and renderer working:
+\begin{lstlisting}[caption={niri serial log excerpt}]
+runix: seatd.service: 00:00:00.204 [INFO] [seatd/server.c:145] New client connected (pid: 180, uid: 1000, gid: 1000)
+runix: seatd.service: 00:00:00.206 [INFO] [seatd/seat.c:248] Added client 1 to seat0
+runix: seatd.service: 00:00:00.207 [INFO] [seatd/seat.c:584] Opened client 1 on seat0
+runix: niri.service: ... using as the render node: "/dev/dri/renderD128"
+runix: niri.service: ... new connector: Virtual-1 "Red Hat, Inc. QEMU Monitor Unknown"
+runix: niri.service: ... connecting connector: Virtual-1
+runix: niri.service: ... putting output Virtual-1 at x=0 y=0
+runix: niri-capture.service: NIRI_CAPTURE: grim_rc=0
+runix: niri-capture.service: NIRI_CAPTURE: png_bytes=45543
+\end{lstlisting}
+The decoded \texttt{target/runix-arch-niri.png} shows a foot terminal with:
+\begin{lstlisting}[caption={Text rendered inside the niri/foot session}]
+RUNIX_WM_OK
+runix init on Arch Linux
+cgroup: 0::/runix/niri.service
+--- runixctl status ---
+control-socket-perms.service state=stopped pid=-
+dbus-broker.service state=running pid=170
+drm.service state=stopped pid=-
+drm-perms.service state=stopped pid=-
+seatd.service state=running pid=165
+sshdgenkeys.service state=stopped pid=-
+sshd.service state=running pid=192
+user-runtime-dir.service state=stopped pid=-
+niri.service state=running pid=180
+niri-capture.service state=running pid=181
+--- end status ---
+\end{lstlisting}
+
+\subsection{What this proves}
+\begin{itemize}[nosep]
+  \item PID~1 \texttt{runix} creates \texttt{/run/user/1000} mode 0700 and
+        hands a seat to an unprivileged Wayland compositor via \texttt{seatd}
+        (no logind, no D-Bus inside runix).
+  \item \texttt{dbus-broker-launch} runs as a supervised service (via
+        \texttt{systemd-socket-activate}, because it expects socket activation)
+        and the compositor connects to the system bus.
+  \item \texttt{User=arch}/\texttt{Group=arch} with supplementary groups
+        (\texttt{wheel}, \texttt{video}, \texttt{input}, \texttt{render},
+        \texttt{seat}) works on a real Arch system; \texttt{seatd} sees uid 1000.
+  \item Unprivileged \texttt{runixctl status} works because the control socket
+        is \texttt{root:wheel} mode \texttt{0660}.
+  \item Real Arch \texttt{sshd.service} still starts and sends \texttt{READY=1}
+        alongside the desktop session.
+\end{itemize}
+
+\section{Problems Hit and Lessons Learned}
+\begin{enumerate}
+  \item \textbf{Extracted root directory is mode 0555}, so a second build's
+        \texttt{rm -rf} failed; the script now runs \texttt{chmod -R u+w}
+        first.
+  \item \textbf{Unreadable extracted files} (e.g.
+        \texttt{dbus-daemon-launch-helper} mode 0110) made \texttt{mke2fs -d}
+        fail as an unprivileged user; \texttt{chmod -R u+rX} before image
+        creation fixes it.
+  \item \textbf{pacman 7 sandbox user} \texttt{alpm} is unmapped in a user
+        namespace; comment \texttt{DownloadUser = alpm}. \texttt{CheckSpace}
+        needs \texttt{/etc/mtab}, which does not exist without \texttt{/proc};
+        comment it. Current repo signatures did not verify against the older
+        cloud image keyring, so the build chroot uses
+        \texttt{SigLevel = Never} (documented test-only compromise).
+  \item \textbf{\texttt{dbus-broker-launch} requires socket activation}
+        (``No listener socket inherited'' when run directly). Wrapping it in
+        \texttt{systemd-socket-activate -l /run/dbus/system\_bus\_socket}
+        works. The listener socket is created with \texttt{0666 \& \textasciitilde umask};
+        running the unit with \texttt{umask 000} makes it
+        \texttt{0666} so unprivileged clients can connect (otherwise niri logs
+        \texttt{Permission denied} on its login1/locale1 watchers).
+  \item \textbf{Control socket permissions.} The control socket was
+        \texttt{0755 root:root}, so \texttt{arch} got
+        \texttt{runixctl: cannot connect to /run/runix/control.sock: Permission
+        denied (os error 13)} in the terminal. Added
+        \texttt{control-socket-perms.service} (\texttt{chmod 0660} +
+        \texttt{chgrp wheel}).
+  \item \textbf{Niri capture must write under \texttt{/run/user/1000}}, not
+        \texttt{/run} (permission denied as \texttt{arch}), and \texttt{niri
+        msg} needs \texttt{NIRI\_SOCKET}; the capture script locates
+        \texttt{/run/user/1000/niri.wayland-*.sock} and exports it.
+  \item \textbf{\texttt{virsh screenshot} cannot capture virtio-gpu-gl}
+        (``no surface''); it works with 2D virtio-gpu + sway/pixman. For niri,
+        the PNG comes from in-guest \texttt{grim} over
+        \texttt{zwlr\_screencopy\_manager\_v1} (already logged as I-026).
+  \item \textbf{No udev in the test image.} Input and DRM nodes are made
+        accessible with \texttt{chmod 0666} in \texttt{drm-perms.service}; a
+        production system should run \texttt{systemd-udevd} or an equivalent
+        device manager.
+  \item \textbf{No login manager.} The compositor is started directly by runix
+        as \texttt{User=arch}, and \texttt{/run/user/1000} is created by a
+        oneshot unit instead of PAM/logind. XFCE/login integration is Phase~2.
+\end{enumerate}
+
+\section{Summary of Files Added}
+\begin{lstlisting}[caption={New files in this milestone}]
+scripts/build-arch-desktop.sh        extract Arch cloud rootfs, pacman install,
+                                      configure units/user, build ext4 qcow2
+scripts/virsh-arch-wm-test.sh        automated sway (virsh screenshot + OCR) and
+                                      niri (in-guest grim decode) tests
+scripts/arch/user-runtime-dir.service
+scripts/arch/dbus-broker.service
+scripts/arch/drm-perms.service
+scripts/arch/control-socket-perms.service
+scripts/arch/sway.service
+scripts/arch/niri.service
+scripts/arch/niri-capture.service
+scripts/arch/runix-niri-capture.sh
+scripts/niri-config.kdl              (updated: larger font)
+scripts/sway-config                  (updated: larger font)
+scripts/runix-wm-demo.sh             (updated: prints real distro name)
+\end{lstlisting}
+
+\section{Next Steps (Phase 2)}
+\begin{itemize}
+  \item Test XFCE on X11 with \texttt{xorg-server}, \texttt{xfce4-session},
+        \texttt{xfwm4}, \texttt{xfce4-panel}, \texttt{xfce4-settings},
+        \texttt{thunar}, \texttt{xorg-xinit}, \texttt{lightdm}.
+  \item Wire \texttt{elogind} (AUR or Artix package) as a supervised
+        \texttt{elogind.service} after \texttt{dbus-broker}, with PAM
+        \texttt{pam\_elogind.so}, for unprivileged X11/polkit/logind power
+        actions; keep logind/elogind out of runix PID~1 itself.
+  \item Add \texttt{runixctl poweroff}/\texttt{poweroff} control commands if
+        needed for the desktop.
+  \item Add \texttt{systemd-udevd} (or an equivalent device manager) so device
+        permissions do not require the \texttt{chmod} workaround.
+  \item Optional: make Hyprland work (Arch \texttt{extra} has 0.57.2) using
+        the virgl device; same GL scanout capture caveat as niri.
+\end{itemize}
+
+\section{Conclusion}
+\noindent Phase~1 succeeded: Arch Linux boots under \texttt{runix} as PID~1
+and renders a Wayland desktop session (both sway with software rendering and
+niri with virgl) as an unprivileged user via \texttt{seatd}, with
+\texttt{dbus-broker}, a supervised \texttt{/run/user/1000} runtime directory
+and working unprivileged \texttt{runixctl status}. Both automated tests pass
+28/28 assertions, and the captured screenshots show
+\texttt{RUNIX\_WM\_OK} plus the full runix service tree.
+
+\end{document}
