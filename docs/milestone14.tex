@@ -276,6 +276,44 @@ Arch are picked up as long as the GRUB/systemd-boot entry points to
 \texttt{/boot/vmlinuz-linux} and \texttt{/boot/initramfs-linux.img}; regenerating
 Fedora's GRUB is only needed when entries themselves change.
 
+\section{Direct Partition Write (No USB / No Arch ISO)}
+If you already have an empty ESP and root partition, you can skip the Arch ISO
+entirely and write the validated Arch interactive rootfs image directly:
+\begin{lstlisting}[language=bash, caption={Writing the prebuilt Arch image to existing partitions}]
+sudo ./scripts/write-arch-image-to-partitions.sh /dev/nvme0n1p6 /dev/nvme0n1p5
+\end{lstlisting}
+\texttt{scripts/write-arch-image-to-partitions.sh <root-part> <esp-part>
+[--yes]}:
+\begin{enumerate}[nosep]
+  \item checks that both devices exist, are different, are not mounted, and that
+        the root partition is at least as large as the 5\,GiB virtual image;
+        requires typing \texttt{YES} unless \texttt{--yes} or
+        \texttt{RUNIX\_YES=1} is given;
+  \item converts \texttt{target/arch/runix-desktop-interactive.qcow2} to raw and
+        writes it to the root partition with \texttt{dd
+        conv=fsync,notrunc}, then runs \texttt{e2fsck -f -y} and
+        \texttt{resize2fs} so the ext4 filesystem fills the whole partition;
+  \item formats the ESP as FAT32 (label \texttt{ARCHESP}) and writes
+        \texttt{EFI/BOOT/BOOTX64.EFI} (systemd-boot), the Arch kernel and
+        initramfs, plus two systemd-boot entries:
+        \begin{itemize}[nosep]
+          \item \texttt{runix-arch.conf}: \texttt{init=/sbin/runix}
+          \item \texttt{arch-stock.conf}: no \texttt{init=} override (stock systemd
+                via the untouched \texttt{/sbin/init})
+        \end{itemize}
+        Both use \texttt{root=UUID=<root> rw ... net.ifnames=0};
+  \item registers a UEFI NVRAM boot entry with \texttt{efibootmgr} when run as
+        root against real block devices (otherwise instructions to pick the
+        ARCHESP entry in the firmware boot menu);
+  \item prints the ESP layout and an optional Fedora GRUB \texttt{menuentry}
+        snippet.
+\end{enumerate}
+Tested with temporary regular files (6\,GiB root + 300\,MiB ESP): exit~0, the
+ESP contains \texttt{EFI/BOOT/BOOTX64.EFI}, \texttt{loader/loader.conf},
+\texttt{loader/entries/runix-arch.conf} and \texttt{arch-stock.conf}, and
+\texttt{resize2fs} grew the ext4 filesystem from 1310720 to 1572864 4K blocks.
+Writing to real block devices was not performed from this session.
+
 \section{Remaining Gaps}
 \begin{itemize}[nosep]
   \item The GRUB entry is generated and printed but the automated disk-boot
