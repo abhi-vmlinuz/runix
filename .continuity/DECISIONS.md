@@ -177,3 +177,17 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Because: The user wants to log in to the Arch VM in virt-manager, install packages and test interactively; runix stays minimal (no D-Bus/logind, no async runtime, static musl ~717K) while the guest runs normal distro services.
 - Verification: `./scripts/virsh-arch-interactive-test.sh` -> 31/31 PASS; login prompt screenshot `target/runix-arch-login.png`; live domain `runix-arch-live` running.
 - Revisit if: `.socket` support is implemented in runix (replace wrapper), or udev replaces the chmod workaround.
+
+## D-027: Defer `.socket` unit activation; niri + DMS uses a session D-Bus instead
+- Date: 2026-12-25
+- Chose: Do not implement systemd `.socket` activation in runix now. Keep the guest-only workarounds (`systemd-socket-activate` + `systemd-journald` for `dbus-broker`, or optionally `dbus-daemon --system --nofork --nopidfile` to avoid systemd helpers). Focus next on a niri + DankMaterialShell (DMS) user session on Arch: launch niri under `dbus-run-session` and start PipeWire/WirePlumber, xdg-desktop-portal backends, a polkit agent and DMS from niri `spawn-at-startup` or a session script. If `.socket` is added later, scope it to a minimal subset (`ListenStream=`, `ListenDatagram=`, `Accept=no`, `Service=`, `SocketMode=`) with parser, fd passing (`LISTEN_FDS`/`LISTEN_PID`), supervisor lifecycle and host+VM tests.
+- Over: Implementing full systemd `.socket` unit support now (new unit type and directives, fd protocol, accept loops, service/socket lifecycle, shutdown ordering).
+- Because: Socket activation predates systemd (inetd/launchd) and would be a compatibility input format, not a systemd dependency; but niri + DMS needs a session D-Bus and user daemons, not PID 1 socket units. Keep runix PID 1 minimal: static musl (~717K), single-threaded epoll loop, no D-Bus/logind/async runtime.
+- Revisit if: we need to run package-provided `*.socket` units (e.g. `dbus.socket`, `systemd-udevd` sockets) without wrappers, or want to remove `systemd-socket-activate`/`systemd-journald` from the guest.
+
+## D-028: Arch guests remain glibc; runix's static musl build is independent of the rootfs libc
+- Date: 2026-12-25
+- Chose: Keep the Void/Arch guest rootfs glibc so all distro packages (Mesa, niri, XFCE, pacman, etc.) run normally; keep `runix` and `runixctl` as static `x86_64-unknown-linux-musl` binaries (`scripts/build-musl.sh`).
+- Over: Trying to run a musl userspace or linking runix dynamically against the guest libc.
+- Because: PID 1 must work in any rootfs/initramfs without a dynamic loader; glibc guest userspace gives full app compatibility. Caveat: static musl `getpwnam`/`getgrnam` only reads local files, not glibc NSS modules (SSSD/LDAP).
+- Revisit if: a system requires non-local user databases for `User=` resolution.

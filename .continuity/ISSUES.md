@@ -75,6 +75,8 @@ Conventions:
 
 - [ ] **I-052 (2026-12-25)**: The automated XFCE test runs Xorg as root (`xorg.service`) and only XFCE as the unprivileged `arch` user; starting Xorg unprivileged from a real PAM login session (`pam_elogind` + `startxfce4`/`startx`) is not verified yet, though the interactive image now provides getty/login and `Xorg.wrap` is setuid. Evidence: `scripts/arch/xfce.service`, `scripts/arch/xorg.service`, `scripts/virsh-arch-interactive-test.sh`.
 
+- [ ] **I-053 (2026-12-25)**: niri + DankMaterialShell (DMS) session on Arch is not yet tested. DMS needs a session D-Bus (`dbus-run-session`), PipeWire/WirePlumber, xdg-desktop-portal backends and a polkit agent; `quickshell 0.3.2` is in Arch `extra`, DMS itself is not in official repos (AUR). Evidence: Arch package API queries; `scripts/virsh-arch-wm-test.sh` tests bare niri/sway/XFCE, not DMS. Fix idea: add a niri+DMS image mode or session startup script, wrap niri in `dbus-run-session`, and verify via in-guest `grim` capture.
+
 ## Fixed
 
 - [x] **I-013 (fixed 2026-12-25 in 99dfc63)**: Services inherited the runix process environment instead of a clean one. Evidence: M3 review; `ChildTable::spawn` used `cmd.envs(...)` without `env_clear()`. Fixed with `env_clear()` + `DEFAULT_SERVICE_PATH` + unit env.

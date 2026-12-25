@@ -3,10 +3,10 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-Interactive Arch VM is working and committed in afe5161. `scripts/virsh-arch-interactive-test.sh` passes 31/31 assertions: tty1 getty login, `/run/user/1000` mode 0700, DHCP lease 10.0.2.15 via `dhcpcd`, `pacman -Sy`, installing `sl`, `runixctl poweroff` and clean PowerOff. Persistent domain `runix-arch-live` is running for use in virt-manager (login root/runix or arch/runix). Rust suite: 152 tests pass; clippy clean; static musl binaries; Tier 2 initramfs 21/21; Void Tier 3 28/28; Arch cloud 25/25; Arch sway 28/28; Arch niri 28/28; Arch XFCE 29/29; interactive Arch 31/31.
+Interactive Arch VM is working and committed in afe5161; continuity refreshed after the architecture discussion (D-027, D-028). Decision: defer `.socket` unit activation for now; niri + DMS needs a session D-Bus and user daemons, not PID 1 socket units. Arch guests remain glibc with static-musl runix. `scripts/virsh-arch-interactive-test.sh` passes 31/31 assertions: tty1 getty login, `/run/user/1000` mode 0700, DHCP lease 10.0.2.15 via `dhcpcd`, `pacman -Sy`, installing `sl`, `runixctl poweroff` and clean PowerOff. Persistent domain `runix-arch-live` is running for use in virt-manager (login root/runix or arch/runix). Rust suite: 152 tests pass; clippy clean; static musl binaries; Tier 2 initramfs 21/21; Void Tier 3 28/28; Arch cloud 25/25; Arch sway 28/28; Arch niri 28/28; Arch XFCE 29/29; interactive Arch 31/31.
 
 ## Current task
-- Goal: none in flight; interactive Arch VM delivered.
+- Goal: none in flight; continuity updated after design discussion about `.socket` and niri+DMS.
 - In scope (files/dirs): none.
 - Out of scope: none.
 - Done when: n/a.
@@ -22,9 +22,10 @@ Interactive Arch VM is working and committed in afe5161. `scripts/virsh-arch-int
 - Half-finished (files touched, what's missing): none.
 
 ## Next up
-1. Verify real PAM login session + unprivileged `startxfce4`/Xorg (I-052), then optional lightdm/display manager.
-2. Implement or defer `.socket` activation (I-003/I-044); optional replace systemd-socket-activate/journald guest helpers.
-3. Address remaining open issues: I-001, I-002, I-003, I-004, I-007, I-008, I-009, I-011, I-012, I-024, I-025, I-026, I-032, I-034, I-035, I-036, I-037, I-038, I-042, I-043, I-044, I-045, I-046, I-047, I-048, I-049, I-051, I-052.
+1. Build a niri + DankMaterialShell (DMS) session test on Arch: `dbus-run-session` around niri, spawn PipeWire/WirePlumber/portals/polkit agent/DMS (I-053).
+2. Verify real PAM login session + unprivileged `startxfce4`/Xorg (I-052), then optional lightdm/display manager.
+3. `.socket` activation is deferred (D-027); if needed, implement minimal systemd-compatible subset later (I-003/I-044) or switch guest dbus to `dbus-daemon --system --nofork --nopidfile`.
+4. Address remaining open issues: I-001, I-002, I-003, I-004, I-007, I-008, I-009, I-011, I-012, I-024, I-025, I-026, I-032, I-034, I-035, I-036, I-037, I-038, I-042, I-043, I-044, I-045, I-046, I-047, I-048, I-049, I-051, I-052.
 4. Merge PR #2 after user reviews.
 
 ## Open questions / blockers
@@ -33,6 +34,7 @@ Interactive Arch VM is working and committed in afe5161. `scripts/virsh-arch-int
 ## Noticed, not touched
 - QEMU user networking gives DHCP 10.0.2.15/24 and DNS 10.0.2.3; verified in guest.
 - Sway/niri/XFCE desktop images still use root-started Xorg for XFCE and root-run compositor units; interactive image has login.
+- `.socket` support deferred (D-027); DMS+niri session uses `dbus-run-session`, not PID 1 socket units.
 
 ## Don't redo
 - Do not add a background sync agent between systemd and runix directories (D-023).
