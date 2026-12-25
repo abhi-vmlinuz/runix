@@ -14,6 +14,11 @@ the MVP scope (which must be ignored with a warning, not rejected).
 | `nginx.service` | Standard nginx package unit (nginx.org / distro packaging) |
 | `oneshot.service` | Written for runix, demonstrates `Type=oneshot` |
 | `boot-demo.service` | Written for runix, used by the Tier 2 VM boot test; ignores SIGTERM so shutdown exercises `cgroup.kill` |
+| `seatd.service` | Written for runix, starts `seatd -g wheel` for the graphical VM test |
+| `drm.service` | Written for runix, `modprobe virtio_gpu` (fallback `bochs`) and lists `/dev/dri` |
+| `niri.service` | Written for runix, launches niri on a virtio-gpu-gl (virgl) device; sets `NOTIFY_SOCKET`-independent Wayland env and `niri -c /etc/niri/config.kdl` |
+| `sway.service` | Written for runix, launches sway with the wlroots pixman software renderer (`WLR_RENDERER=pixman`) on a 2D virtio-gpu |
+| `niri-capture.service` | Written for runix, runs `grim` inside the niri session and prints the PNG as base64 through the captured hook log (QEMU screendump cannot read virgl scanout) |
 
 `getty@.service` is a template unit: the tests load it as
 `getty@ttyS0.service`.

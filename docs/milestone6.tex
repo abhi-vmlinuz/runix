@@ -1,0 +1,387 @@
+% ============================================================
+% runix Milestone 6 (post-MVP): graphical stack on Void + runix
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+% --- Packages ---
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+% --- Code listing style ---
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+% --- Extra listing languages not shipped with every TeX Live ---
+\lstdefinelanguage{Rust}{
+  keywords={as, async, await, break, const, continue, crate, else, enum, extern,
+            false, fn, for, if, impl, in, let, loop, match, mod, move, mut, pub,
+            ref, return, self, Self, static, struct, super, trait, true, type,
+            unsafe, use, where, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+}
+
+% --- Header/footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Graphical stack}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Metadata ---
+\title{\Large\textbf{runix --- Post-MVP Graphical Stack}\\[0.3em]\large Running niri and sway on Void Linux with runix as PID 1}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent This document records the attempt to run a real graphical session
+(compositor + terminal) on Void Linux with \texttt{runix} as PID~1, and the
+small \texttt{runix} changes it required. Hyprland is not packaged in Void, so
+two alternatives were tested: \textbf{niri} (the user's suggestion, Wayland,
+Smithay) and \textbf{sway} (Wayland, wlroots) as a software-rendering
+fallback. Both boot and render inside a KVM guest: niri runs on a
+\texttt{virtio-vga-gl} device with virgl acceleration and is captured with
+\texttt{grim} from inside the session; sway runs with the pixman software
+renderer on a 2D virtio-gpu and is captured with \texttt{virsh screenshot}.
+The needed \texttt{runix} changes were mounting \texttt{/dev/pts},
+\texttt{/dev/shm} and a \texttt{/dev/ptmx} fallback symlink, writing each log
+line with a single \texttt{write(2)} so kernel printk cannot split it, and
+gating the boot-test script behind the kernel cmdline flag
+\texttt{runix.boot\_test=1}. All 139 Rust tests pass, Tier~2 VM is 21/21,
+Tier~3 Void rootfs is 28/28, sway WM test is 19/19 and niri WM test is 20/20.
+\end{abstract}
+
+\thispagestyle{empty}
+\newpage
+
+\tableofcontents
+\newpage
+
+\section{Goal and Questions}
+
+After Milestones 1--5, the question was: since \texttt{runix} is systemd unit
+compatible and can boot a real Void Linux rootfs, can it run a window manager
+or Wayland compositor in a VM? The user specifically asked about
+\textbf{niri}. This work answers:
+
+\begin{enumerate}[nosep]
+  \item Is Hyprland available?
+  \item Can niri run in the VM?
+  \item Can a compositor be verified with an automated screenshot?
+\end{enumerate}
+
+\section{Findings}
+
+\subsection{Hyprland is not packaged in Void}
+\texttt{xbps-query -Rs hyprland} only returns \texttt{hyprutils} and
+\texttt{hyprwayland-scanner}, not \texttt{hyprland}. Available compositors
+include \texttt{sway} (1.12), \texttt{weston}, and \texttt{niri} (26.04).
+
+\subsection{QEMU graphics capabilities on this host}
+\begin{itemize}[nosep]
+  \item \texttt{qemu-system-x86\_64} 11.1.3 has \texttt{virtio-vga-gl} and
+        \texttt{virtio-gpu-gl-pci}; \texttt{libvirglrenderer.so.1} is present.
+  \item \texttt{-device virtio-vga,virgl=on} is \emph{not} accepted;
+        libvirt produces the right device with:
+        \begin{lstlisting}[caption={3D-capable libvirt video + graphics XML}]
+<graphics type='spice' autoport='yes' listen='127.0.0.1'>
+  <gl enable='yes'/>
+</graphics>
+<video>
+  <model type='virtio' heads='1' primary='yes'>
+    <acceleration accel3d='yes'/>
+  </model>
+</video>
+        \end{lstlisting}
+        which generates \texttt{-device virtio-vga-gl} and
+        \texttt{-spice ...,gl=on,rendernode=/dev/dri/renderD128}.
+  \item The host kernel has \texttt{CONFIG\_DRM\_VIRTIO\_GPU=m} and
+        \texttt{CONFIG\_DRM\_BOCHS=m}; modules are not present in the Void
+        rootfs, so \texttt{build-rootfs.sh} copies the compressed host modules
+        (\texttt{virtio-gpu.ko}, its dependency \texttt{virtio\_dma\_buf.ko},
+        and \texttt{bochs.ko}) into \texttt{/lib/modules/\$(uname -r)} and
+        runs \texttt{depmod -a} inside the chroot. A unit loads the module
+        before the compositor starts.
+\end{itemize}
+
+\subsection{niri: works with virgl, needs a guest-side screenshot}
+\begin{itemize}[nosep]
+  \item niri initializes \texttt{/dev/dri/renderD128}, connects
+        \texttt{/dev/dri/card0}, configures output \texttt{Virtual-1} at
+        \texttt{1280x800}, listens on \texttt{wayland-1}, and launches
+        \texttt{foot}.
+  \item niri \textbf{skips software EGL renderers} (log:
+        \texttt{failed to initialize renderer, falling back to primary gpu:
+        software EGL renderers are skipped}). On a plain 2D virtio-gpu (no
+        virgl) it cannot render. With \texttt{virtio-vga-gl} + virgl it uses
+        the GL renderer and renders frames.
+  \item QEMU's \texttt{screendump} (used by \texttt{virsh screenshot}) returns
+        \texttt{no surface} for a virtio-gpu-gl GL scanout, so the screenshot
+        is taken from inside the guest with \texttt{grim} (niri implements
+        \texttt{zwlr\_screencopy\_manager\_v1}). The helper service prints the
+        PNG as base64 through its captured log, and the test script decodes it.
+  \item Earlier failures and fixes:
+        \begin{itemize}[nosep]
+          \item \texttt{libstdc++.so.6: version `CXXABI\_1.3.15' not found}
+                while Mesa loaded: the Void ROOTFS base packages were older
+                than current repo packages. Fixed by running
+                \texttt{xbps-install -Syu -y} in the rootfs (and in
+                \texttt{build-rootfs.sh}).
+          \item \texttt{foot: failed to open PTY: No such file or directory}:
+                \texttt{/dev/pts} was not mounted. Fixed by adding
+                \texttt{devpts} on \texttt{/dev/pts} and tmpfs on
+                \texttt{/dev/shm} to \texttt{runix}'s early mounts, plus a
+                \texttt{/dev/ptmx -> /dev/pts/ptmx} fallback symlink.
+          \item The niri ``Important Hotkeys'' welcome dialog appeared because
+                the config had no binds; added
+                \texttt{hotkey-overlay \{ skip-at-startup \}} and two binds.
+        \end{itemize}
+\end{itemize}
+
+\subsection{sway: works with software rendering and direct QEMU screenshot}
+\begin{itemize}[nosep]
+  \item sway with \texttt{WLR\_RENDERER=pixman} renders on a plain 2D
+        virtio-gpu (no virgl): \texttt{wlroots} allocates a 1280x800 DRM dumb
+        buffer and the screenshot is readable by \texttt{virsh screenshot}.
+  \item sway's welcome/safe config runs \texttt{swaybg} with a solid
+        \texttt{\#1e1e2e} background and launches \texttt{foot} running
+        \texttt{/usr/local/bin/runix-wm-demo}.
+  \item Because no software EGL is involved, this path is fast and gives a
+        directly inspectable PNG from QEMU.
+\end{itemize}
+
+\subsection{The compositor screenshots}
+Both screenshots were taken from the running guest and show a \texttt{foot}
+terminal with:
+\begin{lstlisting}[caption={Text inside the compositor window (both niri and sway)}]
+RUNIX_WM_OK
+runix init on Void Linux
+cgroup: 0::/runix/niri.service        # or 0::/runix/sway.service
+--- runixctl status ---
+chronyd.service state=running pid=...
+drm.service state=stopped pid=-
+nginx.service state=running pid=...
+notify-demo.service state=running pid=...
+oneshot.service state=stopped pid=-
+seatd.service state=running pid=...
+niri.service state=running pid=...      # or sway.service
+niri-capture.service state=running pid=...  # niri image only
+sshd.service state=running pid=...
+--- end status ---
+\end{lstlisting}
+This proves the entire stack on \texttt{runix}: real services
+(\texttt{sshd}, \texttt{chronyd}, \texttt{nginx}), the seat daemon
+(\texttt{seatd}), the DRM module, the compositor in its own cgroup, a
+Wayland terminal, and the control socket query.
+
+\section{Changes Made in runix and Scripts}
+
+\subsection{\texttt{crates/runix/src/mounts.rs}: \texttt{/dev/pts} and \texttt{/dev/shm}}
+Two entries were added to \texttt{EARLY\_MOUNTS} after \texttt{/dev}:
+\begin{lstlisting}[language=Rust, caption={New early mounts}]
+MountSpec {
+    target: "/dev/pts",
+    source: "devpts",
+    fstype: "devpts",
+    flags: MountFlags::empty(),
+    data: Some(c"mode=0620,ptmxmode=0666"),
+},
+MountSpec {
+    target: "/dev/shm",
+    source: "tmpfs",
+    fstype: "tmpfs",
+    flags: MountFlags::empty(),
+    data: Some(c"mode=1777"),
+},
+\end{lstlisting}
+After the mount loop, \texttt{mount\_early()} creates
+\texttt{/dev/ptmx -> /dev/pts/ptmx} when \texttt{/dev/ptmx} does not exist,
+logging either \texttt{created /dev/ptmx -> /dev/pts/ptmx} or a warning.
+\texttt{unmount\_early()} walks the table in reverse, so shutdown unmounts
+\texttt{/dev/shm} and \texttt{/dev/pts} before \texttt{/dev}.
+
+\subsection{\texttt{crates/runix/src/log.rs}: atomic log lines}
+Previously \texttt{writeln!} with \texttt{format\_args!} produced several
+small writes per line, and kernel printk output could appear in the middle,
+splitting a line like:
+\begin{lstlisting}[caption={Printk interleaving before the fix}]
+runix: started sshd.service (pid[    1.028559] Console: switching to colour frame buffer device 160x50
+ 175, cgroup=/sys/fs/cgroup/runix/sshd.service)
+\end{lstlisting}
+\texttt{write\_line} and \texttt{service} now build the whole line in a
+\texttt{String} and call \texttt{stderr().lock().write\_all(line.as\_bytes())}
+once, so each log line is one atomic write to the console device.
+
+\subsection{\texttt{crates/runix/src/event\_loop.rs}: boot-test opt-in}
+\texttt{boot\_test\_requested()} reads \texttt{/proc/cmdline} and returns true
+only when it contains \texttt{runix.boot\_test=1}. In PID~1 the boot-test
+script is spawned only when that flag is present and
+\texttt{/etc/runix/boot-test.sh} exists. The Tier~2 and Tier~3 test scripts
+put the flag on the kernel command line; the live VM domains omit it so they
+stay running.
+
+\subsection{New scripts and units}
+\begin{lstlisting}[caption={New files for graphical validation}]
+scripts/virsh-live.sh            persistent Void VM for live viewing in virt-manager
+scripts/virsh-wm-test.sh         automated WM test: COMPOSITOR=sway|niri
+scripts/runix-wm-demo.sh         text shown in foot: RUNIX_WM_OK + runixctl status
+scripts/niri-config.kdl          niri config: spawn foot + basic binds
+scripts/sway-config              sway config: solid bg + spawn foot
+scripts/runix-niri-capture.sh    in-session grim capture -> base64 through log
+units/seatd.service              seatd -g wheel
+units/drm.service                 modprobe virtio_gpu || modprobe bochs; ls -l /dev/dri
+units/niri.service                niri with seatd + virgl render node
+units/sway.service                sway with WLR_RENDERER=pixman
+units/niri-capture.service        oneshot running runix-niri-capture
+\end{lstlisting}
+\texttt{scripts/build-rootfs.sh} now installs packages
+\texttt{nginx chrony socat curl sway swaybg foot seatd mesa mesa-dri kmod
+libdrm niri grim}, upgrades the Void base with \texttt{xbps-install -Syu -y},
+copies DRM modules, and accepts \texttt{ENABLE\_WM=1} and
+\texttt{WM\_COMPOSITOR=sway|niri} to enable the compositor units. It also
+caches downloaded \texttt{.xbps} packages under
+\texttt{target/rootfs-cache/xbps} so rebuilds don't re-download.
+
+\section{How to Run the Graphical Tests}
+
+\begin{lstlisting}[language=bash, caption={Automated WM tests}]
+cd /home/elish4h/projects/runix
+./scripts/build-musl.sh
+
+# sway (software renderer, virsh screenshot)
+ENABLE_WM=1 WM_COMPOSITOR=sway ./scripts/build-rootfs.sh target/rootfs-sway.qcow2
+COMPOSITOR=sway ./scripts/virsh-wm-test.sh
+# -> target/runix-wm-sway.png
+
+# niri (virgl renderer, in-guest grim capture)
+ENABLE_WM=1 WM_COMPOSITOR=niri ./scripts/build-rootfs.sh target/rootfs-wm.qcow2
+COMPOSITOR=niri ./scripts/virsh-wm-test.sh
+# -> target/runix-wm-niri.png
+\end{lstlisting}
+
+For live viewing, \texttt{scripts/virsh-live.sh} starts a persistent domain
+with a SPICE console; the graphical live domain used for the WM can be opened
+in virt-manager directly (\texttt{virt-manager --connect qemu:///session},
+domain \texttt{runix-wm-live}). \texttt{scripts/virsh-wm-test.sh} creates a
+temporary qcow2 overlay backed by the rootfs image and removes it afterwards,
+so base images stay pristine and live domains don't conflict with tests.
+
+\section{Results}
+\begin{lstlisting}[language=bash, caption={Final verification summary}]
+cargo test --workspace:
+  29 passed  (runix unit)
+  2 passed   (control/notify integration, 0.80s)
+  4 passed   (subreaper integration, 0.90s)
+  14 passed  (supervisor integration, 2.50s)
+  75 passed  (runix-core unit)
+  10 passed  (real_units integration)
+  5 passed   (runixctl unit)
+  => 139 tests passed, 0 failed
+
+cargo clippy --workspace --all-targets: 0 warnings
+scripts/build-musl.sh: runix and runixctl statically linked
+
+./scripts/virsh-test.sh (Tier 2 initramfs):        21/21 PASS
+./scripts/virsh-rootfs-test.sh (Tier 3 Void):     28/28 PASS
+COMPOSITOR=sway ./scripts/virsh-wm-test.sh:       19/19 PASS
+COMPOSITOR=niri ./scripts/virsh-wm-test.sh:       20/20 PASS
+\end{lstlisting}
+
+\begin{table}[h]
+\centering
+\caption{Graphical verification}
+\begin{tabular}{p{0.24\textwidth}p{0.22\textwidth}p{0.44\textwidth}}
+\toprule
+Compositor & Renderer / GPU & Proof \\
+\midrule
+niri 26.04 & virgl on \texttt{virtio-vga-gl} (\texttt{renderD128}) & \texttt{target/runix-wm-niri.png} decoded from in-guest \texttt{grim}; shows foot + runixctl status, cgroup \texttt{0::/runix/niri.service} \\
+sway 1.12 & wlroots pixman on 2D virtio-gpu & \texttt{target/runix-wm-sway.png} from \texttt{virsh screenshot}; shows foot + runixctl status, cgroup \texttt{0::/runix/sway.service} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Gotchas and Lessons Learned}
+\begin{enumerate}
+  \item \textbf{A Wayland terminal needs \texttt{/dev/pts} and \texttt{/dev/shm}.}
+        Without them, \texttt{foot} exits with error
+        \texttt{failed to open PTY: No such file or directory}; mounting
+        \texttt{devpts} on \texttt{/dev/pts} and tmpfs on \texttt{/dev/shm}
+        (with a \texttt{/dev/ptmx} fallback symlink) fixes it.
+  \item \textbf{Niri refuses software EGL.} Its log line is
+        \texttt{software EGL renderers are skipped}; a virgl device is
+        required. Sway's pixman renderer works on plain 2D virtio-gpu.
+  \item \textbf{\texttt{virsh screenshot} cannot capture virtio-gpu-gl.}
+        QEMU returns \texttt{no surface} for the GL scanout; use \texttt{grim}
+        inside the niri session (niri implements \texttt{zwlr\_screencopy})
+        or use the 2D sway path.
+  \item \textbf{Logger writes must be single-write.} \texttt{writeln!} with
+        multiple format arguments issues several writes, allowing kernel
+        printk to split lines; assembling the line and writing once keeps
+        serial-log assertions stable.
+  \item \textbf{Rootfs base images need a system upgrade.} The Void
+        \texttt{ROOTFS} tarball from 2025-02-02 has an older
+        \texttt{libstdc++}; Mesa from the current repo needs
+        \texttt{CXXABI\_1.3.15}. Run \texttt{xbps-install -Syu -y}.
+  \item \textbf{Boot test must be opt-in for live viewing.} The
+        \texttt{runix.boot\_test=1} cmdline flag lets the same rootfs image be
+        used for automated tests (auto poweroff) and interactive inspection
+        (stays running).
+  \item \textbf{Tests should use overlays.} Booting a live domain directly from
+        a base image locks it; \texttt{virsh-wm-test.sh} now creates a
+        temporary overlay and removes it.
+\end{enumerate}
+
+\section{Remaining Work}
+\begin{itemize}
+  \item Enabling/disabling compositor units from inside the guest via
+        \texttt{runixctl} is possible, but the graphical VM is a demo harness,
+        not a full desktop installer.
+  \item The open issues in \texttt{.continuity/ISSUES.md} (I-001 onwards) still
+        apply: forking readiness approximations, drop-in line numbers,
+        \texttt{.socket}/\texttt{.timer} units, getty/login, start/stop
+        timeouts, etc.
+  \item Niri and sway run as root in this demo; a real desktop would run the
+        compositor as an unprivileged user (the \texttt{User=}/\texttt{Group=}
+        support and supplementary groups are already in place and tested on the
+        host).
+\end{itemize}
+
+\section{Conclusion}
+\noindent A real Wayland compositor and terminal now run on Void Linux with
+\texttt{runix} as PID~1 in a KVM guest. niri works on a virgl-accelerated
+\texttt{virtio-vga-gl} device; sway works with the pixman software renderer on
+a plain 2D GPU. Both show the runix service tree through \texttt{runixctl}
+inside the compositor, and both are captured as PNG evidence. The \texttt{runix}
+changes required were small and directly motivated by real software:
+\texttt{/dev/pts}, \texttt{/dev/shm}, a \texttt{/dev/ptmx} fallback, atomic
+log writes, and the opt-in boot-test flag.
+
+\end{document}

@@ -1,27 +1,26 @@
 # Auto state (machine-written; do not edit)
 - host: fedora
-- time: 2026-12-25T06:51:24Z
+- time: 2026-12-25T07:18:29Z
 - branch: main
-- head: 99dfc63 feat: bootstrap runix init, supervisor and systemd unit parser
+- head: c25b30b chore: add continuity tracking and live VM boot mode
 ## Changed files (staged or unstaged)
-A  .continuity/DECISIONS.md
-A  .continuity/ISSUES.md
-A  .continuity/PROGRESS.md
-A  .continuity/PROTECTED.md
-A  .continuity/VISION.md
-A  .continuity/continuity.sh
-A  .continuity/prompts/handoff.md
-A  .continuity/prompts/session-log-template.md
-A  .continuity/prompts/start.md
-A  .continuity/sessions/.gitkeep
-A  .continuity/sessions/2026-12-25-1215-fedora.md
-A  .opencode/plugins/continuity.js
-A  AGENTS.md
-M  crates/runix/src/event_loop.rs
-M  docs/milestone5.pdf
-M  docs/milestone5.tex
-A  scripts/virsh-live.sh
-M  scripts/virsh-rootfs-test.sh
-M  scripts/virsh-test.sh
+M  crates/runix-core/tests/real_units.rs
+M  crates/runix/src/log.rs
+M  crates/runix/src/mounts.rs
+A  docs/milestone6.pdf
+A  docs/milestone6.tex
+M  scripts/build-rootfs.sh
+A  scripts/niri-config.kdl
+A  scripts/runix-niri-capture.sh
+A  scripts/runix-wm-demo.sh
+A  scripts/sway-config
+A  scripts/virsh-wm-test.sh
+M  units/README.md
+A  units/drm.service
+A  units/niri-capture.service
+A  units/niri.service
+A  units/seatd.service
+A  units/sway.service
 ## Recent commits
+c25b30b chore: add continuity tracking and live VM boot mode
 99dfc63 feat: bootstrap runix init, supervisor and systemd unit parser

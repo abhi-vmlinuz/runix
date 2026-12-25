@@ -1,0 +1,21 @@
+[Unit]
+Description=Niri Wayland compositor (runix demo)
+After=seatd.service drm.service
+Requires=seatd.service drm.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+Environment=HOME=/root
+Environment=XDG_CONFIG_HOME=/etc
+Environment=XDG_RUNTIME_DIR=/run/user/0
+Environment=XDG_SESSION_TYPE=wayland
+Environment=LIBSEAT_BACKEND=seatd
+Environment=SEATD_SOCK=/run/seatd.sock
+Environment=NIRI_LOG=info
+ExecStartPre=/bin/sh -c 'modprobe virtio_gpu 2>/dev/null || modprobe bochs'
+ExecStartPre=/bin/sleep 1
+ExecStartPre=/bin/mkdir -p /run/user/0
+ExecStartPre=/bin/chmod 0700 /run/user/0
+ExecStart=/usr/sbin/niri -c /etc/niri/config.kdl

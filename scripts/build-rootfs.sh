@@ -20,7 +20,9 @@ CACHE_DIR="$ROOT_DIR/target/rootfs-cache"
 ROOTFS_DIR="$ROOT_DIR/target/rootfs/void"
 RAW_IMAGE="$ROOT_DIR/target/rootfs.img"
 QCOW2_IMAGE="${1:-$ROOT_DIR/target/rootfs.qcow2}"
-IMAGE_SIZE="${IMAGE_SIZE:-512M}"
+IMAGE_SIZE="${IMAGE_SIZE:-1536M}"
+ENABLE_WM="${ENABLE_WM:-0}"
+WM_COMPOSITOR="${WM_COMPOSITOR:-niri}"
 
 VOID_RELEASE="20250202"
 VOID_FILE="void-x86_64-ROOTFS-${VOID_RELEASE}.tar.xz"
@@ -46,20 +48,56 @@ mkdir -p "$ROOTFS_DIR"
 tar -xJpf "$CACHE_DIR/$VOID_FILE" -C "$ROOTFS_DIR"
 cp /etc/resolv.conf "$ROOTFS_DIR/etc/resolv.conf"
 
-echo "== installing nginx, chrony, socat, curl with xbps (in a user namespace)"
+# Seed the package cache from previous builds so rebuilds don't re-download.
+XBPS_CACHE="$CACHE_DIR/xbps"
+mkdir -p "$XBPS_CACHE" "$ROOTFS_DIR/var/cache/xbps"
+if compgen -G "$XBPS_CACHE/*.xbps" >/dev/null; then
+    cp -a "$XBPS_CACHE/." "$ROOTFS_DIR/var/cache/xbps/"
+fi
+
+echo "== installing packages with xbps (in a user namespace)"
 XBPS_LOG="$ROOT_DIR/target/rootfs-xbps.log"
 if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     # Refresh the repository index first so the xbps self-update check sees
     # the current package version.
     xbps-install -Syu xbps
+    # ROOTFS is a minimal base: bring its packages in line with the current
+    # repo so runtime ABIs (libstdc++/glibc) match newly installed packages.
+    xbps-install -Syu -y
     xbps-install -Sy nginx chrony socat curl
+    xbps-install -Sy sway swaybg foot seatd mesa mesa-dri kmod libdrm niri grim
 ' >"$XBPS_LOG" 2>&1; then
     echo "error: xbps-install failed; log follows:" >&2
     tail -40 "$XBPS_LOG" >&2
     exit 1
 fi
 tail -3 "$XBPS_LOG"
+cp -a "$ROOTFS_DIR/var/cache/xbps/." "$XBPS_CACHE/" 2>/dev/null || true
+
+
+echo "== copying DRM kernel modules for the host kernel and running depmod"
+KVER="$(uname -r)"
+MOD_SRC="/lib/modules/$KVER"
+MOD_DST="$ROOTFS_DIR/lib/modules/$KVER"
+for rel in \
+    kernel/drivers/gpu/drm/virtio/virtio-gpu.ko.xz \
+    kernel/drivers/virtio/virtio_dma_buf.ko.xz \
+    kernel/drivers/gpu/drm/tiny/bochs.ko.xz; do
+    if [ -f "$MOD_SRC/$rel" ]; then
+        out="$MOD_DST/${rel%.xz}"
+        mkdir -p "$(dirname "$out")"
+        if [ "${rel##*.}" = "xz" ]; then
+            xz -dc "$MOD_SRC/$rel" > "$out"
+        else
+            cp "$MOD_SRC/$rel" "$out"
+        fi
+    fi
+done
+unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    depmod -a 2>&1 || true
+'
 
 echo "== generating ssh host keys and configuring nginx"
 unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
@@ -134,6 +172,29 @@ cat > "$ROOTFS_DIR/etc/runix/units/chronyd.service.d/10-runix-rootfs.conf" <<'EO
 [Service]
 ExecStartPre=/bin/mkdir -p /run/chrony
 EOF
+
+
+echo "== installing WM demo assets (niri / sway fallback)"
+mkdir -p "$ROOTFS_DIR/usr/local/bin" "$ROOTFS_DIR/etc/niri" "$ROOTFS_DIR/etc/runix/sway"
+install -m 0755 "$ROOT_DIR/scripts/runix-wm-demo.sh" "$ROOTFS_DIR/usr/local/bin/runix-wm-demo"
+install -m 0755 "$ROOT_DIR/scripts/runix-niri-capture.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-capture"
+install -m 0644 "$ROOT_DIR/scripts/niri-config.kdl" "$ROOTFS_DIR/etc/niri/config.kdl"
+install -m 0644 "$ROOT_DIR/scripts/sway-config" "$ROOTFS_DIR/etc/runix/sway/config"
+install -m 0644 "$ROOT_DIR/units/seatd.service" "$ROOTFS_DIR/etc/runix/units/seatd.service"
+install -m 0644 "$ROOT_DIR/units/drm.service" "$ROOTFS_DIR/etc/runix/units/drm.service"
+install -m 0644 "$ROOT_DIR/units/niri.service" "$ROOTFS_DIR/etc/runix/units/niri.service"
+install -m 0644 "$ROOT_DIR/units/sway.service" "$ROOTFS_DIR/etc/runix/units/sway.service"
+install -m 0644 "$ROOT_DIR/units/niri-capture.service" "$ROOTFS_DIR/etc/runix/units/niri-capture.service"
+
+if [ "$ENABLE_WM" = "1" ]; then
+    echo "== enabling WM units (seatd, drm, ${WM_COMPOSITOR})"
+    for unit in seatd.service drm.service "${WM_COMPOSITOR}.service"; do
+        ln -sfn "/etc/runix/units/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
+    done
+    if [ "$WM_COMPOSITOR" = "niri" ]; then
+        ln -sfn "/etc/runix/units/niri-capture.service" "$ROOTFS_DIR/etc/runix/enabled/niri-capture.service"
+    fi
+fi
 
 install -m 0755 "$ROOT_DIR/scripts/rootfs-boot-test.sh" "$ROOTFS_DIR/etc/runix/boot-test.sh"
 

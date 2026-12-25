@@ -1,0 +1,8 @@
+[Unit]
+Description=Seat management daemon for the runix WM demo
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=100ms
+ExecStart=/usr/sbin/seatd -g wheel

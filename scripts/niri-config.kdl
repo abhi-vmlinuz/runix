@@ -1,0 +1,12 @@
+// Minimal niri config for the runix graphical VM test.
+// Launches a foot terminal showing the runix WM demo script.
+spawn-at-startup "foot" "-e" "/usr/local/bin/runix-wm-demo"
+
+hotkey-overlay {
+    skip-at-startup
+}
+
+binds {
+    Mod+T { spawn "foot"; }
+    Mod+Q { close-window; }
+}
