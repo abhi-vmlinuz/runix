@@ -246,3 +246,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Logging every tick unconditionally (spams the real console every second and overwrites the getty prompt) or silencing runix entirely.
 - Because: The periodic tick line made the interactive Arch VM unusable on tty1; normal startup/warning logs remain visible. `quiet loglevel=3` suppresses only kernel printk; runix writes directly to /dev/console and still prints its own logs.
 - Verification: `scripts/ci.sh` passes (153 Rust tests); Tier 2 VM still 21/21 with `RUNIX_LOG_TICKS=1`; rebuilt interactive image + UEFI systemd-boot disk test passed; normal boot serial log has 0 `timer tick` lines and the timed boot reached getty in ~11s (`virsh create` -> first runix line 10.85s, event loop 10.91s, getty 11.02s), dominated by OVMF/systemd-boot/Arch initramfs.
+
+## D-036: Keep systemd-boot menu at 4s and hide kernel printk fully with quiet loglevel=0 (supersedes timeout 2 / loglevel 3 in D-035)
+- Date: 2026-12-25
+- Chose: Generated boot entries use `timeout 4` and `quiet loglevel=0`. Runix's own logs remain visible (single write to /dev/console); only periodic `timer tick` is gated by `RUNIX_LOG_TICKS=1`.
+- Over: `timeout 2` and `quiet loglevel=3` from D-035.
+- Because: User wants no kernel messages at all on console, and considers the 4-second boot menu acceptable; only post-menu boot time matters.
+- Verification: Full UEFI disk boot with timeout 4s -> getty in 13.06s; post-menu direct boot (kernel + Arch initramfs + 18 services) -> getty in 4.39s, runix first line at 4.23s and event loop at 4.29s; 0 timer tick lines; UEFI systemd-boot bootloader test and local CI pass.
