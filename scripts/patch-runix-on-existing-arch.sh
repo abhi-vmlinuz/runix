@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Patch an existing mounted Arch runix root with the current local runix
+# binaries, units, helper scripts and permission fixes.
+#
+# This is for keeping already-installed packages and user configuration: it
+# does NOT run pacman, does NOT download anything, does NOT touch
+# /etc/runix/enabled/ (so your enable/disable choices stay), does NOT touch
+# user home directories, and does NOT rewrite bootloader entries.
+#
+# Usage:
+#   sudo scripts/patch-runix-on-existing-arch.sh <mounted-root> [<mounted-esp>]
+#
+# Example (no downloads; preserves packages and configs):
+#   sudo mount /dev/nvme0n1p6 /mnt/archroot
+#   sudo mount /dev/nvme0n1p5 /mnt/archesps
+#   sudo ./scripts/patch-runix-on-existing-arch.sh /mnt/archroot /mnt/archesps
+#   sudo umount /mnt/archesps /mnt/archroot
+#
+# Passing the ESP is optional. When given, the target's current
+# /boot/vmlinuz-* and /boot/initramfs-*.img are copied to the ESP so a later
+# kernel update installed inside the rootfs also becomes the kernel
+# systemd-boot loads.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET="${1:-}"
+ESP="${2:-}"
+
+if [ -z "$TARGET" ] || [ ! -d "$TARGET" ]; then
+    echo "usage: $0 <mounted-arch-root> [<mounted-esp>]" >&2
+    exit 2
+fi
+TARGET="$(cd "$TARGET" && pwd -P)"
+if [ ! -f "$TARGET/etc/os-release" ] || [ ! -d "$TARGET/etc/runix" ]; then
+    echo "error: $TARGET does not look like a runix Arch root" >&2
+    exit 1
+fi
+
+RUNIX_BIN="${RUNIX_BIN:-$ROOT_DIR/target/x86_64-unknown-linux-musl/release/runix}"
+RUNIXCTL_BIN="${RUNIXCTL_BIN:-$ROOT_DIR/target/x86_64-unknown-linux-musl/release/runixctl}"
+for b in "$RUNIX_BIN" "$RUNIXCTL_BIN"; do
+    if [ ! -x "$b" ]; then
+        echo "error: binary not found: $b (run ./scripts/build-musl.sh first)" >&2
+        exit 1
+    fi
+done
+
+SYSTEM_DIR="$TARGET/etc/runix/system"
+mkdir -p "$SYSTEM_DIR" "$TARGET/usr/local/bin" "$TARGET/etc/pacman.d/hooks" \
+    "$TARGET/etc/modules-load.d"
+
+echo "== installing runix and runixctl into $TARGET"
+install -Dm0755 "$RUNIX_BIN" "$TARGET/sbin/runix"
+install -Dm0755 "$RUNIXCTL_BIN" "$TARGET/usr/bin/runixctl"
+"$ROOT_DIR/scripts/install-docs.sh" "$TARGET"
+
+echo "== updating runix units and helper scripts"
+for unit in journald dbus-broker modules-load sysctl udev udev-trigger elogind \
+    polkit control-socket-perms containerd docker network; do
+    install -m0644 "$ROOT_DIR/scripts/arch/$unit.service" "$SYSTEM_DIR/$unit.service"
+done
+install -m0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
+install -m0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$TARGET/usr/local/bin/runix-dbus-broker"
+install -m0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$TARGET/usr/local/bin/runix-network"
+install -m0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$TARGET/usr/local/bin/runix-sync-boot"
+install -m0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$TARGET/etc/pacman.d/hooks/95-runix-esp-sync.hook"
+install -m0644 "$ROOT_DIR/scripts/arch/modules-dev.conf" "$TARGET/etc/modules-load.d/runix-dev.conf"
+printf 'uinput\n' > "$TARGET/etc/modules-load.d/runix-uinput.conf"
+
+SESSION_USER="${RUNIX_SESSION_USER:-}"
+if [ -z "$SESSION_USER" ] && [ -f "$TARGET/etc/passwd" ]; then
+    SESSION_USER="$(awk -F: '$3 == 1000 { print $1; exit }' "$TARGET/etc/passwd" || true)"
+fi
+[ -n "$SESSION_USER" ] || SESSION_USER="arch"
+SESSION_UID="$(awk -F: -v u="$SESSION_USER" '$1 == u { print $3; exit }' "$TARGET/etc/passwd" || true)"
+[ -n "$SESSION_UID" ] || SESSION_UID=1000
+SESSION_GID="$(awk -F: -v u="$SESSION_USER" '$1 == u { print $4; exit }' "$TARGET/etc/passwd" || true)"
+[ -n "$SESSION_GID" ] || SESSION_GID="$SESSION_UID"
+
+cat > "$SYSTEM_DIR/user-runtime-dir.service" <<EOF
+[Unit]
+Description=Create /run/user/${SESSION_UID} (XDG_RUNTIME_DIR) for the unprivileged ${SESSION_USER} user
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/bin/sh -c 'mkdir -p /run/user/${SESSION_UID} && chmod 0755 /run/user && chown ${SESSION_UID}:${SESSION_GID} /run/user/${SESSION_UID} && chmod 0700 /run/user/${SESSION_UID}'
+EOF
+
+TARGET_HOSTNAME=""
+if [ -f "$TARGET/etc/hostname" ]; then
+    TARGET_HOSTNAME="$(tr -d ' \t\r\n' < "$TARGET/etc/hostname" || true)"
+fi
+if [ -n "$TARGET_HOSTNAME" ]; then
+    sed "s|echo runix-arch > /proc/sys/kernel/hostname|echo ${TARGET_HOSTNAME} > /proc/sys/kernel/hostname|" \
+        "$ROOT_DIR/scripts/arch/getty-tty1.service" > "$SYSTEM_DIR/getty-tty1.service"
+else
+    install -m0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$SYSTEM_DIR/getty-tty1.service"
+fi
+
+echo "== restoring setuid/setgid modes and ownership"
+target_gid() {
+    awk -F: -v g="$1" '$1 == g { print $3; exit }' "$TARGET/etc/group"
+}
+set_mode() {
+    local path="$1" mode="$2" grp="${3:-}" gid=""
+    [ -e "$path" ] || return 0
+    chmod "$mode" "$path"
+    if [ -n "$grp" ]; then
+        gid="$(target_gid "$grp" || true)"
+    fi
+    if [ -n "$gid" ]; then
+        chown "0:$gid" "$path" 2>/dev/null || true
+    else
+        chown "0:0" "$path" 2>/dev/null || true
+    fi
+}
+for b in sudo su passwd chsh chfn mount umount gpasswd newgrp chage ksu; do
+    set_mode "$TARGET/usr/bin/$b" 4755 ""
+done
+set_mode "$TARGET/usr/bin/unix_chkpwd" 6755 ""
+set_mode "$TARGET/usr/bin/wall" 2755 tty
+set_mode "$TARGET/usr/bin/write" 2755 tty
+set_mode "$TARGET/usr/lib/ssh/ssh-keysign" 4711 ""
+set_mode "$TARGET/usr/lib/dbus-daemon-launch-helper" 4110 dbus
+set_mode "$TARGET/var/log/journal" 2755 systemd-journal
+
+if [ -n "$ESP" ]; then
+    if [ ! -d "$ESP" ]; then
+        echo "error: ESP directory not found: $ESP" >&2
+        exit 1
+    fi
+    ESP="$(cd "$ESP" && pwd -P)"
+    echo "== syncing target /boot kernel/initramfs to ESP $ESP"
+    copied=0
+    for f in "$TARGET"/boot/vmlinuz-* "$TARGET"/boot/initramfs-*.img; do
+        [ -f "$f" ] || continue
+        cp -f "$f" "$ESP/$(basename "$f")"
+        echo "  updated $ESP/$(basename "$f")"
+        copied=$((copied + 1))
+    done
+    if [ "$copied" -eq 0 ]; then
+        echo "error: no kernel/initramfs found in $TARGET/boot" >&2
+        exit 1
+    fi
+    sync
+fi
+
+echo "== done. Your enabled units, installed packages, user configs and bootloader entries were not changed."
+echo "   Unmount and reboot when ready."
