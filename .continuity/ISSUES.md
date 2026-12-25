@@ -71,7 +71,7 @@ Conventions:
 
 - [ ] **I-049 (2026-12-25)**: `dbus-broker` in the Arch images is run via a wrapper around `systemd-socket-activate` (because runix has no `.socket` units) plus `systemd-journald` as a supervised service; both are workarounds until `.socket` activation exists.
 
-- [ ] **I-051 (2026-12-25)**: Arch images have no `/etc/hostname` set, so the getty login prompt shows `(none) login:`. Fix idea: write `/etc/hostname` (e.g. `runix-arch`) in `scripts/build-arch-desktop.sh`.
+- [x] **I-051 (fixed 2026-12-25 in 43f68a9)**: Arch images had no `/etc/hostname`, so the getty login prompt showed `(none) login:`. Fixed: `build-arch-desktop.sh` writes `/etc/hostname` and `getty-tty1.service` sets `/proc/sys/kernel/hostname` to `runix-arch` before agetty; verified prompt `runix-arch login:` in `target/runix-arch-login.png`.
 
 - [ ] **I-052 (2026-12-25)**: The automated XFCE test runs Xorg as root (`xorg.service`) and only XFCE as the unprivileged `arch` user; starting Xorg unprivileged from a real PAM login session (`pam_elogind` + `startxfce4`/`startx`) is not verified yet, though the interactive image now provides getty/login and `Xorg.wrap` is setuid. Evidence: `scripts/arch/xfce.service`, `scripts/arch/xorg.service`, `scripts/virsh-arch-interactive-test.sh`.
 
