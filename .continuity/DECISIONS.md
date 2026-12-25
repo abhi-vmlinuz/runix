@@ -139,3 +139,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Chose: `Supervisor::pending_starts` plus ordering predecessors from `UnitGraph`. A unit starts only when required units and After predecessors are not blocking: queued, `Starting`, or a `Type=oneshot` with running main process. A missing or failed `Requires=` unit fails the dependent (`cannot start <unit>: required unit <dep> failed`); an `After=`-only failed predecessor does not block. `advance_starts` runs each event-loop iteration.
 - Over: Starting all units in topological order without waiting for readiness/completion.
 - Because: Real dependencies (e.g. niri After/Requires seatd+drm, sshd/chronyd Type=notify) need predecessor activation to finish.
+
+## D-022: Arch Linux cloud image is the primary full-system/systemd-unit test bed; Void stays for initramfs and second-distro coverage
+- Date: 2026-12-25
+- Chose: Use the official `Arch-Linux-x86_64-basic.qcow2` (glibc, btrfs root, full systemd unit catalog) for full-OS/desktop/systemd compatibility testing. Keep the Void ROOTFS image for Tier 2 initramfs boots, minimal rootfs tests and cross-distro coverage.
+- Over: Using Void alone for full-system testing, which requires hand-writing a `.service` wrapper for every runit `/etc/sv/<svc>/run` script, and Hyprland is not packaged in Void.
+- Because: Arch packages ship real `.service` units, and Arch `extra` has `hyprland` 0.57.2, `niri` 26.04 and `sway` 1.12. The Arch image boots with `init=/sbin/runix` and ran Arch's own `sshdgenkeys.service` + `sshd.service` with ordering, `READY=1`, cgroup placement, control socket and clean poweroff (25/25 assertions, commit 57a6400).
+- Revisit if: Arch systemd-unit assumptions become too coupled to systemd internals; Void remains the fallback minimal rootfs.

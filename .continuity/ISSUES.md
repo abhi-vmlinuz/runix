@@ -43,6 +43,12 @@ Conventions:
 
 - [ ] **I-032 (2026-12-25)**: PID 1 parks forever on a fatal startup error (`exit_or_park_in_pid1`) instead of attempting a controlled emergency reboot/poweroff; the VM would hang instead of rebooting. Evidence: `crates/runix/src/main.rs::exit_or_park_in_pid1`. Fix idea: on PID 1 fatal error, try `sync()` + `reboot(Restart|PowerOff)` before parking.
 
+- [ ] **I-034 (2026-12-25)**: `Wants=` dependencies are not auto-started. Arch's `sshd.service` has `Wants=sshdgenkeys.service`; the Arch test worked only because `sshdgenkeys.service` was also placed in `/etc/runix/units/` and loaded by `load_all`. In enabled-dir mode you must enable both manually. Evidence: `crates/runix-core/src/units/mod.rs` `UnitSection.wants` and `crates/runix/src/supervisor.rs::advance_starts` only checks `Requires=` and ordering predecessors. Fix idea: enqueue `Wants=` targets (when loaded) before starting the unit, ignoring their failures.
+
+- [ ] **I-035 (2026-12-25)**: `systemd-notify` sends `BARRIER=1` in addition to `READY=1`/`STATUS=`; runix logs it as `notify BARRIER=1` and ignores it (harmless, but noisy). Evidence: Arch test serial log. Fix idea: recognize `BARRIER` silently.
+
+- [ ] **I-036 (2026-12-25)**: The Arch cloud-image test still runs all services as root; no getty/login, no unprivileged user session, no network, and only 4 units are loaded (not the full systemd catalog). Evidence: `scripts/virsh-arch-test.sh` units and `arch-boot-test.sh`. Fix idea: add getty/login, systemd-networkd/dhcpcd, udev, dbus, and an unprivileged Hyprland/niri/sway session.
+
 ## Fixed
 
 - [x] **I-013 (fixed 2026-12-25 in 99dfc63)**: Services inherited the runix process environment instead of a clean one. Evidence: M3 review; `ChildTable::spawn` used `cmd.envs(...)` without `env_clear()`. Fixed with `env_clear()` + `DEFAULT_SERVICE_PATH` + unit env.
@@ -75,3 +81,4 @@ Conventions:
 
 - [x] **I-030 (fixed 2026-12-25 in 337563e)**: Units started in graph order without waiting for `After=` predecessors to finish activating or propagating `Requires=` failures. Fixed with `pending_starts`, `predecessors`, `activation_blocks`, and `advance_starts`; tests `dependency_activation_waits_for_predecessors_and_propagates_requires_failure`, `async_pre_hook_does_not_block_other_services`, `start_timeout_kills_notify_service_that_never_signals_ready`, `timeout_stop_sec_overrides_cli_grace`, and `stalled_and_oversized_control_clients_do_not_block_other_requests` were added.
 
+- [x] **I-033 (fixed 2026-12-25 in 57a6400)**: No systemd-native distro had been booted with runix. Fixed: official Arch Linux cloud image boots with `init=/sbin/runix`, running Arch's own `sshdgenkeys.service` then `sshd.service` (Type=notify-reload mapped to Notify), plus `systemd-notify` and oneshot demo units; `scripts/virsh-arch-test.sh` verifies 25/25 assertions and clean poweroff.
