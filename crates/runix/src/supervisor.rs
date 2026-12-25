@@ -1081,7 +1081,7 @@ impl Supervisor {
                 match unit.service.service_type {
                     ServiceType::Notify => {
                         // Stay in Starting until READY=1.
-                        log::warn(format_args!("{name}: waiting for READY=1 on NOTIFY_SOCKET"));
+                        log::info(format_args!("{name}: waiting for READY=1 on NOTIFY_SOCKET"));
                     }
                     ServiceType::Forking => {
                         set_state(service, ServiceState::Running);

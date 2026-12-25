@@ -112,7 +112,9 @@ install -m 0644 "$ROOT_DIR/scripts/arch/containerd.service" "$SYSTEM_DIR/contain
 install -m 0644 "$ROOT_DIR/scripts/arch/docker.service" "$SYSTEM_DIR/docker.service"
 install -m 0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$SYSTEM_DIR/getty-tty1.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$SYSTEM_DIR/network.service"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$(in_target /usr/local/bin/runix-dbus-broker)"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$(in_target /usr/local/bin/runix-network)"
 
 # user-runtime-dir.service is generated with the detected session uid/gid.
 cat > "$SYSTEM_DIR/user-runtime-dir.service" <<EOF
@@ -134,20 +136,6 @@ if [ -n "$TARGET_HOSTNAME" ]; then
     sed "s|echo runix-arch > /proc/sys/kernel/hostname|echo ${TARGET_HOSTNAME} > /proc/sys/kernel/hostname|" \
         "$ROOT_DIR/scripts/arch/getty-tty1.service" > "$SYSTEM_DIR/getty-tty1.service"
 fi
-
-# Generic dhcpcd unit: bring up all non-loopback links, wait for carrier on
-# one of them, then run dhcpcd (IPv4) on the first available interface.
-cat > "$SYSTEM_DIR/network.service" <<'EOF'
-[Unit]
-Description=DHCP client (dhcpcd)
-
-[Service]
-Type=simple
-Restart=always
-RestartSec=500ms
-ExecStartPre=/bin/sh -c 'ip link set lo up 2>/dev/null || true; for i in /sys/class/net/*; do n=$${i##*/}; [ "$$n" = lo ] && continue; ip link set "$$n" up 2>/dev/null || true; done; for x in 1 2 3 4 5 6 7 8 9 10; do iface=$$(ls /sys/class/net | grep -v "^lo$$" | head -1); [ -n "$$iface" ] && [ "$$(cat /sys/class/net/$$iface/carrier 2>/dev/null)" = "1" ] && break; sleep 0.2; done; iface=$$(ls /sys/class/net | grep -v "^lo$$" | head -1); echo "iface=$$iface carrier=$$(cat /sys/class/net/$$iface/carrier 2>/dev/null)"; ip link show "$$iface"'
-ExecStart=/bin/sh -c 'iface=$$(ls /sys/class/net | grep -v "^lo$$" | head -1); echo "dhcpcd interface=$$iface"; if [ -n "$$iface" ]; then exec /usr/bin/dhcpcd -B -4 -q "$$iface"; else exec /usr/bin/dhcpcd -B -4 -q; fi'
-EOF
 
 cat > "$SYSTEM_DIR/iwd.service" <<'EOF'
 [Unit]
@@ -277,6 +265,9 @@ check_bin util-linux /usr/bin/agetty
 if [ -n "$MISSING" ]; then
     echo "warning: missing packages in target for enabled units:$MISSING" >&2
     echo "hint: chroot $TARGET pacman -S$MISSING" >&2
+fi
+if [ ! -f "$(in_target /usr/share/bash-completion/bash_completion)" ]; then
+    echo "hint: bash-completion is not installed in target; runix bash completions need it: chroot $TARGET pacman -S bash-completion" >&2
 fi
 
 echo "== /sbin/init left untouched: $(readlink "$TARGET/sbin/init" 2>/dev/null || echo '<regular file>')"

@@ -65,9 +65,18 @@ login prompt was unusable. This milestone fixes the causes:
         lifecycle info and service output do not overwrite the prompt.
   \item Docker and containerd units run with \texttt{StandardOutput=null},
         \texttt{StandardError=null} and reduced daemon log levels, so starting
-        them in the background does not spam the console.
+        them in the background does not spam the console. The ``waiting for
+        READY=1'' line is informational and no longer logged as a warning, so
+        at \texttt{runix.log\_level=warn} nothing is written after getty draws
+        the prompt.
+  \item Networking no longer assumes QEMU's \texttt{virtio\_net}/\texttt{eth0}:
+        \texttt{scripts/arch/runix-network.sh} loads common USB tethering
+        modules and runs \texttt{dhcpcd} in manager mode over all Ethernet
+        interfaces, including ones hot-plugged after boot. The image installs
+        \texttt{bash-completion} so root's login shell loads the completion
+        files.
 \end{enumerate}
-The UEFI systemd-boot disk test, the 43-assertion interactive VM test and a
+The UEFI systemd-boot disk test, the 44-assertion interactive VM test and a
 real \texttt{virsh send-key} login as \texttt{root} all pass. The post-menu boot
 still spends about 4.85\,s in the kernel and Arch's stock 53\,MiB initramfs;
 runix adds about 50\,ms to spawn getty.
@@ -223,6 +232,43 @@ units are ordered after getty has been dispatched; they do not delay getty.
 usable without a manual \texttt{runixctl start}, but they no longer write
 their startup logs over the login prompt.
 
+\subsection{Generic networking for USB tethering}
+The image's old \texttt{scripts/arch/network.service} was QEMU-specific:
+its \texttt{ExecStartPre} ran \texttt{modprobe virtio\_net}, waited for
+\texttt{eth0} and ran \texttt{dhcpcd ... eth0}. On the user's laptop the USB-tethered
+phone appeared as a different interface (and possibly after boot), so
+\texttt{ip -4 addr} showed only \texttt{lo} and \texttt{docker0}.
+
+The new \texttt{scripts/arch/runix-network.sh} does:
+\begin{lstlisting}[language=sh, caption={scripts/arch/runix-network.sh}]
+ip link set lo up 2>/dev/null || true
+for module in usbnet rndis_host cdc_ether cdc_ncm cdc_mbim; do
+    modprobe "$module" 2>/dev/null || true
+done
+exec /usr/bin/dhcpcd -B -4 -q -Z 'docker* veth* virbr* br-* dummy*'
+\end{lstlisting}
+Running \texttt{dhcpcd} without an interface argument puts it in manager mode:
+it discovers Ethernet interfaces as they appear (via netlink) and excludes
+Docker/bridge/veth/dummy patterns. \texttt{scripts/arch/network.service}
+simply runs \texttt{/usr/local/bin/runix-network}; both
+\texttt{scripts/build-arch-desktop.sh} and
+\texttt{scripts/install-runix-on-arch.sh} install the same unit and script.
+The Arch kernel's modules for \texttt{usbnet}, \texttt{rndis\_host},
+\texttt{cdc\_ether}, \texttt{cdc\_ncm} and \texttt{cdc\_mbim} are present in
+the image's \texttt{/usr/lib/modules/7.3.8-arch1-1/kernel/drivers/net/usb/}.
+
+\subsection{Bash completions for root}
+The completion files were already installed under
+\texttt{/usr/share/bash-completion/completions/runix} and
+\texttt{.../runixctl}, but the image did not install the
+\texttt{bash-completion} package, so \texttt{/usr/share/bash-completion/bash\_completion}
+did not exist and \texttt{/etc/bash.bashrc} never loaded them. The image now
+install a \texttt{bash-completion}, and \texttt{install-runix-on-arch.sh}
+prints a hint when the target lacks it. A root login shell loads
+\texttt{/etc/profile} $\to$ \texttt{/etc/bash.bashrc} $\to$
+\texttt{bash\_completion}, which then lazily loads
+\texttt{\_runix} and \texttt{\_runixctl}.
+
 \subsection{Documentation}
 \texttt{man/runix.service.5} documents \texttt{StandardInput=},
 \texttt{StandardOutput=}, \texttt{StandardError=} and \texttt{TTYPath=}.
@@ -275,7 +321,7 @@ New tests include:
         cleanly.
 \end{itemize}
 
-\subsection{Interactive Arch VM test (43 assertions)}
+\subsection{Interactive Arch VM test (44 assertions)}
 \begin{lstlisting}[language=bash, caption={Interactive VM test}]
 ./scripts/virsh-arch-interactive-test.sh
 \end{lstlisting}
@@ -289,8 +335,12 @@ PASS: found 'INTERACTIVE_TEST: PASSED'
 PASS: login screenshot .../target/runix-arch-login.png is a PNG
 == INTERACTIVE TEST PASSED
 \end{lstlisting}
-43 PASS lines in total. In the resulting serial log:
+44 PASS lines in total. In the resulting serial log:
 \begin{lstlisting}
+INTERACTIVE_TEST: net:     inet 10.0.2.15/24 brd 10.0.2.255 scope global dynamic noprefixroute eth0
+INTERACTIVE_TEST: completions: complete -F _runixctl runixctl
+INTERACTIVE_TEST: completions: complete -F _runix runix
+INTERACTIVE_TEST: bash completion ok
 getty restarts: 0
 runix: getty-tty1.service: state stopped -> starting
 runix: started getty-tty1.service (pid 165, cgroup=/sys/fs/cgroup/runix/getty-tty1.service)
@@ -340,13 +390,16 @@ mkinitcpio initramfs (which runs systemd in early userspace before
 \texttt{switch\_root}); runix's own first line to getty dispatch is about
 50\,ms.
 
-Booting the same image with \texttt{runix.log\_level=warn} produced 18 serial
-lines (all warnings; zero info/service lines):
+Booting the same image with \texttt{runix.log\_level=warn} produced 12 serial
+lines, all parser warnings emitted during unit loading (zero lifecycle info,
+zero service output, and zero lines after getty started):
 \begin{lstlisting}
 runix: warning: sshd.service: ignored directive [Unit] Documentation
 runix: warning: sshd.service: Type=notify-reload mapped to notify
-...
-runix: warning: docker.service: waiting for READY=1 on NOTIFY_SOCKET
+runix: warning: sshd.service: ignored directive [Service] KillMode
+runix: warning: sshdgenkeys.service: ignored directive [Unit] ConditionPathExists
+... (8 identical ConditionPathExists lines total)
+runix: warning: sshd.service wants missing unit ssh-access.target
 \end{lstlisting}
 and the VGA screenshot OCR was exactly:
 \begin{lstlisting}
@@ -405,6 +458,6 @@ runix-arch login:
 \noindent Getty now runs on a real controlling tty with no daemon
 dependencies, and is the first unit dispatched. Background daemons run quietly
 and no longer flood the console. The login path was verified both by the
-automated 43-assertion VM test and by an actual \texttt{root}/\texttt{runix}
+automated 44-assertion VM test and by an actual \texttt{root}/\texttt{runix}
 login on tty1; the UEFI systemd-boot disk test still passes.
 \end{document}

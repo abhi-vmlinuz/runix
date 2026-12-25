@@ -154,6 +154,20 @@ else
     status=1
 fi
 
+# Shell completions for root's login shell (loaded via /etc/profile ->
+# /etc/bash.bashrc -> bash-completion's lazy _completion_loader). Note that
+# _completion_loader returns 124 to signal a successful dynamic load, so chain
+# with `;` rather than `&&`.
+completion_out="$(bash -lic 'type _completion_loader >/dev/null 2>&1; _completion_loader runixctl >/dev/null 2>&1; _completion_loader runix >/dev/null 2>&1; complete -p runixctl; complete -p runix' 2>/dev/null || true)"
+echo "INTERACTIVE_TEST: completions: $completion_out"
+if printf '%s\n' "$completion_out" | grep -qx 'complete -F _runixctl runixctl' \
+    && printf '%s\n' "$completion_out" | grep -qx 'complete -F _runix runix'; then
+    echo "INTERACTIVE_TEST: bash completion ok"
+else
+    echo "INTERACTIVE_TEST: bash completion FAILED"
+    status=1
+fi
+
 if [ "$status" -eq 0 ]; then
     echo "INTERACTIVE_TEST: PASSED"
 else

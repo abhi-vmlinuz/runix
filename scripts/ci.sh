@@ -27,7 +27,7 @@ for f in man/runix.8 man/runixctl.1 man/runix.service.5; do
     groff -man -Tutf8 -ww "$f" >/dev/null
 done
 bash -n completions/bash/runix completions/bash/runixctl
-bash -n scripts/install-runix-on-arch.sh scripts/virsh-arch-bootloader-test.sh scripts/write-arch-image-to-partitions.sh
+bash -n scripts/install-runix-on-arch.sh scripts/virsh-arch-bootloader-test.sh scripts/write-arch-image-to-partitions.sh scripts/arch/runix-network.sh
 if command -v fish >/dev/null 2>&1; then
     fish -n completions/fish/runix.fish completions/fish/runixctl.fish
 fi
