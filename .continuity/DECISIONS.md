@@ -92,3 +92,23 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Chose: Tier 2: `scripts/mk-initramfs.sh` + `scripts/virsh-test.sh` (21 serial assertions). Tier 3: `scripts/build-rootfs.sh` builds a Void rootfs qcow2 from the official tarball (SHA-256 verified) with nginx/chrony/socat/curl installed via xbps in a user-namespace chroot; `scripts/virsh-rootfs-test.sh` boots it with `init=/sbin/runix` (28 assertions). The boot-test script is spawned only when kernel cmdline has `runix.boot_test=1`. `scripts/virsh-live.sh` starts a persistent domain with SPICE/VGA console for live viewing.
 - Over: Boot-only checks without assertions, or requiring host root to build images.
 - Because: Unprivileged fakeroot + mke2fs -d + qemu-img + unshare enables complete real-rootfs testing without host root; `runix.boot_test=1` lets the same image be inspected live.
+
+## D-015: Early PID 1 mounts include /dev/pts, /dev/shm and a /dev/ptmx fallback
+- Date: 2026-12-25
+- Chose: `mounts.rs` mounts `devpts` on `/dev/pts` (`mode=0620,ptmxmode=0666`), `tmpfs` on `/dev/shm` (`mode=1777`), and symlinks `/dev/ptmx -> /dev/pts/ptmx` if missing.
+- Over: Leaving only devtmpfs on `/dev`.
+- Because: Real software (foot terminal) fails with `failed to open PTY: No such file or directory` without `/dev/pts`; `/dev/shm` is expected by many POSIX shm users.
+- Revisit if: A kernel/devtmpfs setup already provides these and mounting fails (mount_early handles EBUSY as already mounted; errors are currently fatal for other errno).
+
+## D-016: Graphical VM validation strategy (niri on virgl + sway on pixman)
+- Date: 2026-12-25
+- Chose: Void rootfs images install `sway swaybg foot seatd mesa mesa-dri kmod libdrm niri grim`. `ENABLE_WM=1 WM_COMPOSITOR=sway|niri` enables seatd, drm, and the compositor. `scripts/virsh-wm-test.sh` defaults to sway (2D virtio-gpu + pixman, `virsh screenshot` works, 19 assertions) and supports `COMPOSITOR=niri` (virtio-vga-gl + spice gl=on, niri renders via virgl; QEMU screendump cannot read GL scanout so `runix-niri-capture` uses in-guest `grim` and emits base64 through the captured hook log, 20 assertions). The VM boot-test script is gated by kernel cmdline `runix.boot_test=1`.
+- Over: Hyprland (not packaged in Void); niri with software EGL (niri explicitly skips software EGL renderers); relying only on `virsh screenshot` for niri (impossible with virgl).
+- Because: Demonstrates a real Wayland compositor + terminal + runixctl status inside a real Void rootfs, with automated visual evidence for both niri and sway.
+- Revisit if: QEMU/libvirt gains readable virtio-gpu-gl screendump or Void packages Hyprland.
+
+## D-017: Log lines are written with a single write(2)
+- Date: 2026-12-25
+- Chose: `log.rs` assembles each line into a String and calls `stderr().lock().write_all(...)` once.
+- Over: `writeln!` with `format_args!` (multiple small writes).
+- Because: Kernel printk output could interleave between fragments and split a line (e.g. `started sshd.service (pid[ 1.028] Console: switching ...\n 175, ...)`), breaking serial-log assertions and making the console harder to read.

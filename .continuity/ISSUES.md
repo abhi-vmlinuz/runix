@@ -19,7 +19,7 @@ Conventions:
 
 - [ ] **I-004 (2026-12-25)**: No getty/login on the Tier 3 Void rootfs image; the live VM console is display-only. Evidence: `scripts/build-rootfs.sh` enabled units are nginx/sshd/chronyd/notify-demo/oneshot; no getty/agetty unit. Fix idea: add a `serial-getty@ttyS0.service` fixture with `Type=simple` + agetty, or a root autologin for interactive testing.
 
-- [ ] **I-005 (2026-12-25)**: No graphical stack (X11/Wayland/WM) validated yet under runix. Evidence: Void rootfs test only runs daemons; no DRM/graphics packages installed. Fix idea: install Mesa/DRM + a compositor or Xorg/WM in the rootfs and capture a `virsh screenshot`.
+- [x] **I-005 (fixed 2026-12-25 in 80a1098)**: No graphical stack (X11/Wayland/WM) validated yet under runix. Evidence: Void rootfs test only runs daemons; no DRM/graphics packages installed. Fixed by adding DRM modules, seatd, niri (virgl, in-guest grim capture) and sway (pixman, virsh screenshot) to the Void rootfs VM; see docs/milestone6.tex.
 
 - [ ] **I-006 (2026-12-25)**: `Type=notify` readiness has no timeout. A unit that never sends `READY=1` stays `Starting` forever (no `TimeoutStartSec=`). Evidence: `crates/runix/src/supervisor.rs` (`start_service` leaves `ServiceState::Starting`; `on_notify` only moves to `Running`). Fix idea: add a `TimeoutStartSec=` default (e.g. 90s) with a timerfd deadline and mark the service failed on expiry.
 
@@ -34,6 +34,12 @@ Conventions:
 - [ ] **I-011 (2026-12-25)**: Nginx in the Tier 3 rootfs is verified by HTTP marker and `runixctl status`, but graceful reload (`ExecReload=`) and restart (`runixctl restart nginx.service`) are not exercised in the VM. Evidence: `scripts/rootfs-boot-test.sh` never calls `restart` or `ExecReload`.
 
 - [ ] **I-012 (2026-12-25)**: The Tier 3 rootfs image is built into `target/rootfs.qcow2` (gitignored) and is not reproducible from a locked Void snapshot: xbps installs current packages while the rootfs base tarball is pinned to 20250202. Evidence: `scripts/build-rootfs.sh` uses `xbps-install -Sy`. Fix idea: record installed package versions or use a dated repository snapshot.
+
+- [ ] **I-024 (2026-12-25)**: The niri/sway WM demos run as root; an unprivileged compositor session (User=/Group= + video/render/input supplementary groups + seatd socket permissions) is not exercised end to end. Evidence: `units/niri.service` and `units/sway.service` have no `User=`/`Group=`. Fix idea: create a `runix` user, add to video/render/input, run seatd with `-g seat`, and use `User=`/`Group=` in the compositor units.
+
+- [ ] **I-025 (2026-12-25)**: `scripts/runix-niri-capture.sh` waits a fixed `sleep 4` and hardcodes `WAYLAND_DISPLAY=wayland-1` and `XDG_RUNTIME_DIR=/run/user/0`; a slower niri startup or a different socket name would break the niri WM test. Evidence: `scripts/runix-niri-capture.sh` lines with `WAYLAND_DISPLAY=wayland-1` and `sleep 4`; `units/niri.service` sets `NIRI_LOG=info`. Fix idea: read `WAYLAND_DISPLAY` from niri's environment/IPC or retry grim until success.
+
+- [ ] **I-026 (2026-12-25)**: QEMU `virsh screenshot` returns `no surface` for `virtio-vga-gl` GL scanout; the niri test works around it by running `grim` in the guest and base64-encoding the PNG through the captured log. This is a QEMU/GL limitation, not a runix bug, but it means the niri image cannot be inspected via `virsh screenshot` directly. Evidence: `virsh screenshot wm-debug ... -> internal error: unable to execute QEMU command 'screendump': no surface`; `scripts/virsh-wm-test.sh` niri branch decodes base64 lines.
 
 ## Fixed
 
