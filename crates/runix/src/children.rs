@@ -151,6 +151,10 @@ impl ChildTable {
         unsafe {
             cmd.pre_exec(move || {
                 signals::reset_mask_in_child();
+                // PID 1 starts with a permissive umask (0000); give services
+                // the conventional 0022 so mkdir/tmpfiles do not create
+                // world-writable directories (elogind refuses /run/user 0777).
+                libc::umask(0o022);
                 if let Some(ref cgroup_path) = cgroup_cstring {
                     cgroups::write_self_pid_to(cgroup_path)?;
                 }

@@ -515,15 +515,15 @@ the script and hook.
 \end{lstlisting}
 Observed:
 \begin{lstlisting}
-Rust tests: 158 passed (runix 35, control 6, subreaper 4, supervisor 20,
+Rust tests: 158 passed at that point (now 160; runix 35, control 6, subreaper 4, supervisor 21,
              runix-core 79, real_units 10, runixctl 5)
 == LOCAL CI PASSED
 INTERACTIVE_TEST: dynamic unit start/status ok
 INTERACTIVE_TEST: boot sync ok
 INTERACTIVE_TEST: journal dir: 2755 root:systemd-journal
 INTERACTIVE_TEST: bash completion ok
-== INTERACTIVE TEST PASSED   (47 PASS lines)
-== BOOTLOADER TEST PASSED   (42 PASS lines)
+== INTERACTIVE TEST PASSED   (now 49 PASS lines)
+== BOOTLOADER TEST PASSED   (now 44 PASS lines)
 \end{lstlisting}
 Specifically:
 \begin{itemize}[nosep]
@@ -611,7 +611,7 @@ modules-load entry for it. Added \texttt{uinput} to
 The failure line was also terse (\texttt{runix: error: keyd.service: failed})
 because the unit's stderr is forwarded at info level and the generated boot
 entries use \texttt{runix.log\_level=warn}; improving failure diagnostics is
-recorded as a remaining gap (I-076).
+fixed in the next follow-up (I-076).
 
 \subsection{Why systemd-named things still appear}
 Arch packages are built for systemd, and runix replaces only PID~1
@@ -651,6 +651,125 @@ The rebuilt \texttt{target/arch/runix-desktop-interactive.qcow2} contains
 \texttt{/usr/bin/sudo} as 4755 root:root, \texttt{/var/log/journal} as 2755
 root:systemd-journal, and \texttt{uinput} in modules-load; DMS and keyd are
 not preinstalled in the image.
+
+\section{Follow-up: login session and XDG\_RUNTIME\_DIR, mtools boot sync, service failure diagnostics}
+\subsection{Why niri got stuck after login: umask 0000 made /run/user 0777}
+The interactive image's login session was failing even though `arch` got a shell.
+A temporary serial getty showed:
+\begin{lstlisting}
+[arch@runix-arch ~]$ echo XDG_RUNTIME_DIR=[$XDG_RUNTIME_DIR]
+XDG_RUNTIME_DIR=[]
+$ ls -ld /run/user /run/user/1000
+drwxrwxrwx 2 root root /run/user
+ls: cannot access '/run/user/1000': No such file or directory
+\end{lstlisting}
+The kernel/systemd journal showed the exact refusal:
+\begin{lstlisting}
+elogind[...]: Directory "/run/user" already exists, but has mode 0777 that is too permissive (0755 was requested), refusing.
+elogind[...]: Failed to create /run/user: File exists
+pam_elogind(login:session): Failed to create session: File exists
+\end{lstlisting}
+\texttt{user-runtime-dir.service} ran \texttt{mkdir -p /run/user/1000}, but
+\texttt{runix} children inherited PID~1's umask of \texttt{0000}, so
+\texttt{/run/user} was created as \texttt{0777}. elogind refuses that mode,
+so no login session was created, \texttt{pam\_elogind} could not set
+\texttt{XDG\_RUNTIME\_DIR}, and niri had no runtime directory to create its
+Wayland socket. The Xorg/XFCE screenshot (with \texttt{xfwm4},
+\texttt{xfdesktop}, \texttt{thunar}, \texttt{polkit-gnome}, \texttt{xinit} and
+the \texttt{dbus-update-activation-environment: ... set your
+DBUS\_SESSION\_BUS\_ADDRESS} error) was from an earlier XFCE/startx attempt,
+not from niri; that error means XFCE was started without a session bus, while
+niri launched through \texttt{dbus-run-session} does not use Xorg at all.
+
+Fix:
+\begin{itemize}[nosep]
+  \item \texttt{ChildTable::spawn} now calls \texttt{libc::umask(0o022)} in the
+        child before exec. This also applies to boot services and matches the
+        standard Linux default (systemd sets \texttt{UMask=0022} by default).
+        A new host test starts runix itself with umask 0077 and asserts the
+        supervised unit sees \texttt{0022}.
+  \item \texttt{scripts/arch/user-runtime-dir.service} (and the installer's
+        generated copy) explicitly does \texttt{chmod 0755 /run/user} before
+        creating \texttt{/run/user/1000} with mode 0700.
+\end{itemize}
+Verified with a serial getty login as \texttt{arch}:
+\begin{lstlisting}
+XDG_RUNTIME_DIR=[/run/user/1000]
+drwxr-xr-x 3 root root /run/user
+drwx------ 2 arch arch /run/user/1000
+SESSION  UID USER SEAT LEADER CLASS TTY
+      1 1000 arch -    198    user  ttyS0
+1 sessions listed.
+\end{lstlisting}
+and with an auto-login tty1 niri run (temporary test overlay, no DMS installed):
+\begin{lstlisting}
+LOGIN_TEST: uid=1000 XDG_RUNTIME_DIR=/run/user/1000 tty=/dev/tty1
+niri: starting version 26.04 (v26.04-modified)
+niri_config: loaded config from "/home/arch/.config/niri/config.kdl"
+niri::backend::tty: using as the render node: "/dev/dri/renderD128"
+niri::backend::tty: adding device: 57856 "/dev/dri/card0"
+niri::backend::tty: connecting connector: Virtual-1
+niri: listening on Wayland socket: wayland-1
+niri: IPC listening on: /run/user/1000/niri.wayland-1.234.sock
+\end{lstlisting}
+The only warning in that niri run was \texttt{error spawning xwayland-satellite ...
+No such file or directory}, which is optional Xwayland support. This confirms
+that a real tty1 login now gets a valid elogind session and niri starts as
+\texttt{arch} with seat/DRM access. DMS is still not preinstalled; installing
+\texttt{dux-shell} and adding \texttt{spawn-at-startup "dms" "run"} to
+\texttt{\~/.config/niri/config.kdl} is the remaining user step.
+
+\subsection{ESP sync failure: unknown filesystem type 'vfat'}
+After a kernel upgrade the pacman hook printed:
+\begin{lstlisting}
+(14/15) Syncing kernel/initramfs to ARCHESP...
+mount: /run/runix-esp: unknown filesystem type 'vfat'.
+runix-sync-boot: cannot mount /dev/disk/by-label/ARCHESP on /run/runix-esp; skipping
+\end{lstlisting}
+The running kernel was the old kernel while the upgraded rootfs no longer had
+its matching \texttt{vfat} module, so mounting the ESP failed. The sync script
+now writes the FAT filesystem directly with mtools (\texttt{mcopy -o -i
+<esp> <file> ::/<name>}) whenever \texttt{mcopy} is available; this does not
+need the kernel \texttt{vfat} module or a mount. It still falls back to a
+vfat mount when mtools is absent, and skips when \texttt{/boot} is already on
+the ESP (stock Arch layout). \texttt{mtools} is installed in the image.
+
+The VM test now creates a 128\,MB vfat image labelled \texttt{ARCHESP}, runs
+\texttt{RUNIX\_ESP\_DEV=<image> /usr/local/bin/runix-sync-boot} before
+mounting it (exercising the mtools path), then mounts the image and compares
+the copied \texttt{vmlinuz-linux} and \texttt{initramfs-linux.img} with
+\texttt{/boot} (\texttt{INTERACTIVE\_TEST: boot sync ok}).
+
+\subsection{Service failure diagnostics}
+When a supervised main process exits unsuccessfully, runix now logs the exit
+reason and the unit's last captured output lines at error level (so they are
+visible even at \texttt{runix.log\_level=warn}):
+\begin{lstlisting}
+runix: error: keyd.service: main process exited with code 255
+runix: error: keyd.service: last output: open uinput: No such file or directory
+runix: error: keyd.service: failed
+\end{lstlisting}
+Implementation: \texttt{LogRegistry} keeps a bounded ring of the last 20 lines
+per unit (\texttt{RECENT\_LINES\_PER\_UNIT}, max 512 bytes per line), cleared
+when a unit starts. On main-process failure the supervisor drains pending log
+pipes, prints \texttt{<unit>: main process <exit description>} and
+\texttt{<unit>: last output: <line>} for each retained line, then applies the
+normal \texttt{Restart=} policy. Host integration tests cover both the default
+\texttt{fail.service} failure and the new retained-output path.
+
+\subsection{Final verification after these fixes}
+\begin{lstlisting}
+./scripts/ci.sh                          -> 160 Rust tests, LOCAL CI PASSED
+./scripts/virsh-arch-interactive-test.sh -> 49 PASS lines, INTERACTIVE TEST PASSED
+./scripts/virsh-arch-bootloader-test.sh  -> 44 PASS lines, BOOTLOADER TEST PASSED
+\end{lstlisting}
+Host test totals now: runix 35, control 6, subreaper 4, supervisor 21,
+runix-core 79, real\_units 10, runixctl 5. The interactive VM test includes:
+\texttt{runtime dir ok (/run/user 755, /run/user/1000 700)},
+\texttt{sudo ok}, \texttt{/dev/uinput ok},
+\texttt{dynamic unit start/status ok}, \texttt{boot sync ok},
+\texttt{journal dir ok} (2755 root:systemd-journal),
+\texttt{bash completion ok}, DHCP on eth0, pacman and Docker hello-world.
 
 \section{Remaining gaps}
 \begin{itemize}[nosep]

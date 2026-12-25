@@ -262,6 +262,14 @@ fn ordering_oneshot_failure_and_missing_requires() {
     // failing unit with Restart=no stays failed and does not restart
     assert!(stderr.contains("runix: fail.service: fail-ran"), "{stderr}");
     assert!(
+        stderr.contains("runix: error: fail.service: main process exited with code 1"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("runix: error: fail.service: last output: fail-ran"),
+        "{stderr}"
+    );
+    assert!(
         stderr.contains("runix: error: fail.service: failed"),
         "{stderr}"
     );
@@ -910,6 +918,47 @@ fn log_level_warn_suppresses_info_and_service_output() {
     assert!(!stderr.contains("loaded 1 unit(s)"), "{stderr}");
     assert!(!stderr.contains("started chatty.service"), "{stderr}");
     assert!(!stderr.contains("chatty-output"), "{stderr}");
+}
+
+#[test]
+fn services_run_with_default_umask_0022() {
+    let units = TempUnits::new("umask");
+    units.write(
+        "umask.service",
+        "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'umask'\n",
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(bin);
+    cmd.args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("umask.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Give runix itself a restrictive umask; supervised services must still
+    // start with the conventional 0022.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn runix");
+    sleep(Duration::from_millis(400));
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().expect("wait runix");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(stderr.contains("runix: umask.service: 0022"), "{stderr}");
 }
 
 #[test]

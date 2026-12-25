@@ -8,14 +8,16 @@ status=0
 
 i=0
 while [ "$i" -lt 50 ]; do
-    if [ -d /run/user/1000 ] && [ "$(stat -c %a /run/user/1000 2>/dev/null)" = "700" ]; then
+    if [ -d /run/user/1000 ] && [ "$(stat -c %a /run/user 2>/dev/null)" = "755" ] \
+        && [ "$(stat -c %a /run/user/1000 2>/dev/null)" = "700" ]; then
         break
     fi
     i=$((i + 1))
     sleep 0.1
 done
-if [ -d /run/user/1000 ] && [ "$(stat -c %a /run/user/1000)" = "700" ]; then
-    echo "INTERACTIVE_TEST: runtime dir ok"
+if [ -d /run/user/1000 ] && [ "$(stat -c %a /run/user)" = "755" ] \
+    && [ "$(stat -c %a /run/user/1000)" = "700" ]; then
+    echo "INTERACTIVE_TEST: runtime dir ok (/run/user 755, /run/user/1000 700)"
 else
     echo "INTERACTIVE_TEST: runtime dir FAILED"
     ls -ld /run/user /run/user/1000 2>&1 | sed 's/^/INTERACTIVE_TEST: rundir: /'
@@ -227,19 +229,21 @@ if [ -x /usr/local/bin/runix-sync-boot ] && command -v mkfs.vfat >/dev/null 2>&1
     dd if=/dev/zero of=/tmp/runix-esp-test.img bs=1M count=128 status=none
     sync_ok=0
     if mkfs.vfat -n ARCHESP /tmp/runix-esp-test.img >/tmp/esp-sync.log 2>&1; then
-        loop_dev="$(losetup -f --show /tmp/runix-esp-test.img 2>>/tmp/esp-sync.log || true)"
-        if [ -n "$loop_dev" ]; then
-            mkdir -p /tmp/runix-esp-test-mnt
-            if mount -t vfat "$loop_dev" /tmp/runix-esp-test-mnt >>/tmp/esp-sync.log 2>&1; then
-                rm -f /tmp/runix-esp-test-mnt/vmlinuz-linux /tmp/runix-esp-test-mnt/initramfs-linux.img
-                if RUNIX_ESP_DEV="$loop_dev" /usr/local/bin/runix-sync-boot >>/tmp/esp-sync.log 2>&1 \
-                    && cmp -s /boot/vmlinuz-linux /tmp/runix-esp-test-mnt/vmlinuz-linux \
-                    && cmp -s /boot/initramfs-linux.img /tmp/runix-esp-test-mnt/initramfs-linux.img; then
-                    sync_ok=1
+        # Run the sync before mounting so the mtools path (no mount, no
+        # kernel vfat driver) is exercised when mtools is installed.
+        if RUNIX_ESP_DEV=/tmp/runix-esp-test.img /usr/local/bin/runix-sync-boot >>/tmp/esp-sync.log 2>&1; then
+            loop_dev="$(losetup -f --show /tmp/runix-esp-test.img 2>>/tmp/esp-sync.log || true)"
+            if [ -n "$loop_dev" ]; then
+                mkdir -p /tmp/runix-esp-test-mnt
+                if mount -t vfat "$loop_dev" /tmp/runix-esp-test-mnt >>/tmp/esp-sync.log 2>&1; then
+                    if cmp -s /boot/vmlinuz-linux /tmp/runix-esp-test-mnt/vmlinuz-linux \
+                        && cmp -s /boot/initramfs-linux.img /tmp/runix-esp-test-mnt/initramfs-linux.img; then
+                        sync_ok=1
+                    fi
+                    umount /tmp/runix-esp-test-mnt || true
                 fi
-                umount /tmp/runix-esp-test-mnt || true
+                losetup -d "$loop_dev" 2>/dev/null || true
             fi
-            losetup -d "$loop_dev" 2>/dev/null || true
         fi
     fi
     rm -f /tmp/runix-esp-test.img

@@ -130,7 +130,7 @@ Description=Create /run/user/${SESSION_UID} (XDG_RUNTIME_DIR) for ${SESSION_USER
 [Service]
 Type=oneshot
 Restart=no
-ExecStart=/bin/sh -c 'mkdir -p /run/user/${SESSION_UID} && chown ${SESSION_UID}:${SESSION_GID} /run/user/${SESSION_UID} && chmod 0700 /run/user/${SESSION_UID}'
+ExecStart=/bin/sh -c 'mkdir -p /run/user/${SESSION_UID} && chmod 0755 /run/user && chown ${SESSION_UID}:${SESSION_GID} /run/user/${SESSION_UID} && chmod 0700 /run/user/${SESSION_UID}'
 EOF
 
 # getty-tty1.service: set the kernel hostname from /etc/hostname if present.

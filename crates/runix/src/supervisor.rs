@@ -1043,6 +1043,19 @@ impl Supervisor {
                     }
                 }
 
+                if !successful && !self.services.get(&name).unwrap().stop_requested {
+                    // Drain pending output first so the retained lines include
+                    // whatever the process wrote just before exiting.
+                    let _ = rt.logs.drain_all(&rt.epoll);
+                    let detail = exit
+                        .map(|e| e.describe())
+                        .unwrap_or_else(|| "without exit status".to_string());
+                    log::error(format_args!("{name}: main process {detail}"));
+                    for line in rt.logs.recent_lines(&name) {
+                        log::error(format_args!("{name}: last output: {line}"));
+                    }
+                    rt.logs.clear_recent(&name);
+                }
                 {
                     let service = self.services.get_mut(&name).unwrap();
                     handle_service_exit(service, now, successful);
@@ -1127,6 +1140,7 @@ impl Supervisor {
 
         service.start_limiter.record(now);
         service.stop_requested = false;
+        rt.logs.clear_recent(name);
         service.pending_exec.clear();
         service.pre_index = 0;
         service.pre_pid = None;

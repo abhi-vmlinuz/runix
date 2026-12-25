@@ -87,7 +87,7 @@ if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
         xorg-server xorg-xinit xf86-video-vesa xf86-input-libinput \
         xfce4-session xfwm4 xfce4-panel xfce4-settings xfce4-terminal \
         xfdesktop thunar polkit polkit-gnome dbus kexec-tools dhcpcd docker \
-        bash-completion linux-firmware
+        bash-completion linux-firmware mtools
 ' >"$WORK_DIR/pacman.log" 2>&1; then
     echo "error: pacman failed; log follows:" >&2
     tail -40 "$WORK_DIR/pacman.log" >&2
