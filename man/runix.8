@@ -158,6 +158,16 @@ of exiting (exiting PID 1 would panic the kernel).
 .TP
 .B 2
 Command line usage error.
+.SH ENVIRONMENT
+.TP
+.B RUNIX_LOG_TICKS
+When set (for example
+.BR RUNIX_LOG_TICKS=1 ),
+.B runix
+logs one
+.B timer tick N
+line per timerfd expiration.
+This is intended for event-loop tests and debugging only; by default ticks are not logged (avoiding console spam on long-running PID 1).
 .SH FILES
 .TP
 .I /etc/runix/system

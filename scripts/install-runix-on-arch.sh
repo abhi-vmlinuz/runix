@@ -330,7 +330,7 @@ if [ -z "$INITRD_NAME" ]; then
 fi
 
 EXTRA_CMDLINE="${RUNIX_EXTRA_CMDLINE:-}"
-OPTIONS="root=UUID=$ROOT_UUID rw ${ROOTFLAGS:+$ROOTFLAGS }init=/sbin/runix console=tty0${EXTRA_CMDLINE:+ $EXTRA_CMDLINE}"
+OPTIONS="root=UUID=$ROOT_UUID rw ${ROOTFLAGS:+$ROOTFLAGS }init=/sbin/runix console=tty0 quiet loglevel=3${EXTRA_CMDLINE:+ $EXTRA_CMDLINE}"
 
 # The kernel/initrd may live on a separate /boot filesystem (for example the
 # ESP mounted at /boot with systemd-boot). GRUB must search that filesystem
@@ -392,7 +392,7 @@ options $OPTIONS
 EOF
 if [ ! -f "$ESP_DIR/loader/loader.conf" ]; then
     cat > "$ESP_DIR/loader/loader.conf" <<'EOF'
-timeout 4
+timeout 2
 EOF
 fi
 echo "systemd-boot entry written: ${SD_ENTRY#"$TARGET"}"

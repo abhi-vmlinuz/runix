@@ -239,3 +239,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Keeping `.github/workflows/ci.yml` active.
 - Because: GitHub Actions fails on the user's account due to GitHub billing issues; the workflow was causing failing checks despite the code being green.
 - Revisit if: GitHub Actions becomes available; the same commands can be restored from `scripts/ci.sh`.
+
+## D-035: Timer tick logging is opt-in (RUNIX_LOG_TICKS=1); generated boot entries use timeout 2 and quiet loglevel=3
+- Date: 2026-12-25
+- Chose: In `crates/runix/src/event_loop.rs`, only log `timer tick N` when `RUNIX_LOG_TICKS` is set. Keep normal info/warn/error logs always on. Set generated systemd-boot timeout to 2s (was 4s) and add `quiet loglevel=3` to generated entry options in `scripts/write-arch-image-to-partitions.sh` and `scripts/install-runix-on-arch.sh`; documented `RUNIX_LOG_TICKS` in `man/runix.8`.
+- Over: Logging every tick unconditionally (spams the real console every second and overwrites the getty prompt) or silencing runix entirely.
+- Because: The periodic tick line made the interactive Arch VM unusable on tty1; normal startup/warning logs remain visible. `quiet loglevel=3` suppresses only kernel printk; runix writes directly to /dev/console and still prints its own logs.
+- Verification: `scripts/ci.sh` passes (153 Rust tests); Tier 2 VM still 21/21 with `RUNIX_LOG_TICKS=1`; rebuilt interactive image + UEFI systemd-boot disk test passed; normal boot serial log has 0 `timer tick` lines and the timed boot reached getty in ~11s (`virsh create` -> first runix line 10.85s, event loop 10.91s, getty 11.02s), dominated by OVMF/systemd-boot/Arch initramfs.

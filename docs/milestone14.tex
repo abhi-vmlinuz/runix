@@ -314,6 +314,35 @@ ESP contains \texttt{EFI/BOOT/BOOTX64.EFI}, \texttt{loader/loader.conf},
 \texttt{resize2fs} grew the ext4 filesystem from 1310720 to 1572864 4K blocks.
 Writing to real block devices was not performed from this session.
 
+\section{Console Noise and Boot Time}
+\subsection{Timer tick spam fix}
+The event loop previously logged \texttt{runix: timer tick N} on every timerfd
+expiration (default every 1000\,ms, forever), which overwrote the tty1 login
+prompt on a real console. It is now opt-in via \texttt{RUNIX\_LOG\_TICKS=1}
+(\texttt{crates/runix/src/event\_loop.rs}); normal runix startup, warnings and
+errors are still printed. The man page documents the variable in an
+\texttt{ENVIRONMENT} section. Tier~2 tests pass \texttt{RUNIX\_LOG\_TICKS=1}
+on the kernel command line and still see \texttt{timer tick 1} (21/21 PASS).
+\subsection{Boot timing}
+The earlier ``1.5\,s'' figure was kernel time to \texttt{Run /init as init
+process} in the 1.4\,MB busybox initramfs direct-boot test, not a full cold boot.
+A timed OVMF UEFI disk boot with systemd-boot measured:
+\begin{lstlisting}[caption={Measured disk boot to getty}]
+timer tick lines in normal boot serial: 0
+virsh create -> first runix line: 10.85s
+virsh create -> entering event loop: 10.91s
+virsh create -> getty started: 11.02s
+timer tick lines in timed boot: 0
+\end{lstlisting}
+The time is dominated by OVMF firmware, systemd-boot menu timeout (now 2\,s),
+the 53\,MiB Arch mkinitcpio initramfs (which runs systemd in early userspace
+before \texttt{switch\_root}), and starting 18 services (Docker/containerd, udev,
+elogind, polkit, journald, dbus-broker, sshd, getty). \texttt{runix} itself took
+about 0.1\,s from its first log line to spawning the services. The generated
+entries now use \texttt{timeout 2} and \texttt{quiet loglevel=3} (kernel printk
+only; runix logs still go to the console). Lowering the timeout to 0/1, not
+auto-starting Docker, or building a lean initramfs are the main ways to make
+this faster.
 \section{Remaining Gaps}
 \begin{itemize}[nosep]
   \item The GRUB entry is generated and printed but the automated disk-boot

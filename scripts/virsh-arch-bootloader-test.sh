@@ -76,7 +76,7 @@ mcopy -i "$esp_img" "$ROOTFS_DIR/boot/loader/entries/runix-arch.conf" ::/loader/
 sed 's|^options \(.*\)$|options \1 runix.boot_test=1|' \
     "$ROOTFS_DIR/boot/loader/entries/runix-arch.conf" > "$WORK_DIR/runix-arch-test.conf"
 mcopy -i "$esp_img" "$WORK_DIR/runix-arch-test.conf" ::/loader/entries/runix-arch-test.conf
-printf 'default runix-arch-test.conf\ntimeout 1\n' > "$WORK_DIR/loader-test.conf"
+printf 'default runix-arch-test.conf\ntimeout 2\n' > "$WORK_DIR/loader-test.conf"
 mcopy -i "$esp_img" "$WORK_DIR/loader-test.conf" ::/loader/loader.conf
 
 # Root filesystem image (fakeroot preserves ownership; ext4 for the Arch initramfs).
@@ -227,7 +227,7 @@ fi
 echo "== BOOTLOADER TEST (runix.boot_test=1) PASSED"
 
 echo "== [5/5] second UEFI boot with generated normal entry runix-arch.conf + login screenshot"
-printf 'default runix-arch.conf\ntimeout 1\n' > "$WORK_DIR/loader-normal.conf"
+printf 'default runix-arch.conf\ntimeout 2\n' > "$WORK_DIR/loader-normal.conf"
 mcopy -o -i "$esp_img" "$WORK_DIR/loader-normal.conf" ::/loader/loader.conf
 
 # Rebuild a copy of the disk with the updated ESP (same root partition).

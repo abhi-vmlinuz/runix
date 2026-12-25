@@ -130,18 +130,18 @@ mcopy -i "$ESP_DEV" "$SYSTEMD_BOOT_EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$ESP_DEV" "$KERNEL_IMAGE" ::/vmlinuz-linux
 mcopy -i "$ESP_DEV" "$INITRD_IMAGE" ::/initramfs-linux.img
 
-printf 'default runix-arch.conf\ntimeout 4\n' > "$TMP_DIR/loader.conf"
+printf 'default runix-arch.conf\ntimeout 2\n' > "$TMP_DIR/loader.conf"
 cat > "$TMP_DIR/runix-arch.conf" <<EOF
 title   runix on Arch Linux
 linux   /vmlinuz-linux
 initrd  /initramfs-linux.img
-options root=UUID=$ROOT_UUID rw init=/sbin/runix console=ttyS0 console=tty0 net.ifnames=0
+options root=UUID=$ROOT_UUID rw init=/sbin/runix console=ttyS0 console=tty0 quiet loglevel=3 net.ifnames=0
 EOF
 cat > "$TMP_DIR/arch-stock.conf" <<EOF
 title   Arch Linux (systemd)
 linux   /vmlinuz-linux
 initrd  /initramfs-linux.img
-options root=UUID=$ROOT_UUID rw console=ttyS0 console=tty0 net.ifnames=0
+options root=UUID=$ROOT_UUID rw console=ttyS0 console=tty0 quiet loglevel=3 net.ifnames=0
 EOF
 mcopy -i "$ESP_DEV" "$TMP_DIR/loader.conf" ::/loader/loader.conf
 mcopy -i "$ESP_DEV" "$TMP_DIR/runix-arch.conf" ::/loader/entries/runix-arch.conf

@@ -23,7 +23,8 @@ Host disk state (for next step): Fedora on nvme0n1 with GRUB; `nvme0n1p4` is btr
 - Half-finished (files touched, what's missing): none.
 
 ## Next up
-1. Real 50GB partition test (no-USB path available: `sudo scripts/write-arch-image-to-partitions.sh /dev/nvme0n1p6 /dev/nvme0n1p5`): shrink `nvme0n1p4` btrfs (Void) by e.g. 50G, create new partition, install Arch via archinstall, mount and run `sudo scripts/install-runix-on-arch.sh /mnt`; reboot via Fedora GRUB runix entry.
+1. Apply the updated runix binary/image to the real Arch partition (the user already booted it once; timer tick spam is fixed in the new interactive image) and verify interactive login/Docker/DMS.
+2. Real 50GB partition test (no-USB path available: `sudo scripts/write-arch-image-to-partitions.sh /dev/nvme0n1p6 /dev/nvme0n1p5`): shrink `nvme0n1p4` btrfs (Void) by e.g. 50G, create new partition, install Arch via archinstall, mount and run `sudo scripts/install-runix-on-arch.sh /mnt`; reboot via Fedora GRUB runix entry.
 2. Verify GRUB boot entry path on real hardware and unprivileged desktop login (I-052), niri+DMS (I-053/I-057), and 50GB storage tests.
 3. Merge PR #3 when user approves.
 

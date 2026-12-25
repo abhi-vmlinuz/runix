@@ -339,6 +339,9 @@ fn run_loop(
 
     let mut events = Vec::with_capacity(MAX_EVENTS);
     let mut ticks: u64 = 0;
+    // Tick logging is opt-in (RUNIX_LOG_TICKS=1) so a long-running PID 1 does
+    // not spam the console every second and overwrite the login prompt.
+    let log_ticks = std::env::var_os("RUNIX_LOG_TICKS").is_some();
     let action;
 
     'outer: loop {
@@ -419,7 +422,9 @@ fn run_loop(
                 TOKEN_TIMER => {
                     let expirations = drain_timerfd(&timerfd)?;
                     ticks += expirations;
-                    log::info(format_args!("timer tick {ticks}"));
+                    if log_ticks {
+                        log::info(format_args!("timer tick {ticks}"));
+                    }
                     let now = Instant::now();
                     rt.logs.flush_drop_notices(now);
                     if let Some(sup) = supervisor.as_mut() {

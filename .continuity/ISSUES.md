@@ -89,6 +89,8 @@ Conventions:
 
 - [ ] **I-061 (2026-12-25)**: Bare-metal 50GB partition validation has not been performed yet; images tested only in KVM. The Fedora host disk has `nvme0n1p4` (btrfs Void, 26% used, 133.4G free) which can be shrunk to create an Arch partition. Evidence: user `lsblk` output. Fix idea: follow docs/milestone14.tex section on btrfs shrink + archinstall + installer.
 
+- [ ] **I-062 (2026-12-25)**: Full disk boot to getty in the nested OVMF/systemd-boot Arch VM measured ~11s (first runix line at 10.85s; event loop at 10.91s; getty at 11.02s) versus the ~1.5s kernel-to-initramfs figure. Dominated by OVMF firmware, systemd-boot timeout (now 2s), Arch's 53MB mkinitcpio initramfs, and 18 services incl. Docker. Possible optimizations: loader timeout 0/1, disable docker/containerd/sshd autostart, custom lean initramfs.
+
 ## Fixed
 
 - [x] **I-013 (fixed 2026-12-25 in 99dfc63)**: Services inherited the runix process environment instead of a clean one. Evidence: M3 review; `ChildTable::spawn` used `cmd.envs(...)` without `env_clear()`. Fixed with `env_clear()` + `DEFAULT_SERVICE_PATH` + unit env.

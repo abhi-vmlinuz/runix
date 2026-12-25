@@ -19,6 +19,7 @@ fn subreaper_adopts_orphans_and_shuts_down_cleanly() {
             "-c",
             "( sleep 0.3; exit 42 ) & exit 0",
         ])
+        .env("RUNIX_LOG_TICKS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
