@@ -21,7 +21,7 @@ Conventions:
 
 - [x] **I-005 (fixed 2026-12-25 in 80a1098)**: No graphical stack (X11/Wayland/WM) validated yet under runix. Evidence: Void rootfs test only runs daemons; no DRM/graphics packages installed. Fixed by adding DRM modules, seatd, niri (virgl, in-guest grim capture) and sway (pixman, virsh screenshot) to the Void rootfs VM; see docs/milestone6.tex.
 
-- [ ] **I-006 (2026-12-25)**: `Type=notify` readiness has no timeout. A unit that never sends `READY=1` stays `Starting` forever (no `TimeoutStartSec=`). Evidence: `crates/runix/src/supervisor.rs` (`start_service` leaves `ServiceState::Starting`; `on_notify` only moves to `Running`). Fix idea: add a `TimeoutStartSec=` default (e.g. 90s) with a timerfd deadline and mark the service failed on expiry.
+- [x] **I-006 (fixed 2026-12-25 in 337563e)**: `Type=notify` readiness has no timeout. Fixed: `[Service] TimeoutStartSec=` parsed (default 90s) and enforced by `Supervisor::check_timers`; `TimeoutStopSec=` overrides `--stop-grace-ms`; expiry kills the unit and applies failure/restart policy.
 
 - [ ] **I-007 (2026-12-25)**: `MAINPID=` in a notify datagram is ignored with a warning if it differs from the spawned pid (`Supervisor::on_notify`). Some notify services fork after sending readiness. Fix idea: reconcile pid tracking with `ChildTable` labels when a different MAINPID is reported.
 
@@ -29,7 +29,7 @@ Conventions:
 
 - [ ] **I-009 (2026-12-25)**: `SystemCallFilter`, `ProtectSystem`, `CapabilityBoundingSet` and other systemd hardening directives are parsed only as warnings, not enforced. Evidence: `chronyd.service` produces >20 `ignored directive [Service] ...` warnings in Tier 3 boot. Fix idea: implement resource/capability restrictions incrementally (`User=`/`Group=` already supported).
 
-- [ ] **I-010 (2026-12-25)**: `ExecStartPre=`/`ExecStop=` timeouts: ExecStartPre is fixed at 10s (`HOOK_TIMEOUT`) and ExecStop uses the stop grace (default 2s); there is no user-configurable `TimeoutStartSec=`/`TimeoutStopSec=`. Evidence: `crates/runix/src/supervisor.rs` constants and `run_hook` call sites.
+- [x] **I-010 (fixed 2026-12-25 in 337563e)**: `ExecStartPre=`/`ExecStop=` timeouts: now governed by `TimeoutStartSec=`/`TimeoutStopSec=` (with async hook state machine and `stop_all_blocking` at shutdown).
 
 - [ ] **I-011 (2026-12-25)**: Nginx in the Tier 3 rootfs is verified by HTTP marker and `runixctl status`, but graceful reload (`ExecReload=`) and restart (`runixctl restart nginx.service`) are not exercised in the VM. Evidence: `scripts/rootfs-boot-test.sh` never calls `restart` or `ExecReload`.
 
@@ -40,6 +40,8 @@ Conventions:
 - [ ] **I-025 (2026-12-25)**: `scripts/runix-niri-capture.sh` waits a fixed `sleep 4` and hardcodes `WAYLAND_DISPLAY=wayland-1` and `XDG_RUNTIME_DIR=/run/user/0`; a slower niri startup or a different socket name would break the niri WM test. Evidence: `scripts/runix-niri-capture.sh` lines with `WAYLAND_DISPLAY=wayland-1` and `sleep 4`; `units/niri.service` sets `NIRI_LOG=info`. Fix idea: read `WAYLAND_DISPLAY` from niri's environment/IPC or retry grim until success.
 
 - [ ] **I-026 (2026-12-25)**: QEMU `virsh screenshot` returns `no surface` for `virtio-vga-gl` GL scanout; the niri test works around it by running `grim` in the guest and base64-encoding the PNG through the captured log. This is a QEMU/GL limitation, not a runix bug, but it means the niri image cannot be inspected via `virsh screenshot` directly. Evidence: `virsh screenshot wm-debug ... -> internal error: unable to execute QEMU command 'screendump': no surface`; `scripts/virsh-wm-test.sh` niri branch decodes base64 lines.
+
+- [ ] **I-032 (2026-12-25)**: PID 1 parks forever on a fatal startup error (`exit_or_park_in_pid1`) instead of attempting a controlled emergency reboot/poweroff; the VM would hang instead of rebooting. Evidence: `crates/runix/src/main.rs::exit_or_park_in_pid1`. Fix idea: on PID 1 fatal error, try `sync()` + `reboot(Restart|PowerOff)` before parking.
 
 ## Fixed
 
@@ -64,3 +66,12 @@ Conventions:
 - [x] **I-022 (fixed 2026-12-25 in 99dfc63)**: `[ -s cgroup.procs ]` was always false (cgroupfs `st_size = 0`) in `scripts/boot-test.sh`. Fixed by reading content with `cat` and checking `[ -n "$CGROUP_PIDS" ]`.
 
 - [x] **I-023 (fixed 2026-12-25 in 99dfc63)**: Fatal-error paths (`dependency cycle`, `unknown unit`) leaked empty `runix-<pid>` cgroup dirs. Fixed by loading units before cgroup detection and cleanup on supervisor creation failure, plus EBUSY retry on cgroup removal.
+
+- [x] **I-027 (fixed 2026-12-25 in 337563e)**: PID 1 error paths returned `ExitCode::from(1)` from `main`, causing kernel panic "Attempted to kill init". Fixed by `exit_or_park_in_pid1` (log + park forever in PID 1).
+
+- [x] **I-028 (fixed 2026-12-25 in 337563e)**: Blocking control socket handler (`handle_connection` with 5s socket timeouts) could stall the single-threaded event loop when a client connected and sent nothing. Fixed with non-blocking `ControlConnections` in epoll (tokens from 10_000_000, 5s deadline, 4096-byte limit, EPOLLOUT for partial writes).
+
+- [x] **I-029 (fixed 2026-12-25 in 337563e)**: `ExecStartPre=`/`ExecStop=` blocked the event loop while running (up to 10s). Fixed with asynchronous hook state (`pre_pid`, `stop_exec_pid`, stop phases `ExecStop -> Terminate -> Kill`) and captured hook logs through the unit prefix.
+
+- [x] **I-030 (fixed 2026-12-25 in 337563e)**: Units started in graph order without waiting for `After=` predecessors to finish activating or propagating `Requires=` failures. Fixed with `pending_starts`, `predecessors`, `activation_blocks`, and `advance_starts`; tests `dependency_activation_waits_for_predecessors_and_propagates_requires_failure`, `async_pre_hook_does_not_block_other_services`, `start_timeout_kills_notify_service_that_never_signals_ready`, `timeout_stop_sec_overrides_cli_grace`, and `stalled_and_oversized_control_clients_do_not_block_other_requests` were added.
+
