@@ -1,0 +1,669 @@
+//! Milestone 3 integration tests: run the real `runix` binary in subreaper
+//! mode with temporary unit directories and verify supervision behavior:
+//! cgroup placement, log capture, signal shutdown, restart backoff, start
+//! limit, ordering, oneshot handling, missing requirements and cycle errors.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::sleep;
+use std::time::Duration;
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+struct TempUnits {
+    dir: PathBuf,
+}
+
+impl TempUnits {
+    fn new(label: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "runix-supervisor-test-{}-{}-{n}",
+            std::process::id(),
+            label
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        fs::write(self.dir.join(name), content).unwrap();
+    }
+}
+
+impl Drop for TempUnits {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct RunResult {
+    status: std::process::ExitStatus,
+    stderr: String,
+}
+
+fn run_runix(dir: &Path, args: &[&str], run_for: Duration) -> RunResult {
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut cmd = Command::new(bin);
+    cmd.args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn runix");
+    let pid = child.id() as i32;
+    sleep(run_for);
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let status = child.wait().expect("wait runix");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr pipe")
+        .read_to_string(&mut stderr)
+        .expect("read stderr");
+    RunResult { status, stderr }
+}
+
+/// True if the calling process has a writable delegated cgroup v2 directory.
+fn host_cgroup_available() -> bool {
+    let Ok(cgroups) = fs::read_to_string("/proc/self/cgroup") else {
+        return false;
+    };
+    let Some(rel) = cgroups.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return false;
+    };
+    let Ok(mounts) = fs::read_to_string("/proc/self/mounts") else {
+        return false;
+    };
+    let Some(mount) = mounts.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let _ = fields.next()?;
+        let target = fields.next()?;
+        let fstype = fields.next()?;
+        (fstype == "cgroup2").then(|| PathBuf::from(target))
+    }) else {
+        return false;
+    };
+    let mut dir = mount;
+    for part in rel
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+    {
+        dir.push(part);
+    }
+    let probe = dir.join(format!("runix-probe-{}", std::process::id()));
+    match fs::create_dir(&probe) {
+        Ok(()) => {
+            let _ = fs::remove_dir(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[test]
+fn starts_unit_in_cgroup_captures_logs_and_stops_on_sigterm() {
+    let units = TempUnits::new("cgroup");
+    units.write(
+        "demo.service",
+        r#"
+[Unit]
+Description=Demo service
+
+[Service]
+Type=simple
+Restart=no
+ExecStart=/bin/sh -c 'echo "DEMO_CGROUP=$(cat /proc/self/cgroup)"; echo "hello from demo"; trap "" TERM; while true; do sleep 0.2; done'
+"#,
+    );
+    let result = run_runix(&units.dir, &["demo.service"], Duration::from_millis(700));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    assert!(stderr.contains("mode Subreaper"), "{stderr}");
+    assert!(stderr.contains("loaded 1 unit(s)"), "{stderr}");
+    assert!(stderr.contains("started demo.service (pid "), "{stderr}");
+    assert!(
+        stderr.contains("runix: demo.service: DEMO_CGROUP=0::"),
+        "service cgroup line missing:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("runix: demo.service: hello from demo"),
+        "service log line missing:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("stopping demo.service: sending SIGTERM"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("sent cgroup.kill to demo.service"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("subreaper mode: exiting cleanly"),
+        "{stderr}"
+    );
+
+    if host_cgroup_available() && stderr.contains("cgroups active: ") {
+        let base = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("runix: cgroups active: "))
+            .unwrap();
+        assert!(base.contains("/runix-"), "unexpected base: {base}");
+        let unit_cgroup = format!("{base}/demo.service");
+        let rel_cgroup = unit_cgroup
+            .strip_prefix("/sys/fs/cgroup")
+            .unwrap_or(&unit_cgroup);
+        assert!(
+            stderr.contains(&format!("DEMO_CGROUP=0::{rel_cgroup}")),
+            "service was not placed in {rel_cgroup}:\n{stderr}"
+        );
+        assert!(
+            !Path::new(&unit_cgroup).exists(),
+            "unit cgroup should be removed after shutdown: {unit_cgroup}"
+        );
+    } else if host_cgroup_available() {
+        panic!("host cgroup is writable but runix did not activate cgroups:\n{stderr}");
+    }
+}
+
+#[test]
+fn restart_backoff_and_start_limit() {
+    let units = TempUnits::new("restart");
+    units.write(
+        "crash.service",
+        r#"
+[Unit]
+Description=Always crashing service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=50ms
+ExecStart=/bin/sh -c 'exit 1'
+"#,
+    );
+    let result = run_runix(&units.dir, &["crash.service"], Duration::from_millis(2500));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    for (attempt, delay) in [(1, 50), (2, 100), (3, 200), (4, 400), (5, 800)] {
+        let expected =
+            format!("scheduling restart of crash.service in {delay}ms (attempt {attempt})");
+        assert!(
+            stderr.contains(&expected),
+            "missing '{expected}':\n{stderr}"
+        );
+    }
+    assert!(
+        stderr.contains("start limit reached for crash.service: 5 starts within 10s; giving up"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("started crash.service (pid ").count(),
+        5,
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("(crash.service) exited with code 1").count(),
+        5,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn ordering_oneshot_failure_and_missing_requires() {
+    let units = TempUnits::new("order");
+    units.write(
+        "b.service",
+        "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo b-ran'\n",
+    );
+    units.write(
+        "a.service",
+        "[Unit]\nAfter=b.service\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo a-ran'\n",
+    );
+    units.write(
+        "fail.service",
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'echo fail-ran; exit 1'\n",
+    );
+    units.write(
+        "broken.service",
+        "[Unit]\nRequires=missing.service\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo broken-ran'\n",
+    );
+
+    let result = run_runix(&units.dir, &[], Duration::from_millis(500));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    assert!(stderr.contains("loaded 4 unit(s)"), "{stderr}");
+
+    let pos_b = stderr.find("started b.service (pid ").expect("b started");
+    let pos_a = stderr.find("started a.service (pid ").expect("a started");
+    assert!(
+        pos_b < pos_a,
+        "b.service must start before a.service:\n{stderr}"
+    );
+
+    assert!(stderr.contains("runix: b.service: b-ran"), "{stderr}");
+    assert!(stderr.contains("runix: a.service: a-ran"), "{stderr}");
+    // oneshot exits 0 -> stopped, no restart
+    assert!(stderr.contains("runix: a.service: stopped"), "{stderr}");
+    assert!(
+        !stderr.contains("scheduling restart of a.service"),
+        "{stderr}"
+    );
+
+    // failing unit with Restart=no stays failed and does not restart
+    assert!(stderr.contains("runix: fail.service: fail-ran"), "{stderr}");
+    assert!(
+        stderr.contains("runix: error: fail.service: failed"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("scheduling restart of fail.service"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("started fail.service (pid ").count(),
+        1,
+        "{stderr}"
+    );
+
+    // missing Requires= prevents start
+    assert!(
+        stderr.contains("not starting broken.service: missing required unit(s) missing.service"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("broken-ran"), "{stderr}");
+    assert!(!stderr.contains("started broken.service"), "{stderr}");
+}
+
+#[test]
+fn working_directory_environment_pre_and_stop_commands() {
+    let units = TempUnits::new("hooks");
+    units.write(
+        "pre.service",
+        r#"
+[Unit]
+Description=ExecStartPre / ExecStop / env / cwd
+[Service]
+Type=notify
+Restart=no
+WorkingDirectory=/tmp
+Environment=GREETING=hello
+ExecStartPre=/bin/sh -c 'echo pre-ran >&2'
+ExecStart=/bin/sh -c 'echo "main-ran pwd=$(pwd) greeting=$GREETING"; exec sleep 30'
+ExecStop=/bin/sh -c 'echo stop-ran >&2'
+"#,
+    );
+    units.write(
+        "badpre.service",
+        r#"
+[Service]
+Type=simple
+Restart=no
+ExecStartPre=/bin/sh -c 'echo pre-failing >&2; exit 1'
+ExecStart=/bin/sh -c 'echo main-should-not-run'
+"#,
+    );
+    let result = run_runix(&units.dir, &[], Duration::from_millis(600));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    // ExecStartPre/ExecStop output inherits the console (stderr in this test).
+    assert!(stderr.contains("runix: pre.service: pre-ran"), "{stderr}");
+    assert!(
+        stderr.contains("runix: pre.service: main-ran pwd=/tmp greeting=hello"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("runix: pre.service: stop-ran"), "{stderr}");
+    // Type=notify waits for READY=1 on NOTIFY_SOCKET
+    assert!(
+        stderr.contains("pre.service: waiting for READY=1 on NOTIFY_SOCKET"),
+        "{stderr}"
+    );
+    // order: pre -> main -> stop
+    let pre = stderr.find("runix: pre.service: pre-ran").unwrap();
+    let main = stderr.find("runix: pre.service: main-ran").unwrap();
+    let stop = stderr.find("runix: pre.service: stop-ran").unwrap();
+    assert!(pre < main && main < stop, "{stderr}");
+
+    // ExecStartPre failure prevents ExecStart and marks the unit failed
+    assert!(stderr.contains("pre-failing"), "{stderr}");
+    assert!(
+        stderr.contains("runix: error: badpre.service: ExecStartPre failed"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("main-should-not-run"), "{stderr}");
+    assert!(!stderr.contains("started badpre.service"), "{stderr}");
+}
+
+#[test]
+fn forking_parent_exit_keeps_service_running_in_cgroup() {
+    let units = TempUnits::new("forking");
+    units.write(
+        "forks.service",
+        r#"
+[Unit]
+Description=Forking service
+[Service]
+Type=forking
+Restart=no
+ExecStart=/bin/sh -c '(sleep 30) & echo parent-done; exit 0'
+"#,
+    );
+    let result = run_runix(&units.dir, &["forks.service"], Duration::from_millis(600));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("runix: forks.service: parent-done"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "forks.service: forking parent exited 0; service stays running (cgroup managed, no PIDFile)"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("scheduling restart of forks.service"),
+        "{stderr}"
+    );
+    // The background sleep is still alive at shutdown and must be stopped
+    // (killed via cgroup/SIGTERM) so runix exits promptly.
+    assert!(
+        stderr.contains("stopping forks.service: sending SIGTERM")
+            || stderr.contains("sent cgroup.kill to forks.service"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("subreaper mode: exiting cleanly"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn oneshot_runs_all_execstart_lines_in_order() {
+    let units = TempUnits::new("oneshot-multi");
+    units.write(
+        "multi.service",
+        r#"
+[Unit]
+Description=Multi ExecStart oneshot
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/bin/sh -c 'echo part1'
+ExecStart=/bin/sh -c 'echo part2'
+ExecStart=/bin/sh -c 'echo part3'
+"#,
+    );
+    let result = run_runix(&units.dir, &["multi.service"], Duration::from_millis(500));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    let p1 = stderr
+        .find("runix: multi.service: part1")
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let p2 = stderr
+        .find("runix: multi.service: part2")
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let p3 = stderr
+        .find("runix: multi.service: part3")
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(p1 < p2 && p2 < p3, "{stderr}");
+    assert_eq!(
+        stderr.matches("started multi.service (pid ").count(),
+        3,
+        "{stderr}"
+    );
+    assert!(stderr.contains("runix: multi.service: stopped"), "{stderr}");
+    assert!(
+        !stderr.contains("scheduling restart of multi.service"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn service_environment_is_clean_and_unit_env_applies() {
+    let units = TempUnits::new("env");
+    units.write(
+        "env.service",
+        r#"
+[Service]
+Type=oneshot
+Restart=no
+Environment=CUSTOM=hello
+ExecStart=/bin/sh -c 'echo "leak=$$RUNIX_LEAK_TEST custom=$$CUSTOM path=$$PATH"'
+"#,
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("env.service")
+        .env("RUNIX_LEAK_TEST", "should-not-leak")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    let pid = child.id() as i32;
+    sleep(Duration::from_millis(400));
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains(
+            "runix: env.service: leak= custom=hello path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        ),
+        "unexpected env:\n{stderr}"
+    );
+    assert!(!stderr.contains("should-not-leak"), "{stderr}");
+}
+
+#[test]
+fn user_and_group_directives_accept_current_identity() {
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let units = TempUnits::new("identity");
+    units.write(
+        "ident.service",
+        &format!(
+            "[Service]\nType=oneshot\nRestart=no\nUser={uid}\nGroup={gid}\nExecStart=/bin/sh -c 'echo identity-ok'\n"
+        ),
+    );
+    let result = run_runix(&units.dir, &["ident.service"], Duration::from_millis(400));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("runix: ident.service: identity-ok"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("started ident.service (pid "), "{stderr}");
+}
+
+#[test]
+fn dropin_overrides_supervised_unit() {
+    let units = TempUnits::new("dropin");
+    units.write(
+        "one.service",
+        "[Service]\nType=oneshot\nRestart=no\nEnvironment=SOURCE=base\nExecStart=/bin/sh -c 'echo source=$$SOURCE'\n",
+    );
+    let dropin_dir = units.dir.join("one.service.d");
+    fs::create_dir_all(&dropin_dir).unwrap();
+    fs::write(
+        dropin_dir.join("10-override.conf"),
+        "[Service]\nEnvironment=SOURCE=dropin\nExecStart=\nExecStart=/bin/sh -c 'echo source=$$SOURCE from-dropin'\n",
+    )
+    .unwrap();
+    let result = run_runix(&units.dir, &["one.service"], Duration::from_millis(400));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("runix: one.service: source=dropin from-dropin"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("source=base"), "{stderr}");
+}
+
+#[test]
+fn start_limit_is_configurable_per_unit() {
+    let units = TempUnits::new("limit");
+    units.write(
+        "limited.service",
+        r#"
+[Unit]
+StartLimitBurst=2
+StartLimitIntervalSec=10s
+[Service]
+Type=simple
+Restart=always
+RestartSec=10ms
+ExecStart=/bin/sh -c 'exit 1'
+"#,
+    );
+    let result = run_runix(&units.dir, &["limited.service"], Duration::from_millis(500));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("scheduling restart of limited.service in 10ms (attempt 1)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("start limit reached for limited.service: 2 starts within 10s; giving up"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("started limited.service (pid ").count(),
+        2,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn forking_pidfile_is_read_and_tracked() {
+    let units = TempUnits::new("forkpid");
+    let pidfile = units.dir.join("forks.pid");
+    units.write(
+        "forks.service",
+        &format!(
+            "[Service]\nType=forking\nRestart=no\nPIDFile={}\nExecStart=/bin/sh -c 'sleep 30 & echo $! > {}; exit 0'\n",
+            pidfile.display(),
+            pidfile.display()
+        ),
+    );
+    let result = run_runix(&units.dir, &["forks.service"], Duration::from_millis(700));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("forks.service: forking parent exited 0; main pid from PIDFile"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("stopping forks.service: sending SIGTERM to 1 process(es)"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("scheduling restart of forks.service"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn forking_cgroup_empty_is_detected() {
+    let units = TempUnits::new("forkempty");
+    units.write(
+        "forks2.service",
+        r#"
+[Service]
+Type=forking
+Restart=no
+ExecStart=/bin/sh -c 'sleep 0.3 & exit 0'
+"#,
+    );
+    let result = run_runix(&units.dir, &["forks2.service"], Duration::from_millis(900));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains(
+            "forking parent exited 0; service stays running (cgroup managed, no PIDFile)"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("forks2.service: cgroup is empty; forking service exited"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("forks2.service: state stopping -> stopped"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("stopping forks2.service: sending SIGTERM"),
+        "service should have exited before shutdown:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("scheduling restart of forks2.service"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn dependency_cycle_is_fatal() {
+    let units = TempUnits::new("cycle");
+    units.write(
+        "a.service",
+        "[Unit]\nAfter=b.service\n[Service]\nType=oneshot\nExecStart=/bin/true\n",
+    );
+    units.write(
+        "b.service",
+        "[Unit]\nAfter=a.service\n[Service]\nType=oneshot\nExecStart=/bin/true\n",
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let out = Command::new(bin)
+        .args(["--tick-ms", "50", "--unit-dir"])
+        .arg(&units.dir)
+        .output()
+        .expect("spawn runix");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("dependency cycle: "), "{stderr}");
+    assert!(
+        stderr.contains("a.service") && stderr.contains("b.service"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn unknown_unit_name_is_fatal() {
+    let units = TempUnits::new("missing");
+    units.write(
+        "a.service",
+        "[Service]\nType=oneshot\nExecStart=/bin/true\n",
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let out = Command::new(bin)
+        .args(["--tick-ms", "50", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("nope.service")
+        .output()
+        .expect("spawn runix");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nope.service"), "{stderr}");
+    assert!(stderr.contains("unit not found"), "{stderr}");
+}

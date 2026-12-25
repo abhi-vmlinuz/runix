@@ -1,0 +1,1096 @@
+% ============================================================
+% runix Milestone 1 study notes
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+% --- Packages ---
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+% --- Code listing style ---
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+% --- Extra listing languages not shipped with every TeX Live ---
+\lstdefinelanguage{Rust}{
+  keywords={as, async, await, break, const, continue, crate, else, enum, extern,
+            false, fn, for, if, impl, in, let, loop, match, mod, move, mut, pub,
+            ref, return, self, Self, static, struct, super, trait, true, type,
+            unsafe, use, where, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+}
+\lstdefinelanguage{XML}{
+  sensitive=true,
+  morecomment=[s]{<!--}{-->},
+  morestring=[b]',
+  morestring=[b]",
+}
+
+% --- Header/footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 1}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Metadata ---
+\title{\Large\textbf{runix --- Milestone 1}\\[0.3em]\large Core Skeleton, PID 1 Event Loop, Subreaper Mode and VM Boot Verification}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent This document records every step taken to build Milestone~1 of
+\texttt{runix}, a minimal Linux init system and service supervisor written in
+Rust. It covers the initial repository survey, the design and implementation of
+the pure \texttt{runix-core} crate, the PID~1 daemon skeleton (\texttt{epoll} +
+\texttt{signalfd} + \texttt{timerfd}), early mounts, the user-space subreaper
+fallback, the static musl build, the initramfs builder, the transient libvirt
+VM boot test, and two real bugs found and fixed along the way. All checks pass:
+12 unit tests, 4 integration tests, a static-link check, and a full KVM boot
+that mounts the early filesystems, adopts and reaps an orphan exiting with
+code~42, unmounts, powers off via the reboot syscall, and passes every serial
+console assertion.
+\end{abstract}
+
+\thispagestyle{empty}
+\newpage
+
+\tableofcontents
+\newpage
+
+\section{Introduction}
+
+\texttt{runix} is an experimental, minimal Linux init system and service
+supervisor. The goal is to parse and run standard systemd \texttt{.service}
+unit files while borrowing the small, deterministic designs of runit, dinit and
+s6, and avoiding D-Bus, binary journal formats, and heavy async runtimes. The
+project is also a learning exercise, so this document explains the reasoning
+behind each file and records the exact commands and outputs that proved each
+step worked.
+
+Milestone~1, as defined in \texttt{Overview.md}, is the foundation:
+\begin{enumerate}[nosep]
+  \item a workspace with a pure \texttt{runix-core} crate and a \texttt{runix} daemon,
+  \item a single-threaded \texttt{epoll} + \texttt{signalfd} + \texttt{timerfd} event loop,
+  \item early PID~1 mounts (\texttt{/proc}, \texttt{/sys}, \texttt{/dev}, \texttt{/run}, \texttt{/sys/fs/cgroup}),
+  \item a non-PID-1 mode using \texttt{PR\_SET\_CHILD\_SUBREAPER} for safe host/CI testing,
+  \item a static \texttt{x86\_64-unknown-linux-musl} build, and
+  \item a verified KVM boot through \texttt{virsh} using an ephemeral initramfs.
+\end{enumerate}
+The \texttt{.service} parser, dependency DAG, cgroups v2, \texttt{NOTIFY\_SOCKET}
+and \texttt{runixctl} belong to Milestones~2--5 and were intentionally not
+started here.
+
+\section{Starting State and Environment}
+
+\subsection{Repository before any edits}
+The repository existed but was almost empty: a workspace \texttt{Cargo.toml}
+with the release profile already tuned for size, and three crates containing
+only the \texttt{cargo new} placeholders.
+\begin{lstlisting}[language=bash, caption={Initial repository survey}]
+$ ls -la && git log --oneline -10 && git status --short
+total 16
+drwxr-xr-x. 1 elish4h elish4h   94 Dec 24 19:23 .
+drwxr-xr-x. 1 elish4h elish4h  786 Dec 24 19:21 ..
+-rw-r--r--. 1 elish4h elish4h  249 Dec 24 19:22 Cargo.lock
+-rw-r--r--. 1 elish4h elish4h   46 Dec 24 19:22 Cargo.toml
+drwxr-xr-x. 1 elish4h elish4h   46 Dec 24 19:22 crates
+drwxr-xr-x. 1 elish4h elish4h   82 Dec 24 19:24 .git
+-rw-r--r--. 1 elish4h elish4h 7306 Dec 24 19:23 Overview.md
+drwxr-xr-x. 1 elish4h elish4h   66 Dec 24 19:22 target
+fatal: your current branch 'main' does not have any commits yet
+\end{lstlisting}
+
+The initial workspace root \texttt{Cargo.toml}:
+\begin{lstlisting}[caption={Workspace Cargo.toml (unchanged)}]
+[workspace]
+members = [
+    "crates/runix-core",
+    "crates/runix",
+    "crates/runixctl",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+\end{lstlisting}
+
+Note that \texttt{panic = "abort"} only applies to the \textbf{release}
+profile; debug/test builds still unwind, which is why \texttt{cargo test}
+diagnostics remain readable.
+
+\subsection{Tooling available on the host}
+\begin{table}[h]
+\centering
+\caption{Environment checked before starting}
+\begin{tabular}{ll}
+\toprule
+Tool & Version / Result \\
+\midrule
+\texttt{rustc} & 1.95.0 (2026-04-14) \\
+\texttt{cargo} & 1.95.0 \\
+installed targets & \texttt{aarch64-unknown-linux-gnu}, \texttt{x86\_64-unknown-linux-gnu}, \texttt{x86\_64-unknown-linux-musl} \\
+kernel & \texttt{7.3.10-300\_tkg\_alderlake\_preempt.fc45.x86\_64} \\
+\texttt{/dev/kvm} & present, group \texttt{kvm} \\
+\texttt{virsh} & libvirt 12.6.0, QEMU 11.1.3, URI \texttt{qemu:///session} \\
+\texttt{qemu-system-x86\_64} & available \\
+\texttt{busybox} & 1.38.0, statically linked \\
+\texttt{fakeroot}, \texttt{cpio}, \texttt{gzip} & available \\
+\texttt{latexmk}, \texttt{pdflatex} & available \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Kernel configuration checks relevant to the initramfs test:
+\texttt{CONFIG\_BLK\_DEV\_INITRD=y}, \texttt{CONFIG\_RD\_GZIP=y},
+\texttt{CONFIG\_DEVTMPFS=y}, \texttt{CONFIG\_DEVTMPFS\_MOUNT=y},
+\texttt{CONFIG\_SERIAL\_8250\_CONSOLE=y}.
+
+\section{Design Decisions}
+
+\subsection{Command line interface}
+The CLI is parsed in \texttt{runix-core} (no syscalls) so it can be unit
+tested directly.
+\begin{table}[h]
+\centering
+\caption{runix command line (Milestone 1)}
+\begin{tabular}{ll}
+\toprule
+Option & Meaning \\
+\midrule
+\texttt{-h, -{}-help} & print help and exit 0 \\
+\texttt{-V, -{}-version} & print version and exit 0 \\
+\texttt{--no-mounts} & skip early mounts even in PID 1 mode \\
+\texttt{--tick-ms <N>} & timerfd period in milliseconds (default 1000, 0 rejected) \\
+\texttt{-{}- COMMAND [ARGS...]} & spawn one child command under supervision \\
+unknown option & error message + help, exit code 2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+The \texttt{-{}- COMMAND} form is a development/test helper that stands in for a
+real service definition until the unit parser exists. When run as PID~1 with no
+command, \texttt{runix} spawns \texttt{/bin/sh /etc/runix/boot-test.sh} if that
+file exists; the initramfs builder installs the script only in the test image,
+so a real system will not trigger it.
+
+\subsection{Two execution modes}
+\begin{table}[h]
+\centering
+\caption{Behaviour difference between PID 1 and subreaper mode}
+\begin{tabular}{p{0.30\textwidth}p{0.32\textwidth}p{0.32\textwidth}}
+\toprule
+Aspect & PID 1 (\texttt{mode Pid1}) & Subreaper (\texttt{mode Subreaper}) \\
+\midrule
+Detection & \texttt{RunMode::from\_pid(1)} & any other pid \\
+Setup & mount \texttt{/proc}, \texttt{/sys}, \texttt{/dev}, \texttt{/run}, \texttt{/sys/fs/cgroup} & \texttt{prctl(PR\_SET\_CHILD\_SUBREAPER, 1)} \\
+Orphan adoption & automatic for everything & descendants of \texttt{runix} only \\
+SIGTERM / SIGPWR & unmount early filesystems, \texttt{sync()}, \texttt{reboot(PowerOff)} & stop children, exit 0 \\
+SIGINT / SIGQUIT & unmount early filesystems, \texttt{sync()}, \texttt{reboot(Restart)} & stop children, exit 0 \\
+Never exits & \texttt{loop \{ park() \}} after a failed reboot & normal process exit \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Module layout}
+\begin{lstlisting}[caption={Files created in Milestone 1}]
+crates/runix-core/src/lib.rs        crate root, re-exports, VERSION
+crates/runix-core/src/paths.rs      well-known paths (control socket, cgroup root, boot test script)
+crates/runix-core/src/state.rs      RunMode, ServiceState state machine, ChildExit
+crates/runix-core/src/cli.rs        Config, ConfigError, HELP, argument parsing + unit tests
+crates/runix/src/main.rs            entry point: parse args, detect mode, mount or prctl, run loop
+crates/runix/src/log.rs             stderr line logging (runix: ...)
+crates/runix/src/mounts.rs          early mounts and reverse-order unmounts
+crates/runix/src/signals.rs         signalfd setup, signal reads, child signal-mask reset
+crates/runix/src/children.rs        spawn + waitpid(WNOHANG) reaping + graceful terminate
+crates/runix/src/event_loop.rs      epoll + timerfd + signalfd loop, shutdown and reboot
+crates/runix/src/panic_guard.rs     PID 1 panic hook (never let panic=abort kill PID 1)
+crates/runix/tests/subreaper.rs     Tier 1 integration tests
+scripts/build-musl.sh                static musl build + ldd verification
+scripts/boot-test.sh                PID 1 self-test used inside the VM
+scripts/mk-initramfs.sh             builds target/initramfs.cpio.gz
+scripts/virsh-test.sh               boots the VM, captures serial, asserts markers
+\end{lstlisting}
+
+\section{Step-by-Step Implementation}
+
+\subsection{Step 1: pure core crate (\texttt{runix-core})}
+The core crate performs no syscalls, so it compiles and tests on any host.
+
+\textbf{\texttt{lib.rs}} exposes the three modules and the version string:
+\begin{lstlisting}[language=Rust, caption={crates/runix-core/src/lib.rs}]
+pub mod cli;
+pub mod paths;
+pub mod state;
+
+pub use cli::Config;
+pub use state::{ChildExit, InvalidTransition, RunMode, ServiceState};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+\end{lstlisting}
+
+\textbf{\texttt{paths.rs}} centralises the well-known locations from
+\texttt{Overview.md}:
+\begin{lstlisting}[language=Rust, caption={crates/runix-core/src/paths.rs}]
+pub const CONTROL_SOCKET: &str = "/run/runix/control.sock";
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup/runix";
+pub const ENABLED_DIR: &str = "/etc/runix/enabled";
+pub const BOOT_TEST_SCRIPT: &str = "/etc/runix/boot-test.sh";
+pub const DEFAULT_TICK_MS: u64 = 1000;
+\end{lstlisting}
+
+\textbf{\texttt{state.rs}} holds the two core enums.
+\texttt{RunMode::from\_pid(1)} distinguishes the real init from a subreaper.
+\texttt{ServiceState} implements the dinit-style lifecycle with an explicit
+transition table. The legal transitions are:
+\begin{lstlisting}[language=Rust, caption={ServiceState transitions}]
+(Stopped,  Starting) | (Starting, Running)  | (Starting, Stopping)
+| (Starting, Failed)  | (Running,  Stopping) | (Running,  Failed)
+| (Stopping, Stopped) | (Stopping, Failed)  | (Failed,   Starting)
+| (Failed,   Stopped)
+\end{lstlisting}
+Every one of the $5 \times 5 = 25$ state pairs is checked in
+\texttt{transition\_table\_is\_exhaustive}. \texttt{ChildExit} decodes a raw
+\texttt{waitpid} status (\texttt{Exited(code)} or \texttt{Signaled(sig)}) and
+formats it for logs, so the OS decoding is testable without a real child.
+
+\subsection{Step 2: CLI parser (\texttt{runix-core/src/cli.rs})}
+\texttt{Config::parse} consumes arguments after \texttt{argv[0]} and returns
+\texttt{Result<Config, ConfigError>}. \texttt{ConfigError} variants are
+\texttt{UnknownOption}, \texttt{UnexpectedArgument}, \texttt{MissingValue},
+\texttt{InvalidValue}, \texttt{EmptyExec} and \texttt{DuplicateExec}. Detailed
+error types mean bad invocations produce a specific message and exit code~2 in
+\texttt{main}.
+
+\texttt{--tick-ms} is parsed as \texttt{u64} and zero is rejected (a zero
+period would make \texttt{timerfd\_settime} fail). Everything after the first
+\texttt{--} is collected as the command, including any further \texttt{--}.
+
+\subsection{Step 3: entry point (\texttt{crates/runix/src/main.rs})}
+The startup order is: parse args, handle \texttt{--help}/\texttt{--version},
+compute \texttt{RunMode} from the real process id, log the banner, perform
+mode setup, then enter the event loop.
+\begin{lstlisting}[language=Rust, caption={crates/runix/src/main.rs (core of main)}]
+let pid = std::process::id();
+let mode = RunMode::from_pid(pid);
+log::info(format_args!(
+    "runix {VERSION} starting (pid {pid}, mode {mode:?})"
+));
+
+match mode {
+    RunMode::Pid1 => {
+        if cfg.no_mounts {
+            log::info(format_args!("--no-mounts set: skipping early mounts"));
+        } else {
+            log::info(format_args!("stage 1: mounting early filesystems"));
+            if let Err(err) = mounts::mount_early() {
+                log::error(format_args!("{err}"));
+                return ExitCode::from(1);
+            }
+        }
+    }
+    RunMode::Subreaper => {
+        let rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+        if rc != 0 {
+            log::error(format_args!(
+                "PR_SET_CHILD_SUBREAPER failed: {}",
+                std::io::Error::last_os_error()
+            ));
+            return ExitCode::from(1);
+        }
+        log::info(format_args!("PR_SET_CHILD_SUBREAPER enabled"));
+    }
+}
+match event_loop::run(&cfg, mode) { ... }
+\end{lstlisting}
+
+\textbf{Dependency choice.} \texttt{crates/runix/Cargo.toml} depends only on
+\texttt{runix-core}, \texttt{rustix} with features \texttt{event},
+\texttt{mount}, \texttt{system}, and \texttt{libc}. \texttt{rustix} provides
+safe wrappers for \texttt{epoll}, \texttt{mount}/\texttt{unmount} and
+\texttt{reboot}; \texttt{libc} is used where a safe wrapper is either absent
+(\texttt{signalfd}, \texttt{timerfd}, \texttt{waitpid}, \texttt{prctl}) or
+simplest. No async runtime and no \texttt{tokio} are involved.
+
+\subsection{Step 4: logging (\texttt{log.rs})}
+When PID~1 starts, the kernel passes \texttt{/dev/console} as file descriptors
+0, 1 and 2. Writing a line to stderr with an explicit flush therefore appears on
+the serial console with no buffering delay and no log daemon. Every line is
+prefixed with \texttt{runix: }; warnings and errors add \texttt{warning: } and
+\texttt{error: }. Write errors are ignored on purpose: init must not die
+because the console disappeared.
+
+\subsection{Step 5: early mounts (\texttt{mounts.rs})}
+Mounts are declared as a static table and applied in order. All flags are empty
+for the MVP; data strings use C string literals (\texttt{c"mode=0755"}).
+\begin{lstlisting}[language=Rust, caption={Early mount table}]
+const EARLY_MOUNTS: &[MountSpec] = &[
+    MountSpec { target: "/proc",         source: "proc",     fstype: "proc",     flags: MountFlags::empty(), data: None },
+    MountSpec { target: "/sys",          source: "sysfs",    fstype: "sysfs",    flags: MountFlags::empty(), data: None },
+    MountSpec { target: "/dev",          source: "devtmpfs", fstype: "devtmpfs", flags: MountFlags::empty(), data: Some(c"mode=0755") },
+    MountSpec { target: "/run",          source: "tmpfs",    fstype: "tmpfs",    flags: MountFlags::empty(), data: Some(c"mode=0755") },
+    MountSpec { target: "/sys/fs/cgroup", source: "cgroup2", fstype: "cgroup2",  flags: MountFlags::empty(), data: None },
+];
+\end{lstlisting}
+For each entry \texttt{mount\_early()} creates the mountpoint with
+\texttt{fs::create\_dir\_all}, calls \texttt{rustix::mount::mount}, logs
+\texttt{mounted <target> (<fstype>)}, treats \texttt{EBUSY} as ``already
+mounted'' (so booting with a rootfs that already mounted \texttt{/proc} is not
+an error) and returns a descriptive error on anything else.
+
+\texttt{unmount\_early()} walks the table in reverse with
+\texttt{UnmountFlags::DETACH}, ignores \texttt{EINVAL}/\texttt{ENOENT}, and logs
+other failures as warnings. Unmount failures never prevent reaching
+\texttt{reboot()}.
+
+\subsection{Step 6: signals via \texttt{signalfd} (\texttt{signals.rs})}
+A signal handler executed inside PID~1 could only call async-signal-safe
+functions, which is awkward in Rust. Instead, the watched signals
+(\texttt{SIGCHLD}, \texttt{SIGTERM}, \texttt{SIGINT}, \texttt{SIGPWR},
+\texttt{SIGQUIT}) are blocked with \texttt{sigprocmask} and read synchronously
+from a non-blocking \texttt{signalfd} in the event loop.
+\begin{lstlisting}[language=Rust, caption={signalfd setup}]
+let mut mask: libc::sigset_t = zeroed();
+libc::sigemptyset(&mut mask);
+for sig in WATCHED {
+    libc::sigaddset(&mut mask, sig);
+}
+if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
+    return Err(io::Error::last_os_error());
+}
+let fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+\end{lstlisting}
+\texttt{read\_signals()} reads \texttt{signalfd\_siginfo} records until
+\texttt{EAGAIN} and returns the signal numbers.
+
+\textbf{Important subtlety:} a blocked signal mask survives
+\texttt{fork} and \texttt{execve}. Every child would inherit blocked
+\texttt{SIGCHLD}/\texttt{SIGTERM}/\ldots{} and misbehave. The helper
+\texttt{reset\_mask\_in\_child()} clears the mask with
+\texttt{pthread\_sigmask(SIG\_SETMASK, empty, NULL)} inside
+\texttt{Command::pre\_exec}:
+\begin{lstlisting}[language=Rust, caption={Reset signal mask between fork and exec}]
+pub unsafe fn reset_mask_in_child() {
+    unsafe {
+        let mut empty: libc::sigset_t = zeroed();
+        libc::sigemptyset(&mut empty);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+    }
+}
+\end{lstlisting}
+This is the only reason \texttt{Command::pre\_exec} (an unsafe API) is used.
+
+\subsection{Step 7: children --- spawn, reap, terminate
+(\texttt{children.rs})}
+\texttt{ChildTable} is a \texttt{HashMap<u32, String>} from pid to a label such
+as \texttt{exec:/bin/sh} or \texttt{boot-test}.
+\begin{itemize}
+  \item \texttt{spawn(argv, label)} builds a \texttt{std::process::Command},
+        installs the \texttt{pre\_exec} mask reset, spawns, records the pid.
+  \item \texttt{reap\_all()} loops on \texttt{waitpid(-1, \&status, WNOHANG)}:
+        \begin{itemize}
+          \item \texttt{pid > 0}: look up the label; if the pid was never spawned
+                by us it is an \emph{adopted} orphan and gets the label
+                \texttt{"adopted"}. Decode the status with
+                \texttt{ChildExit::from\_wait\_status} and log
+                \texttt{child <pid> (<label>) exited with code N} or
+                \texttt{killed by signal N}.
+          \item \texttt{pid == 0}: no more state changes, stop.
+          \item \texttt{pid < 0}: \texttt{EINTR} retries; \texttt{ECHILD} means
+                no children left; anything else is logged.
+        \end{itemize}
+  \item \texttt{terminate\_all(grace)} sends \texttt{SIGTERM} to every tracked
+        child, polls and reaps for up to 3~seconds, then \texttt{SIGKILL}s
+        survivors and reaps them.
+\end{itemize}
+Because \texttt{runix} is PID~1 or a subreaper, orphans whose parent exited are
+reparented to it and reaped by the same \texttt{waitpid(-1, ...)} loop.
+
+\subsection{Step 8: the event loop (\texttt{event\_loop.rs})}
+Three file descriptors, one epoll instance:
+\begin{itemize}
+  \item \texttt{epoll} created with \texttt{rustix::event::epoll::create(CreateFlags::CLOEXEC)},
+        \item \texttt{signalfd} registered with token \texttt{TOKEN\_SIGNAL = 1} and \texttt{EventFlags::IN},
+        \item \texttt{timerfd} registered with token \texttt{TOKEN\_TIMER = 2} and \texttt{EventFlags::IN}.
+\end{itemize}
+\textbf{timerfd.} \texttt{timerfd\_create(CLOCK\_MONOTONIC, TFD\_NONBLOCK |
+TFD\_CLOEXEC)} plus \texttt{timerfd\_settime} with both \texttt{it\_value}
+(first fire) and \texttt{it\_interval} (period) set from \texttt{--tick-ms}.
+Each wakeup is drained by reading a \texttt{u64} expiration count; the callback
+currently just logs \texttt{timer tick N} and is the future home of restart
+timers and health checks.
+
+\textbf{epoll wait.} \texttt{rustix} 1.1's
+\texttt{epoll::wait(\&epoll, spare\_capacity(\&mut events), None)} returns a
+\texttt{usize} count; the events live in the pre-allocated \texttt{Vec<Event>}.
+\begin{lstlisting}[language=Rust, caption={Main loop skeleton}]
+let mut events = Vec::with_capacity(MAX_EVENTS);
+let mut ticks: u64 = 0;
+let action;
+'outer: loop {
+    let ready = epoll::wait(&epoll_fd, spare_capacity(&mut events), None)?;
+    for event in events.iter().take(ready) {
+        match event.data.u64() {
+            TOKEN_SIGNAL => {
+                for signo in signals::read_signals(&signalfd)? {
+                    match signo {
+                        libc::SIGCHLD => children.reap_all(),
+                        libc::SIGTERM | libc::SIGPWR => {
+                            action = Action::PowerOff;
+                            break 'outer;
+                        }
+                        libc::SIGINT | libc::SIGQUIT => {
+                            action = Action::Reboot;
+                            break 'outer;
+                        }
+                        ...
+                    }
+                }
+            }
+            TOKEN_TIMER => {
+                let expirations = drain_timerfd(&timerfd)?;
+                ticks += expirations;
+                log::info(format_args!("timer tick {ticks}"));
+            }
+            ...
+        }
+    }
+    events.clear();
+}
+\end{lstlisting}
+
+\textbf{Shutdown (Stage 3).} After breaking out of the loop:
+\texttt{children.terminate\_all(...)}; in PID~1 mode:
+log, \texttt{mounts::unmount\_early()}, \texttt{libc::sync()}, then
+\texttt{rustix::system::reboot(RebootCommand::PowerOff)} or
+\texttt{RebootCommand::Restart}. If the reboot syscall fails, PID~1 parks
+forever instead of returning, because exiting PID~1 causes a kernel panic
+(``Attempted to kill init''). In subreaper mode it logs and returns
+\texttt{ExitCode::SUCCESS}.
+
+\subsection{Step 9: first compile and unit tests}
+The first build failed twice, both ordinary Rust errors:
+\begin{lstlisting}[language=bash, caption={Compile errors and fixes}]
+error[E0382]: use of moved value: `value`
+  --> crates/runix-core/src/cli.rs:110:29
+  |
+103 | .map_err(|_| ConfigError::InvalidValue {
+  |              --- value moved into closure here
+105 |     value,
+  |     --- variable moved due to use in closure
+110 |     value,
+  |     --- value used here after move
+
+error[E0599]: no method named `len` found for type `usize`
+  --> crates/runix/src/event_loop.rs:151:31
+  |
+151 | let ready_len = ready.len();
+\end{lstlisting}
+Fixes: the \texttt{--tick-ms} parser now parses into \texttt{u64} first and
+uses zero as the single invalid-value path (no move), and the event loop uses
+\texttt{ready} directly as the number of ready events.
+
+\begin{lstlisting}[language=bash, caption={cargo test --workspace after fixes}]
+running 12 tests
+test cli::tests::defaults ... ok
+test cli::tests::everything_after_double_dash_belongs_to_the_command ... ok
+test cli::tests::parses_exec_command ... ok
+test cli::tests::parses_flags ... ok
+test cli::tests::parses_help_and_version ... ok
+test cli::tests::rejects_bad_input ... ok
+test state::tests::child_exit_decoding ... ok
+test state::tests::lifecycle_happy_path ... ok
+test state::tests::failed_service_can_restart ... ok
+test state::tests::run_mode_from_pid ... ok
+test state::tests::state_display ... ok
+test state::tests::transition_table_is_exhaustive ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+\end{lstlisting}
+
+\subsection{Step 10: host subreaper test and Bug \#1}
+The first host experiment spawned a shell that backgrounded a grandchild and
+exited immediately. Expected: \texttt{runix} adopts the grandchild and logs it
+as \texttt{(adopted)} when it exits with code~42. Actual output showed the
+parent's exit but \emph{no} adopted-child line:
+\begin{lstlisting}[language=bash, caption={Symptom of Bug \#1}]
+runix: runix 0.1.0 starting (pid 49744, mode Subreaper)
+runix: PR_SET_CHILD_SUBREAPER enabled
+runix: spawned child 49746 (exec:/bin/sh) cmd=/bin/sh /tmp/orphan-test.sh
+runix: entering event loop (tick 500 ms)
+parent-exiting
+runix: child 49746 (exec:/bin/sh) exited with code 0
+runix: timer tick 1
+runix: timer tick 2
+orphan-exiting-42
+runix: timer tick 3
+\end{lstlisting}
+Inspecting the process table showed the orphan's parent was not \texttt{runix}
+at all, so the subreaper flag had not taken effect. The original code used
+\texttt{rustix::process::set\_child\_subreaper(None)}. Reading the rustix
+1.1.7 source showed:
+\begin{lstlisting}[language=Rust, caption={rustix-1.1.7/src/process/prctl.rs}]
+pub fn set_child_subreaper(pid: Option<Pid>) -> io::Result<()> {
+    let pid = pid.map_or(0_usize, |pid| pid.as_raw_nonzero().get() as usize);
+    unsafe { prctl_2args(PR_SET_CHILD_SUBREAPER, pid as *mut _) }.map(|_r| ())
+}
+\end{lstlisting}
+In the kernel, \texttt{prctl(PR\_SET\_CHILD\_SUBREAPER, arg2)} \emph{sets} the
+flag when \texttt{arg2} is nonzero and \emph{clears} it when \texttt{arg2} is
+zero. Passing \texttt{None} therefore passed \texttt{0}, which disabled the
+flag instead of enabling it. \texttt{main.rs} was changed to call the kernel
+interface explicitly:
+\begin{lstlisting}[language=Rust, caption={Fix for Bug \#1}]
+// prctl(PR_SET_CHILD_SUBREAPER, 1): nonzero marks this process as
+// the reaper for orphaned descendants. Note that passing 0 would
+// *clear* the flag, so the arg must be 1.
+let rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+\end{lstlisting}
+Re-running the same test now shows the adopted orphan and the clean shutdown:
+\begin{lstlisting}[language=bash, caption={Host subreaper test after fix}]
+runix: runix 0.1.0 starting (pid 50649, mode Subreaper)
+runix: PR_SET_CHILD_SUBREAPER enabled
+runix: spawned child 50651 (exec:/bin/sh) cmd=/bin/sh /tmp/orphan-test.sh
+runix: entering event loop (tick 500 ms)
+parent-exiting
+runix: child 50651 (exec:/bin/sh) exited with code 0
+runix: timer tick 1
+runix: timer tick 2
+orphan-exiting-42
+runix: child 50652 (adopted) exited with code 42
+runix: timer tick 3
+runix: timer tick 4
+runix: received signal 15, shutting down (poweroff)
+runix: subreaper mode: exiting cleanly
+runix exit=0
+\end{lstlisting}
+Lesson: a safe wrapper is only safe when you read what it passes to the kernel.
+When a flag has enable/disable semantics, verify the raw value.
+
+\subsection{Step 11: static musl build (\texttt{scripts/build-musl.sh})}
+The script refuses to run if the target is not installed, builds
+\texttt{runix} and \texttt{runixctl} with \texttt{--release --target
+x86\_64-unknown-linux-musl}, then runs \texttt{ldd} on both binaries and fails
+unless the output says the binary is statically linked / not a dynamic
+executable.
+\begin{lstlisting}[language=bash, caption={scripts/build-musl.sh output}]
+$ ./scripts/build-musl.sh
+   Compiling runix v0.1.0 (/home/elish4h/projects/runix/crates/runix)
+    Finished `release` profile [optimized] target(s) in 4.54s
+== /home/elish4h/projects/runix/target/x86_64-unknown-linux-musl/release/runix
+	statically linked
+== /home/elish4h/projects/runix/target/x86_64-unknown-linux-musl/release/runixctl
+	statically linked
+static build ok: target/x86_64-unknown-linux-musl/release/{runix,runixctl}
+\end{lstlisting}
+Binary sizes: \texttt{runix} = 449\,K, \texttt{runixctl} = 369\,K (release,
+\texttt{opt-level = "z"}, LTO, stripped). The initial build emitted one
+deprecation warning for \texttt{libc::time\_t} on musl; the timer code now
+casts to \texttt{libc::c\_long} and \texttt{as \_} for
+\texttt{timespec.tv\_sec}, and builds warning-free.
+
+\subsection{Step 12: initramfs builder (\texttt{scripts/mk-initramfs.sh})}
+The initramfs is assembled in a temporary directory:
+\begin{itemize}
+  \item \texttt{/init} = target musl release \texttt{runix},
+  \item \texttt{/bin/busybox} (must be statically linked; checked with
+        \texttt{file}) plus symlinks for \texttt{sh}, \texttt{grep},
+        \texttt{sleep}, \texttt{cat}, \texttt{ls}, \texttt{mount},
+        \texttt{umount}, \texttt{poweroff}, \texttt{reboot},
+  \item \texttt{/etc/runix/boot-test.sh} = \texttt{scripts/boot-test.sh},
+  \item directories \texttt{/proc /sys /dev /run /tmp /root /etc/runix}
+        (\texttt{/tmp} mode 1777).
+\end{itemize}
+\textbf{Why a \texttt{/dev/console} device node is required.} The kernel opens
+\texttt{/dev/console} before executing \texttt{/init} in order to populate
+file descriptors 0, 1 and 2. With an initramfs, the kernel's automatic
+\texttt{devtmpfs} mount is not performed before init, so the node must exist
+inside the archive. An unprivileged user cannot call \texttt{mknod}, so the
+archive is produced under \texttt{fakeroot}, which records the device node
+metadata in the newc cpio header:
+\begin{lstlisting}[language=bash, caption={Device node + archive creation}]
+fakeroot sh -c '
+    mknod dev/console c 5 1
+    chmod 600 dev/console
+    find . -print0 | cpio --null -o --format=newc --quiet 2>/dev/null | gzip -9
+'
+\end{lstlisting}
+Output:
+\begin{lstlisting}[language=bash, caption={initramfs build}]
+$ ./scripts/mk-initramfs.sh
+initramfs written: /home/elish4h/projects/runix/target/initramfs.cpio.gz (1100082 bytes)
+\end{lstlisting}
+
+\textbf{The boot self-test} (\texttt{scripts/boot-test.sh}) checks each early
+mount in \texttt{/proc/mounts}, spawns a background subshell that exits with
+code~42 one second later (it becomes an orphan when the script exits), exits 0
+itself, and schedules \texttt{kill -TERM 1} after three seconds. That final
+signal exercises the PID~1 shutdown path and the reboot syscall without any
+special code in \texttt{runix} itself.
+
+\subsection{Step 13: Tier 2 VM boot via virsh (\texttt{scripts/virsh-test.sh})}
+The script generates a transient \texttt{kvm} domain with no disk, the host
+kernel, the initramfs as initrd, and \texttt{console=ttyS0 rdinit=/init
+panic=1}. The serial port is a pty whose output libvirt writes to
+\texttt{target/runix-serial.log}:
+\begin{lstlisting}[language=xml, caption={Transient domain XML}]
+<domain type='kvm'>
+  <name>runix-test</name>
+  <memory unit='MiB'>256</memory>
+  <vcpu>1</vcpu>
+  <os>
+    <type arch='x86_64' machine='q35'>hvm</type>
+    <kernel>/boot/vmlinuz-7.3.10-300_tkg_alderlake_preempt.fc45.x86_64</kernel>
+    <initrd>/home/elish4h/projects/runix/target/initramfs.cpio.gz</initrd>
+    <cmdline>console=ttyS0 rdinit=/init panic=1</cmdline>
+  </os>
+  <features><acpi/></features>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>destroy</on_reboot>
+  <on_crash>destroy</on_crash>
+  <devices>
+    <serial type='pty'>
+      <log file='/home/elish4h/projects/runix/target/runix-serial.log' append='off'/>
+      <target port='0'/>
+    </serial>
+  </devices>
+</domain>
+\end{lstlisting}
+
+\textbf{Bug \#2: serial device silently missing.} The first virsh run
+reported the domain powered off, but \texttt{target/runix-serial.log} did not
+exist. Inspecting the libvirt-generated QEMU command line showed no
+\texttt{-serial} or \texttt{-chardev} argument at all. The first version of the
+XML placed \texttt{<serial>} at the top level of \texttt{<domain>}; in libvirt's
+domain schema \texttt{<serial>} is a device and must be nested inside
+\texttt{<devices>}. Moving it there fixed the capture. A direct
+\texttt{qemu-system-x86\_64 -enable-kvm -nographic ...} run confirmed the
+initramfs itself was fine and showed the complete boot log:
+\begin{lstlisting}[language=bash, caption={Direct QEMU verification (tail)}]
+[    1.114697] Run /init as init process
+runix: runix 0.1.0 starting (pid 1, mode Pid1)
+runix: stage 1: mounting early filesystems
+runix: mounted /proc (proc)
+runix: mounted /sys (sysfs)
+runix: mounted /dev (devtmpfs)
+runix: mounted /run (tmpfs)
+runix: mounted /sys/fs/cgroup (cgroup2)
+runix: spawned child 125 (boot-test) cmd=/bin/sh /etc/runix/boot-test.sh
+runix: entering event loop (tick 1000 ms)
+BOOT_TEST: begin
+BOOT_TEST: mount ok /proc
+BOOT_TEST: mount ok /sys
+BOOT_TEST: mount ok /dev
+BOOT_TEST: mount ok /run
+BOOT_TEST: mount ok /sys/fs/cgroup
+BOOT_TEST: mounts verified
+BOOT_TEST: parent exiting 0
+runix: child 125 (boot-test) exited with code 0
+runix: timer tick 1
+BOOT_TEST: orphan exiting 42
+runix: child 131 (adopted) exited with code 42
+runix: timer tick 2
+runix: timer tick 3
+BOOT_TEST: sending SIGTERM to PID 1
+runix: received signal 15, shutting down (poweroff)
+runix: child 133 (adopted) exited with code 0
+runix: unmounting early filesystems
+runix: unmounted /sys/fs/cgroup
+runix: unmounted /run
+runix: unmounted /dev
+runix: unmounted /sys
+runix: unmounted /proc
+runix: calling reboot syscall (PowerOff)
+[    4.135541] ACPI: PM: Preparing to enter system sleep state S5
+[    4.136278] reboot: Power down
+\end{lstlisting}
+After fixing the XML, \texttt{./scripts/virsh-test.sh} boots the same image
+through libvirt, waits for the transient domain to disappear, dumps the serial
+log and asserts every marker:
+\begin{lstlisting}[language=bash, caption={virsh test result (tail)}]
+runix: received signal 15, shutting down (poweroff)
+runix: child 146 (adopted) exited with code 0
+runix: unmounting early filesystems
+runix: unmounted /sys/fs/cgroup
+runix: unmounted /run
+runix: unmounted /dev
+runix: unmounted /sys
+runix: unmounted /proc
+runix: calling reboot syscall (PowerOff)
+[    4.369895] ACPI: PM: Preparing to enter system sleep state S5
+[    4.370841] reboot: Power down
+== assertions
+PASS: found 'runix: runix '
+PASS: found 'mode Pid1'
+PASS: found 'mounted /proc (proc)'
+PASS: found 'mounted /sys (sysfs)'
+PASS: found 'mounted /dev (devtmpfs)'
+PASS: found 'mounted /run (tmpfs)'
+PASS: found 'mounted /sys/fs/cgroup (cgroup2)'
+PASS: found 'BOOT_TEST: mounts verified'
+PASS: found 'exited with code 0'
+PASS: found '(adopted) exited with code 42'
+PASS: found 'received signal 15, shutting down (poweroff)'
+PASS: found 'calling reboot syscall (PowerOff)'
+PASS: found 'timer tick 1'
+== BOOT TEST PASSED
+\end{lstlisting}
+Two small observations from the serial log: (1) the kernel can interleave its
+own printk output in the middle of a \texttt{runix} line, as seen with
+\texttt{(pid [ 1.344608] ... 1, mode Pid1)}; this is normal console
+interleaving and does not break the assertions. (2) The helper subshell
+\texttt{( sleep 3; kill -TERM 1 ) \&} is itself an orphan adopted by
+\texttt{runix}, which is why it is reaped as
+\texttt{child 146 (adopted) exited with code 0} during shutdown --- a nice
+demonstration that adoption and reaping happen in every phase.
+
+\subsection{Step 14: Tier 1 integration tests
+(\texttt{crates/runix/tests/subreaper.rs})}
+Three tests use \texttt{env!("CARGO\_BIN\_EXE\_runix")} so they run against the
+actual built binary:
+\begin{enumerate}[nosep]
+  \item \texttt{subreaper\_adopts\_orphans\_and\_shuts\_down\_cleanly} ---
+        spawns
+        \texttt{runix --tick-ms 50 -- /bin/sh -c "( sleep 0.3; exit 42 ) \& exit 0"},
+        sleeps 900\,ms, sends SIGTERM, then asserts exit status success and
+        that stderr contains \texttt{mode Subreaper},
+        \texttt{PR\_SET\_CHILD\_SUBREAPER enabled},
+        \texttt{(adopted) exited with code 42}, \texttt{timer tick} and
+        \texttt{subreaper mode: exiting cleanly}.
+  \item \texttt{version\_and\_help\_exit\_zero} --- checks \texttt{--version}
+        starts with \texttt{runix } and \texttt{--help} contains
+        \texttt{USAGE:} and \texttt{--no-mounts}.
+  \item \texttt{unknown\_option\_exits\_with\_code\_2} --- checks the error
+        message and exit code.
+  \item \texttt{panic\_hook\_runs\_before\_abort\_in\_subreaper\_mode} --- added
+        after the review discussed in Section~\ref{sec:review}: runs the debug
+        binary with \texttt{RUNIX\_TEST\_PANIC=1} (a
+        \texttt{\#[cfg(debug\_assertions)]} test hook) and asserts that the
+        panic hook printed \texttt{runix: panic:} and that the process ended
+        abnormally (SIGABRT in release with \texttt{panic = "abort"}, exit 101
+        in debug with unwinding).
+\end{enumerate}
+\begin{lstlisting}[language=bash, caption={Tier 1 integration test run}]
+running 4 tests
+test unknown_option_exits_with_code_2 ... ok
+test panic_hook_runs_before_abort_in_subreaper_mode ... ok
+test version_and_help_exit_zero ... ok
+test subreaper_adopts_orphans_and_shuts_down_cleanly ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+\end{lstlisting}
+
+\subsection{Step 15: formatting, lints and repository hygiene}
+\texttt{cargo fmt --all} was run on the workspace, and
+\texttt{cargo clippy --workspace --all-targets} finished with no warnings:
+\begin{lstlisting}[language=bash, caption={Clippy}]
+$ cargo clippy --workspace --all-targets
+    Checking linux-raw-sys v0.12.1
+    Checking bitflags v2.13.2
+    Checking libc v0.2.192
+    Checking runix-core v0.1.0 (/home/elish4h/projects/runix/crates/runix-core)
+    Checking runixctl v0.1.0 (/home/elish4h/projects/runix/crates/runixctl)
+    Checking rustix v1.1.7
+    Checking runix v0.1.0 (/home/elish4h/projects/runix/crates/runix)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.34s
+\end{lstlisting}
+A \texttt{.gitignore} containing \texttt{/target} was added so build artifacts
+are not tracked. No commits were made in this milestone.
+
+\section{Results}
+
+\begin{table}[h]
+\centering
+\caption{Verification matrix}
+\begin{tabular}{p{0.28\textwidth}p{0.38\textwidth}p{0.22\textwidth}}
+\toprule
+Check & Command & Result \\
+\midrule
+Core unit tests & \texttt{cargo test --workspace} & 12 passed, 0 failed \\
+Binary integration tests & \texttt{cargo test --workspace} & 4 passed, 0 failed (0.90\,s) \\
+Lints & \texttt{cargo clippy --workspace --all-targets} & 0 warnings \\
+Static build & \texttt{./scripts/build-musl.sh} & \texttt{ldd}: statically linked for both binaries \\
+Initramfs build & \texttt{./scripts/mk-initramfs.sh} & 1\,100\,082 bytes \\
+VM boot & \texttt{./scripts/virsh-test.sh} & BOOT TEST PASSED (13/13 markers) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Final host test (subreaper) log excerpt:
+\begin{lstlisting}[language=bash, caption={Final Tier 1 host result}]
+runix: runix 0.1.0 starting (pid 50649, mode Subreaper)
+runix: PR_SET_CHILD_SUBREAPER enabled
+runix: spawned child 50651 (exec:/bin/sh) cmd=/bin/sh /tmp/orphan-test.sh
+runix: entering event loop (tick 500 ms)
+parent-exiting
+runix: child 50651 (exec:/bin/sh) exited with code 0
+runix: timer tick 1
+runix: timer tick 2
+orphan-exiting-42
+runix: child 50652 (adopted) exited with code 42
+runix: timer tick 3
+runix: timer tick 4
+runix: received signal 15, shutting down (poweroff)
+runix: subreaper mode: exiting cleanly
+\end{lstlisting}
+VM boot smoke test measured roughly 4.4\,s from QEMU start to kernel poweroff,
+dominated by kernel bring-up; \texttt{runix} itself reached the event loop
+immediately after the kernel printed ``Run /init as init process''.
+
+\section{Gotchas and Lessons Learned}
+\begin{enumerate}
+  \item \textbf{\texttt{PR\_SET\_CHILD\_SUBREAPER} needs a nonzero argument.}
+        \texttt{rustix::process::set\_child\_subreaper(None)} passes 0, which
+        clears the flag. Use \texttt{libc::prctl(PR\_SET\_CHILD\_SUBREAPER, 1,
+        0, 0, 0)} or \texttt{Some(pid)} with rustix.
+  \item \textbf{Blocked signal masks are inherited across \texttt{execve}.}
+        After blocking signals for \texttt{signalfd}, every spawned child must
+        reset its mask in \texttt{Command::pre\_exec} before exec, or the child
+        starts with SIGCHLD/SIGTERM/... blocked.
+  \item \textbf{PID 1 must never return from \texttt{main}.} If the reboot
+        syscall fails, \texttt{runix} parks forever; exiting PID 1 panics the
+        kernel.
+  \item \textbf{The initramfs must contain \texttt{/dev/console}.} The kernel
+        opens it before running \texttt{/init}; use \texttt{fakeroot} +
+        \texttt{mknod} when building the cpio as a non-root user.
+  \item \textbf{\texttt{rustix}'s
+        \texttt{epoll::wait(\&epoll, spare\_capacity(...), ...)} returns the
+        number of ready events as a \texttt{usize}}, while the events stay in
+        the pre-allocated \texttt{Vec}; iterate with
+        \texttt{events.iter().take(ready)} and clear the vector afterwards.
+  \item \textbf{libvirt device elements belong under \texttt{<devices>}.}
+        A \texttt{<serial>} element at domain top level is silently ignored,
+        resulting in a QEMU command line with no serial chardev and a missing
+        serial log.
+  \item \textbf{\texttt{panic = "abort"} is only set in the release profile},
+        so tests still show normal panic output; the static musl binary keeps
+        the small aborting behaviour.
+  \item \textbf{Console output can interleave with kernel printk.} Assertions
+        on serial logs should match stable substrings, not whole lines.
+\end{enumerate}
+
+\section{Review Feedback and Design Decisions}\label{sec:review}
+
+After Milestone~1 was working, a review raised five points. Each is
+addressed below with the evidence gathered from the repository and host.
+
+\subsection{Test real \texttt{.service} units early, not in Milestone 5}
+\textbf{Concern:} INI parsing is easy, but systemd semantics are not:
+ExecStart quoting and specifiers (\texttt{\%i}, \texttt{\%n}, \texttt{\$VAR},
+\texttt{\$MAINPID}), drop-in directories, \texttt{Type=forking} readiness, and
+many directives outside the MVP list appear in real units.
+
+\textbf{Evidence from this host's installed units:}
+\begin{lstlisting}[caption={Real unit lines that the parser must cope with}]
+# /usr/lib/systemd/system/sshd.service
+[Unit]
+After=network.target sshd-keygen.target
+Wants=sshd-keygen.target
+[Service]
+Type=notify
+Environment=OPTIONS=
+EnvironmentFile=-/etc/sysconfig/sshd
+ExecStart=/usr/sbin/sshd -D $OPTIONS
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=process
+Restart=on-failure
+RestartSec=42s
+[Install]
+WantedBy=multi-user.target
+
+# /usr/lib/systemd/system/chronyd.service
+Type=notify
+PIDFile=/run/chrony/chronyd.pid
+Environment="OPTIONS="
+EnvironmentFile=-/etc/sysconfig/chronyd
+ExecStart=/usr/sbin/chronyd -n $OPTIONS
+CapabilityBoundingSet=~CAP_AUDIT_CONTROL CAP_AUDIT_READ CAP_AUDIT_WRITE
+ProtectSystem=strict
+...
+# /usr/lib/systemd/system/getty@.service (template)
+ExecStart=-/usr/sbin/agetty --noreset --noclear - ${TERM}
+Type=idle
+Restart=always
+RestartSec=0
+UtmpIdentifier=%I
+StandardInput=tty
+\end{lstlisting}
+
+\textbf{Decision:} Milestone~2 starts by adding a \texttt{units/} fixture
+directory with real upstream units (\texttt{sshd.service},
+\texttt{chronyd.service}, an instantiated \texttt{getty@ttyS0.service},
+\texttt{nginx.service}, \texttt{dbus-broker} / \texttt{dbus.service}) and
+makes parser tests pass against them before writing the supervisor. The parser
+must handle quoted \texttt{Environment=} values, the optional
+\texttt{EnvironmentFile=-} prefix, \texttt{\$VAR} and \texttt{\$MAINPID}
+expansion, specifiers such as \texttt{\%i}/\texttt{\%I}/\texttt{\%n},
+command prefixes (\texttt{-}, \texttt{@}, \texttt{+}, \texttt{!}),
+\texttt{Type=idle} mapped to \texttt{simple}, and \emph{unknown directives
+ignored with a warning rather than treated as errors}. The Gap between the
+Overview MVP list and these real units becomes an explicit compatibility table
+in the Milestone~2 notes.
+
+\subsection{\texttt{panic = "abort"} in PID 1}
+\textbf{Concern:} A Rust panic in PID~1 with \texttt{panic = "abort"} calls
+\texttt{abort()}, which kills PID~1 and makes the kernel panic
+(``Attempted to kill init''). That is the one failure mode an init system
+cannot have.
+
+\textbf{Implemented mitigation:} a new module
+\texttt{crates/runix/src/panic\_guard.rs} installs a panic hook at the very top
+of \texttt{main}. The hook runs \emph{before} the runtime calls
+\texttt{abort()}:
+\begin{lstlisting}[language=Rust, caption={crates/runix/src/panic\_guard.rs}]
+pub fn install(mode: RunMode) {
+    std::panic::set_hook(Box::new(move |info| {
+        {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(err, "runix: panic: {info}");
+            let _ = err.flush();
+        }
+        if mode != RunMode::Pid1 {
+            // Subreaper: return and let the runtime abort as usual.
+            return;
+        }
+        // PID 1: returning from this hook lets the runtime call abort(), which
+        // kills PID 1 and panics the kernel. Never return.
+        unsafe { libc::sync(); }
+        let result = rustix::system::reboot(RebootCommand::PowerOff);
+        // log result; loop { std::thread::park(); } forever
+        ...
+    }));
+}
+\end{lstlisting}
+In PID~1 mode the hook logs the panic, syncs, attempts a clean poweroff, and
+parks forever if the reboot syscall fails; it never returns, so the abort never
+runs. In subreaper mode it returns so tests observe the failure (SIGABRT in
+release, exit code 101 in debug). A debug-only test hook
+(\texttt{\#[cfg(debug\_assertions)]}, environment variable
+\texttt{RUNIX\_TEST\_PANIC}) is covered by the
+\texttt{panic\_hook\_runs\_before\_abort\_in\_subreaper\_mode} integration test.
+\textbf{Limitation:} the hook cannot catch stack overflow, SIGSEGV/SIGKILL or
+OOM. If full protection is wanted later, the s6-style alternative is a tiny
+stage-1 shim process that owns PID~1 and respawns the supervisor; that is left
+as an open option for Milestones~3--4 and was not needed for Milestone~1.
+
+\subsection{Log pipes and backpressure}
+\textbf{Concern:} pre-allocated stdout/stderr pipes can fill the 64\,KiB pipe
+buffer and block a chatty service if the event loop drains too slowly; the
+supervisor must not deadlock a service by trying to capture its logs.
+
+\textbf{Current state:} Milestone~1 does not create log pipes at all ---
+children inherit the console descriptors --- so there is no backpressure risk
+yet.
+
+\textbf{Decision for Milestone~3:} every service pipe is set
+\texttt{O\_NONBLOCK} and \texttt{O\_CLOEXEC}, registered in the same epoll
+loop. On \texttt{EPOLLIN} the loop drains the pipe until \texttt{EAGAIN} and
+writes into a bounded per-service ring buffer. If the sink (console or log
+file) is slower than the service, the oldest bytes are dropped and a dropped
+byte/line counter is incremented; a rate-limited notice is emitted instead of
+blocking. This is the drain-and-drop-with-counter option. External tools remain
+responsible for log rotation (Unix policy in \texttt{Overview.md}). If the
+simple sink proves insufficient during Milestone~5 rootfs testing, the fallback
+is a per-service logger process in the style of \texttt{s6-log}. The
+unit-protection rules (non-blocking descriptors, close on stop, never block the
+supervision loop on a service's stderr) will be enforced by tests.
+
+\subsection{Teardown with \texttt{cgroup.kill}}
+The review agreed with the \texttt{cgroup.kill} approach for stopping a whole
+service cgroup and eliminating PID-file races. This stays part of
+Milestone~3: each unit gets \texttt{/sys/fs/cgroup/runix/<unit>}, its pid is
+written to \texttt{cgroup.procs}, and stop writes to \texttt{cgroup.kill}.
+
+\subsection{Restart backoff and start limits}
+\textbf{Concern:} \texttt{Restart=} without backoff or a start limit lets a
+crash-looping service spin the event loop.
+
+\textbf{Decision:} restart policy is implemented in Milestone~3 as pure logic
+in \texttt{runix-core} (unit tested) and wired into the loop in Milestone~4:
+\begin{itemize}[nosep]
+  \item \texttt{Restart=no | always | on-failure} as specified in
+        \texttt{Overview.md};
+  \item base delay \texttt{RestartSec=} (default 100\,ms when omitted), with
+        exponential backoff on consecutive restarts capped at 60\,s;
+  \item start limit with systemd-like defaults (5 starts within 10\,s), after
+        which the unit enters \texttt{Failed} and stops restarting until reset;
+        the counter resets once the service has stayed up for a stable period.
+\end{itemize}
+
+\subsection{Sequencing: make the subreaper supervisor good first}
+\textbf{Concern:} push supervision quality first; PID~1 is mostly mounts,
+reaping and not dying.
+
+\textbf{Decision:} this matches the current split. All supervision features
+(parser, DAG, cgroup placement, restart policy, readiness, control socket)
+will be developed and tested in host subreaper mode via
+\texttt{cargo test} and small scripts. PID~1 mode stays deliberately thin:
+early mounts, signal handling, reaping and power management. The KVM
+\texttt{virsh} boot test remains the integration gate after every milestone.
+
+\section{Next Steps}
+\begin{itemize}
+  \item \textbf{Milestone 2: \texttt{runix-core} parser and DAG.} Add the
+        \texttt{units/} fixture set of real upstream units, parse
+        \texttt{[Unit]}/\texttt{[Service]}/\texttt{[Install]} directives
+        (quoting, specifiers, \texttt{\$VAR}/\texttt{\$MAINPID},
+        \texttt{EnvironmentFile=-}), build the
+        \texttt{After}/\texttt{Before}/\texttt{Requires}/\texttt{Wants}
+        graph, detect cycles, and drive \texttt{ServiceState} transitions from
+        resolved dependencies --- all tested in subreaper mode.
+  \item \textbf{Milestone 3: process supervisor and cgroups v2.} Place each
+        service in \texttt{/sys/fs/cgroup/runix/<unit>}, drain non-blocking
+        stdout/stderr pipes with bounded buffers and drop counters, enforce
+        \texttt{cgroup.kill}, and implement restart policies with backoff and
+        a start limit.
+  \item \textbf{Milestone 4: \texttt{NOTIFY\_SOCKET} and \texttt{runixctl}.}
+        Implement \texttt{sd\_notify} readiness over a Unix datagram socket and
+        the control socket protocol with the CLI commands \texttt{status},
+        \texttt{start}, \texttt{stop}, \texttt{restart}, \texttt{enable},
+        \texttt{disable}.
+  \item \textbf{Milestone 5: real rootfs validation.} Boot a Void or Alpine
+        VM with \texttt{init=/sbin/runix} and validate multi-service startup
+        and clean shutdown.
+\end{itemize}
+
+\section{Conclusion}
+\noindent Milestone~1 is complete. \texttt{runix} now boots as PID~1 in a KVM
+guest, mounts its early filesystems, drives a single-threaded
+\texttt{epoll}/\texttt{signalfd}/\texttt{timerfd} loop, adopts and reaps
+orphans, unmounts and powers the machine off through the reboot syscall. It
+also runs unprivileged on the host as a subreaper for fast development tests.
+The foundation is ready for the unit parser and DAG in Milestone~2.
+
+\end{document}

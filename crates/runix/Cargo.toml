@@ -1,0 +1,9 @@
+[package]
+name = "runix"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+runix-core = { path = "../runix-core" }
+rustix = { version = "1.1", features = ["event", "mount", "system"] }
+libc = "0.2"

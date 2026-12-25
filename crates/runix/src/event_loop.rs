@@ -1,0 +1,489 @@
+//! Stage 2: the single-threaded supervision event loop.
+//!
+//! epoll watches:
+//!   * token 1: `signalfd` carrying SIGCHLD / SIGTERM / SIGINT / SIGPWR / SIGQUIT
+//!   * token 2: `timerfd` ticking every `--tick-ms` (housekeeping / drop notices)
+//!   * token 3: control socket listener (`runixctl`)
+//!   * tokens >= 1000: service stdout/stderr log pipes
+//!   * tokens >= 1\_000\_000: per-unit `NOTIFY_SOCKET` datagram sockets
+//!
+//! No threads, no async runtime: one loop, one wakeup per event.
+
+use runix_core::RunMode;
+use runix_core::cli::Config;
+use runix_core::paths;
+use runix_core::units::UnitLoader;
+use rustix::buffer::spare_capacity;
+use rustix::event::Timespec;
+use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
+use rustix::system::RebootCommand;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use crate::cgroups::CgroupManager;
+use crate::children::{ChildTable, SpawnRequest};
+use crate::control::{self, ControlServer};
+use crate::log;
+use crate::logs::LogRegistry;
+use crate::mounts;
+use crate::notify::{self, NotifyRegistry};
+use crate::signals;
+use crate::supervisor::{self, Runtime, Supervisor};
+
+const TOKEN_SIGNAL: u64 = 1;
+const TOKEN_TIMER: u64 = 2;
+const TOKEN_CONTROL: u64 = 3;
+const MAX_EVENTS: usize = 16;
+const CHILD_STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// What the loop should do after breaking out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    PowerOff,
+    Reboot,
+}
+
+/// Create a non-blocking periodic timerfd with period `tick_ms`.
+fn create_timerfd(tick_ms: u64) -> io::Result<OwnedFd> {
+    let secs = (tick_ms / 1000) as libc::c_long;
+    let nanos = ((tick_ms % 1000) * 1_000_000) as libc::c_long;
+    unsafe {
+        let fd = libc::timerfd_create(
+            libc::CLOCK_MONOTONIC,
+            libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = OwnedFd::from_raw_fd(fd);
+        let spec = libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: secs as _,
+                tv_nsec: nanos,
+            },
+            it_value: libc::timespec {
+                tv_sec: secs as _,
+                tv_nsec: nanos,
+            },
+        };
+        if libc::timerfd_settime(fd.as_raw_fd(), 0, &spec, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fd)
+    }
+}
+
+/// Drain expirations so the timerfd stops being readable.
+fn drain_timerfd(fd: &OwnedFd) -> io::Result<u64> {
+    let mut total = 0u64;
+    loop {
+        let mut expirations: u64 = 0;
+        let n = unsafe {
+            libc::read(
+                fd.as_raw_fd(),
+                &mut expirations as *mut u64 as *mut libc::c_void,
+                std::mem::size_of::<u64>(),
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EAGAIN) => break,
+                Some(libc::EINTR) => continue,
+                _ => return Err(err),
+            }
+        }
+        total += expirations;
+        break;
+    }
+    Ok(total)
+}
+
+fn default_control_socket(cfg: &Config, mode: RunMode) -> PathBuf {
+    if let Some(path) = &cfg.control_socket {
+        return path.clone();
+    }
+    match mode {
+        RunMode::Pid1 => PathBuf::from(paths::CONTROL_SOCKET),
+        RunMode::Subreaper => {
+            std::env::temp_dir().join(format!("runix-control-{}.sock", std::process::id()))
+        }
+    }
+}
+
+/// Run the supervision loop until a termination signal arrives.
+pub fn run(cfg: &Config, mode: RunMode) -> io::Result<ExitCode> {
+    let epoll_fd = epoll::create(CreateFlags::CLOEXEC)?;
+    let signalfd = signals::setup_signalfd()?;
+    let timerfd = create_timerfd(cfg.tick_ms)?;
+
+    epoll::add(
+        &epoll_fd,
+        &signalfd,
+        EventData::new_u64(TOKEN_SIGNAL),
+        EventFlags::IN,
+    )?;
+    epoll::add(
+        &epoll_fd,
+        &timerfd,
+        EventData::new_u64(TOKEN_TIMER),
+        EventFlags::IN,
+    )?;
+
+    let mut notify = NotifyRegistry::new(mode);
+
+    let mut children = ChildTable::new();
+    let logs = LogRegistry::new();
+    let mut supervisor: Option<Supervisor> = None;
+    let mut control_server: Option<ControlServer> = None;
+    let mut cgroup_cleanup: Option<CgroupManager> = None;
+
+    if let Some(argv) = &cfg.exec {
+        // Milestone 1 development helper: supervise a single command.
+        // No cgroups, supervisor or control socket are used in this raw mode.
+        let label = format!("exec:{}", argv[0]);
+        let spawned = children.spawn(&SpawnRequest {
+            argv,
+            label: &label,
+            cgroup_procs: None,
+            capture_output: false,
+            env: None,
+            working_directory: None,
+            identity: None,
+        })?;
+        log::info(format_args!(
+            "spawned child {} ({label}) cmd={}",
+            spawned.pid,
+            argv.join(" ")
+        ));
+    } else {
+        let units = match supervisor::load_units(
+            &UnitLoader::new(supervisor::resolve_unit_dirs(cfg)),
+            cfg,
+            &supervisor::resolve_enabled_dir(cfg, mode),
+        ) {
+            Ok(units) => units,
+            Err(err) => {
+                log::error(format_args!("{err}"));
+                return Ok(ExitCode::from(1));
+            }
+        };
+        log::info(format_args!("loaded {} unit(s)", units.len()));
+
+        // Cgroups: PID 1 must have them; subreaper falls back to no cgroups
+        // when the delegated cgroup is not writable.
+        let cgroups = match CgroupManager::detect(mode) {
+            Ok(manager) => {
+                log::info(format_args!("cgroups active: {}", manager.base().display()));
+                Some(manager)
+            }
+            Err(err) => {
+                if mode == RunMode::Pid1 {
+                    log::error(format_args!("cgroup setup failed: {err}"));
+                    return Ok(ExitCode::from(1));
+                }
+                log::warn(format_args!(
+                    "cgroups unavailable ({err}); continuing without cgroups"
+                ));
+                None
+            }
+        };
+        cgroup_cleanup = cgroups.clone();
+
+        let loader = UnitLoader::new(supervisor::resolve_unit_dirs(cfg));
+        let enabled_dir = supervisor::resolve_enabled_dir(cfg, mode);
+        let mut sup = match Supervisor::new(units, cgroups, loader, enabled_dir) {
+            Ok(sup) => sup,
+            Err(err) => {
+                log::error(format_args!("{err}"));
+                if let Some(cg) = &cgroup_cleanup {
+                    let _ = cg.remove_base();
+                }
+                notify.cleanup();
+                return Ok(ExitCode::from(1));
+            }
+        };
+
+        // Control socket (runixctl).
+        let socket_path = default_control_socket(cfg, mode);
+        match ControlServer::bind(&socket_path) {
+            Ok(server) => {
+                log::info(format_args!(
+                    "control socket listening: {}",
+                    server.path().display()
+                ));
+                epoll::add(
+                    &epoll_fd,
+                    &server,
+                    EventData::new_u64(TOKEN_CONTROL),
+                    EventFlags::IN,
+                )?;
+                control_server = Some(server);
+            }
+            Err(err) => {
+                if mode == RunMode::Pid1 {
+                    log::error(format_args!(
+                        "cannot bind control socket {}: {err}",
+                        socket_path.display()
+                    ));
+                    if let Some(cg) = &cgroup_cleanup {
+                        let _ = cg.remove_base();
+                    }
+                    notify.cleanup();
+                    return Ok(ExitCode::from(1));
+                }
+                log::warn(format_args!(
+                    "cannot bind control socket {}: {err}; continuing without control socket",
+                    socket_path.display()
+                ));
+            }
+        }
+
+        let mut rt = Runtime {
+            children,
+            logs,
+            epoll: epoll_fd,
+            notify,
+            stop_grace: Duration::from_millis(cfg.stop_grace_ms),
+        };
+
+        sup.start_initial(&mut rt, Instant::now());
+
+        // Optional boot self-test script (used by the Tier 2 VM test).
+        if mode == RunMode::Pid1 && Path::new(paths::BOOT_TEST_SCRIPT).exists() {
+            let argv = vec!["/bin/sh".to_string(), paths::BOOT_TEST_SCRIPT.to_string()];
+            let spawned = rt.children.spawn(&SpawnRequest {
+                argv: &argv,
+                label: "boot-test",
+                cgroup_procs: None,
+                capture_output: false,
+                env: None,
+                working_directory: None,
+                identity: None,
+            })?;
+            log::info(format_args!(
+                "spawned child {} (boot-test) cmd={}",
+                spawned.pid,
+                argv.join(" ")
+            ));
+        }
+
+        supervisor = Some(sup);
+        return run_loop(
+            cfg,
+            mode,
+            signalfd,
+            timerfd,
+            rt,
+            supervisor,
+            control_server,
+            cgroup_cleanup,
+        );
+    }
+
+    let rt = Runtime {
+        children,
+        logs,
+        epoll: epoll_fd,
+        notify,
+        stop_grace: Duration::from_millis(cfg.stop_grace_ms),
+    };
+    run_loop(
+        cfg,
+        mode,
+        signalfd,
+        timerfd,
+        rt,
+        supervisor,
+        control_server,
+        cgroup_cleanup,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loop(
+    cfg: &Config,
+    mode: RunMode,
+    signalfd: OwnedFd,
+    timerfd: OwnedFd,
+    mut rt: Runtime,
+    mut supervisor: Option<Supervisor>,
+    control_server: Option<ControlServer>,
+    cgroup_cleanup: Option<CgroupManager>,
+) -> io::Result<ExitCode> {
+    log::info(format_args!(
+        "entering event loop (tick {} ms)",
+        cfg.tick_ms
+    ));
+
+    let mut events = Vec::with_capacity(MAX_EVENTS);
+    let mut ticks: u64 = 0;
+    let action;
+
+    'outer: loop {
+        // Fire any restart timers that are already due before sleeping.
+        if let Some(sup) = supervisor.as_mut() {
+            sup.process_restarts(&mut rt, Instant::now());
+        }
+
+        // Wake up early for the next scheduled restart (if any).
+        let timeout = match supervisor.as_ref().and_then(|sup| sup.next_deadline()) {
+            Some(deadline) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let ms = wait.as_millis().min(i32::MAX as u128) as i64;
+                Some(Timespec {
+                    tv_sec: ms / 1000,
+                    tv_nsec: (ms % 1000) * 1_000_000,
+                })
+            }
+            None => None,
+        };
+
+        // `ready` is the number of events written into `events`.
+        let ready = epoll::wait(&rt.epoll, spare_capacity(&mut events), timeout.as_ref())?;
+        for event in events.iter().take(ready) {
+            match event.data.u64() {
+                TOKEN_SIGNAL => {
+                    for signo in signals::read_signals(&signalfd)? {
+                        match signo {
+                            libc::SIGCHLD => {
+                                supervisor::reap_and_dispatch(
+                                    supervisor.as_mut(),
+                                    &mut rt,
+                                    Instant::now(),
+                                );
+                            }
+                            libc::SIGTERM | libc::SIGPWR => {
+                                log::info(format_args!(
+                                    "received signal {signo}, shutting down (poweroff)"
+                                ));
+                                action = Action::PowerOff;
+                                break 'outer;
+                            }
+                            libc::SIGINT | libc::SIGQUIT => {
+                                log::info(format_args!(
+                                    "received signal {signo}, shutting down (reboot)"
+                                ));
+                                action = Action::Reboot;
+                                break 'outer;
+                            }
+                            other => {
+                                log::warn(format_args!("unhandled signal {other}"));
+                            }
+                        }
+                    }
+                }
+                TOKEN_TIMER => {
+                    let expirations = drain_timerfd(&timerfd)?;
+                    ticks += expirations;
+                    log::info(format_args!("timer tick {ticks}"));
+                    let now = Instant::now();
+                    rt.logs.flush_drop_notices(now);
+                    if let Some(sup) = supervisor.as_mut() {
+                        sup.check_cgroups(&mut rt, now);
+                    }
+                }
+                TOKEN_CONTROL => {
+                    if let Some(server) = &control_server {
+                        loop {
+                            match server.accept() {
+                                Ok(Some(stream)) => {
+                                    if let Some(sup) = supervisor.as_mut() {
+                                        control::handle_connection(
+                                            stream,
+                                            sup,
+                                            &mut rt,
+                                            Instant::now(),
+                                        );
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    log::warn(format_args!("control socket accept failed: {err}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                token if token >= notify::FIRST_NOTIFY_TOKEN => {
+                    match rt.notify.handle_event(token) {
+                        Ok(Some((unit, pairs))) => {
+                            if let Some(sup) = supervisor.as_mut() {
+                                sup.on_notify(&unit, &pairs, Instant::now());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            log::warn(format_args!("notify socket read failed: {err}"));
+                        }
+                    }
+                }
+                token => {
+                    rt.logs.handle_event(&rt.epoll, token, Instant::now())?;
+                }
+            }
+        }
+        events.clear();
+    }
+
+    // Stage 3: stop services in reverse order, drain logs, stop remaining
+    // children, then unmount and hand control back to the kernel (or exit
+    // cleanly in subreaper mode).
+    if let Some(sup) = supervisor.as_mut() {
+        sup.stop_all(&mut rt, Duration::from_millis(cfg.stop_grace_ms));
+    }
+    let _ = rt.logs.drain_all(&rt.epoll);
+    for child in rt.children.terminate_all(CHILD_STOP_GRACE) {
+        log::info(format_args!("{}", child.describe()));
+    }
+    let _ = rt.logs.drain_all(&rt.epoll);
+
+    // Remove the (now empty) cgroup base directory and notify sockets.
+    if let Some(cg) = &cgroup_cleanup {
+        let _ = cg.remove_base();
+    }
+    rt.notify.cleanup();
+    if let Some(server) = &control_server {
+        server.cleanup();
+        if let Some(parent) = server.path().parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+    if mode == RunMode::Subreaper && cfg.enabled_dir.is_none() {
+        let _ = std::fs::remove_dir_all(supervisor::resolve_enabled_dir(cfg, mode));
+    }
+
+    match mode {
+        RunMode::Pid1 => {
+            log::info(format_args!("unmounting early filesystems"));
+            mounts::unmount_early();
+            unsafe {
+                libc::sync();
+            }
+            let cmd = match action {
+                Action::PowerOff => RebootCommand::PowerOff,
+                Action::Reboot => RebootCommand::Restart,
+            };
+            log::info(format_args!("calling reboot syscall ({cmd:?})"));
+            match rustix::system::reboot(cmd) {
+                Ok(()) => {}
+                Err(e) => {
+                    log::error(format_args!("reboot syscall failed: {e}"));
+                }
+            }
+            // PID 1 must never return to the kernel: exiting PID 1 panics the
+            // kernel. If reboot failed, stay alive forever.
+            loop {
+                std::thread::park();
+            }
+        }
+        RunMode::Subreaper => {
+            log::info(format_args!("subreaper mode: exiting cleanly"));
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}

@@ -1,0 +1,341 @@
+//! Milestone 4 integration tests: NOTIFY_SOCKET readiness, the runixctl
+//! control socket protocol, enable/disable, and enabled-based boot selection.
+
+use runix_core::protocol::Response;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "runix-control-test-{}-{}-{n}",
+        std::process::id(),
+        label
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn send(socket: &Path, request: &str) -> Result<Response, String> {
+    let mut stream = UnixStream::connect(socket).map_err(|e| format!("connect: {e}"))?;
+    stream
+        .write_all(format!("{request}\n").as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
+    let _ = stream.flush();
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|e| format!("read: {e}"))?;
+    Response::parse(&response)
+}
+
+fn wait_for_file(path: &Path, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}: {}",
+            path.display()
+        );
+        sleep(Duration::from_millis(20));
+    }
+}
+
+fn send_ready(runix_pid: u32) {
+    let notify_path = std::env::temp_dir()
+        .join(format!("runix-notify-{runix_pid}"))
+        .join("notify-demo.service.sock");
+    wait_for_file(&notify_path, "notify socket");
+    let sender = UnixDatagram::unbound().unwrap();
+    sender
+        .send_to(b"READY=1\nSTATUS=all systems go\n", &notify_path)
+        .unwrap();
+}
+
+fn status_lines(socket: &Path) -> Vec<String> {
+    match send(socket, "STATUS").unwrap() {
+        Response::Ok(lines) => lines,
+        other => panic!("STATUS failed: {other:?}"),
+    }
+}
+
+fn wait_for_running(socket: &Path) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let lines = status_lines(socket);
+        if lines
+            .iter()
+            .any(|line| line.starts_with("notify-demo.service state=running pid="))
+        {
+            return lines;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "service never reached running: {lines:?}"
+        );
+        sleep(Duration::from_millis(20));
+    }
+}
+
+fn run_instance(root: &Path, args: &[&str], run_for: Duration) -> String {
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let socket = root.join("control.sock");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(root.join("units"))
+        .arg("--enabled-dir")
+        .arg(root.join("enabled"))
+        .arg("--control-socket")
+        .arg(&socket)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    let pid = child.id() as i32;
+    sleep(run_for);
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "runix failed:\n{stderr}");
+    stderr
+}
+
+#[test]
+fn notify_readiness_and_control_lifecycle() {
+    let root = temp_dir("lifecycle");
+    let units = root.join("units");
+    let enabled = root.join("enabled");
+    let socket = root.join("control.sock");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(
+        units.join("notify-demo.service"),
+        r#"
+[Unit]
+Description=Notify demo
+[Service]
+Type=notify
+Restart=no
+ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("notify-demo.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    let runix_pid = child.id();
+
+    wait_for_file(&socket, "control socket");
+    sleep(Duration::from_millis(50));
+
+    // Before READY=1 a Type=notify unit is still `starting`.
+    let lines = status_lines(&socket);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("notify-demo.service state=starting pid=")),
+        "expected starting, got {lines:?}"
+    );
+
+    // START while already starting is idempotent and reports the state.
+    assert_eq!(
+        send(&socket, "START notify-demo.service").unwrap(),
+        Response::Ok(vec![
+            "notify-demo.service: already active (state=starting)".to_string()
+        ])
+    );
+
+    // The service got NOTIFY_SOCKET from runix and READY=1 moves it to running.
+    let expected_socket = std::env::temp_dir()
+        .join(format!("runix-notify-{runix_pid}"))
+        .join("notify-demo.service.sock");
+    send_ready(runix_pid);
+    let lines = wait_for_running(&socket);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("notify-demo.service state=running pid=")),
+        "{lines:?}"
+    );
+
+    assert_eq!(
+        send(&socket, "STOP notify-demo.service").unwrap(),
+        Response::Ok(vec!["notify-demo.service: stopped".to_string()])
+    );
+    let lines = status_lines(&socket);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "notify-demo.service state=stopped pid=-"),
+        "{lines:?}"
+    );
+
+    // enable / disable
+    assert_eq!(
+        send(&socket, "ENABLE notify-demo.service").unwrap(),
+        Response::Ok(vec![format!(
+            "enabled notify-demo.service -> {}",
+            fs::canonicalize(units.join("notify-demo.service"))
+                .unwrap()
+                .display()
+        )])
+    );
+    let link = enabled.join("notify-demo.service");
+    assert!(link.symlink_metadata().is_ok(), "enabled symlink missing");
+    assert_eq!(
+        send(&socket, "DISABLE notify-demo.service").unwrap(),
+        Response::Ok(vec!["disabled notify-demo.service".to_string()])
+    );
+    assert!(
+        link.symlink_metadata().is_err(),
+        "enabled symlink not removed"
+    );
+    assert_eq!(
+        send(&socket, "DISABLE notify-demo.service").unwrap(),
+        Response::Ok(vec!["notify-demo.service: already disabled".to_string()])
+    );
+
+    // start again: requires a fresh READY=1
+    assert_eq!(
+        send(&socket, "START notify-demo.service").unwrap(),
+        Response::Ok(vec!["notify-demo.service: start requested".to_string()])
+    );
+    wait_for_file(&expected_socket, "notify socket after restart");
+    let sender = UnixDatagram::unbound().unwrap();
+    sender.send_to(b"READY=1\n", &expected_socket).unwrap();
+    wait_for_running(&socket);
+
+    // restart
+    assert_eq!(
+        send(&socket, "RESTART notify-demo.service").unwrap(),
+        Response::Ok(vec!["notify-demo.service: restarted".to_string()])
+    );
+    let lines = status_lines(&socket);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("notify-demo.service state=starting pid=")),
+        "expected starting after restart, got {lines:?}"
+    );
+
+    // error cases
+    assert_eq!(
+        send(&socket, "START nope.service").unwrap(),
+        Response::Err("unit not found: nope.service".to_string())
+    );
+    assert_eq!(
+        send(&socket, "FROB nope.service").unwrap(),
+        Response::Err("unknown command: FROB".to_string())
+    );
+
+    unsafe {
+        libc::kill(runix_pid as i32, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(stderr.contains("control socket listening: "), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "runix: notify-demo.service: NOTIFY_SOCKET={}",
+            expected_socket.display()
+        )),
+        "service did not see NOTIFY_SOCKET:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("notify-demo.service: readiness received (READY=1)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("notify-demo.service: status: all systems go"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("control request RESTART notify-demo.service -> OK"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("subreaper mode: exiting cleanly"),
+        "{stderr}"
+    );
+    // cleanup: control socket and notify dir removed
+    assert!(!socket.exists(), "control socket left behind");
+    assert!(
+        !std::env::temp_dir()
+            .join(format!("runix-notify-{runix_pid}"))
+            .exists(),
+        "notify dir left behind"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn enabled_dir_selects_units_at_boot() {
+    let root = temp_dir("enabled");
+    let units = root.join("units");
+    let enabled = root.join("enabled");
+    fs::create_dir_all(&units).unwrap();
+    fs::create_dir_all(&enabled).unwrap();
+    fs::write(
+        units.join("a.service"),
+        "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo a-ran'\n",
+    )
+    .unwrap();
+    fs::write(
+        units.join("b.service"),
+        "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo b-ran'\n",
+    )
+    .unwrap();
+
+    // Only a.service enabled -> boot loads just a.service.
+    std::os::unix::fs::symlink(units.join("a.service"), enabled.join("a.service")).unwrap();
+    let stderr = run_instance(&root, &[], Duration::from_millis(400));
+    assert!(stderr.contains("loaded 1 unit(s)"), "{stderr}");
+    assert!(stderr.contains("runix: a.service: a-ran"), "{stderr}");
+    assert!(!stderr.contains("b.service"), "{stderr}");
+
+    // Nothing enabled -> fallback to all concrete units in the unit dirs.
+    fs::remove_file(enabled.join("a.service")).unwrap();
+    let stderr = run_instance(&root, &[], Duration::from_millis(400));
+    assert!(stderr.contains("loaded 2 unit(s)"), "{stderr}");
+    assert!(stderr.contains("runix: a.service: a-ran"), "{stderr}");
+    assert!(stderr.contains("runix: b.service: b-ran"), "{stderr}");
+
+    let _ = fs::remove_dir_all(&root);
+}

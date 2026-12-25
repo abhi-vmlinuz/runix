@@ -1,0 +1,725 @@
+% ============================================================
+% runix Milestone 4 study notes
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+% --- Packages ---
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+% --- Code listing style ---
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+% --- Extra listing languages not shipped with every TeX Live ---
+\lstdefinelanguage{Rust}{
+  keywords={as, async, await, break, const, continue, crate, else, enum, extern,
+            false, fn, for, if, impl, in, let, loop, match, mod, move, mut, pub,
+            ref, return, self, Self, static, struct, super, trait, true, type,
+            unsafe, use, where, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+}
+
+% --- Header/footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 4}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Metadata ---
+\title{\Large\textbf{runix --- Milestone 4}\\[0.3em]\large Supervisor Refinements, \texttt{NOTIFY\_SOCKET} Readiness and \texttt{runixctl}}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent This document records the work after the Milestone~3 review and
+Milestone~4 of \texttt{runix}. First, three supervisor issues were fixed:
+services now start with a clean environment plus a default \texttt{PATH},
+\texttt{User=}/\texttt{Group=} apply supplementary groups via
+\texttt{setgroups}, and \texttt{Type=oneshot} runs every \texttt{ExecStart=}
+line in order. Then Milestone~4 added \texttt{sd\_notify}/\texttt{NOTIFY\_SOCKET}
+readiness for \texttt{Type=notify} units, a Unix control socket with a
+line-based request/response protocol, the \texttt{runixctl} client
+(\texttt{status}, \texttt{start}, \texttt{stop}, \texttt{restart},
+\texttt{enable}, \texttt{disable}), and enabled-directory based boot
+selection. All checks pass: 130 automated tests, clippy clean, static musl
+builds, and a KVM boot test with 21/21 serial assertions including
+\texttt{runixctl status} executed inside the guest as PID~1.
+\end{abstract}
+
+\thispagestyle{empty}
+\newpage
+
+\tableofcontents
+\newpage
+
+\section{Introduction}
+
+Milestone~3 delivered a process supervisor with cgroup~v2 placement, log
+pipes, restart backoff and start limits. A review of that code identified
+three correctness gaps that were fixed first, then Milestone~4 per
+\texttt{Overview.md} added:
+\begin{enumerate}[nosep]
+  \item \texttt{NOTIFY\_SOCKET} / \texttt{sd\_notify} readiness handling,
+  \item the Unix control socket at \texttt{/run/runix/control.sock} using a
+        lightweight line protocol,
+  \item the \texttt{runixctl} CLI with
+        \texttt{status}/\texttt{start}/\texttt{stop}/\texttt{restart}/
+        \texttt{enable}/\texttt{disable}.
+\end{enumerate}
+
+\section{Starting State}
+
+After Milestone~3 the repository had:
+\begin{itemize}[nosep]
+  \item 101 passing tests (64 \texttt{runix-core} unit, 10 real-unit
+        integration, 16 \texttt{runix} unit, 4 subreaper integration, 7
+        supervisor integration),
+  \item a working supervisor in subreaper and PID~1 mode, static musl builds,
+  \item a Tier 2 \texttt{virsh} boot test with 18/18 assertions,
+  \item \texttt{runixctl} still a \texttt{Hello, world!} placeholder.
+\end{itemize}
+The Milestone~3 review left these open items:
+\begin{enumerate}[nosep]
+  \item services inherited \texttt{runix}'s environment instead of a clean one,
+  \item \texttt{User=}/\texttt{Group=} set only uid/gid, not supplementary
+        groups,
+  \item \texttt{Type=oneshot} only ran the first of multiple
+        \texttt{ExecStart=} lines,
+  \item \texttt{Type=notify} was treated as \texttt{simple} (no readiness),
+  \item \texttt{Type=forking} readiness is still approximated,
+  \item \texttt{ExecStartPre=}/\texttt{ExecStop=} output bypasses service log
+        pipes,
+  \item drop-in directories (\texttt{<unit>.d/*.conf}) are not supported,
+  \item non-cgroup fallback only kills the main pid,
+  \item start limit constants are hardcoded.
+\end{enumerate}
+Items 1--4 are addressed in this milestone; items 5--9 remain listed for
+Milestone~5 and beyond.
+
+\section{Part A: Fixing the Milestone 3 Review Findings}
+
+\subsection{Clean service environment}
+\textbf{Problem:} \texttt{ChildTable::spawn} applied \texttt{cmd.envs(...)}
+without clearing the inherited environment. In subreaper mode a service saw
+the invoking user's entire environment; in PID~1 it saw the kernel's minimal
+environment. systemd starts units with a controlled environment plus defaults.
+
+\textbf{Fix:} \texttt{crates/runix/src/children.rs} now clears the environment
+and sets a default \texttt{PATH} before applying the unit environment:
+\begin{lstlisting}[language=Rust, caption={Clean environment in ChildTable::spawn}]
+/// Default `PATH` given to services when the unit does not override it.
+pub const DEFAULT_SERVICE_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+// Start from a clean environment (like systemd): only a default PATH
+// plus the unit's configured Environment=/EnvironmentFile= entries.
+cmd.env_clear();
+cmd.env("PATH", DEFAULT_SERVICE_PATH);
+if let Some(env) = req.env {
+    cmd.envs(env.iter());
+}
+\end{lstlisting}
+Because \texttt{Environment=} is applied after the default, a unit can still
+override \texttt{PATH}. The new integration test
+\texttt{service\_environment\_is\_clean\_and\_unit\_env\_applies} spawns
+\texttt{runix} with \texttt{RUNIX\_LEAK\_TEST=should-not-leak} and a unit
+containing \texttt{Environment=CUSTOM=hello} and
+\texttt{ExecStart=/bin/sh -c 'echo "leak=\$\$RUNIX\_LEAK\_TEST
+custom=\$\$CUSTOM path=\$\$PATH"'}. It asserts the output is:
+\begin{lstlisting}[caption={Clean environment test assertion}]
+runix: env.service: leak= custom=hello path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+\end{lstlisting}
+and that \texttt{should-not-leak} never appears. (Note the \texttt{\$\$}
+escape: the unit parser turns \texttt{\$\$} into a literal \texttt{\$} so the
+shell expands the variable at runtime.)
+
+\subsection{Supplementary groups for \texttt{User=} and \texttt{Group=}}
+\textbf{Problem:} \texttt{CommandExt::uid}/\texttt{gid} changed only the
+primary uid/gid; supplementary groups were left as \texttt{runix}'s.
+
+\textbf{Fix:} \texttt{crates/runix/src/users.rs} now resolves a whole
+\texttt{Identity} in the parent process and applies it between fork and exec
+with only async-signal-safe syscalls:
+\begin{lstlisting}[language=Rust, caption={Identity resolution and child application}]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Identity {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub groups: Vec<u32>,
+}
+
+pub fn resolve_identity(user: Option<&str>, group: Option<&str>) -> io::Result<Identity> {
+    // User= -> lookup_user_entry -> (uid, primary gid, passwd name)
+    // user_groups(name, gid) uses libc::getgrouplist (grows buffer on retry)
+    // Group= overrides gid, else primary gid from passwd
+}
+
+pub unsafe fn apply_in_child(identity: &Identity) -> io::Result<()> {
+    let euid = libc::geteuid();
+    let egid = libc::getegid();
+    let changing_uid = identity.uid.is_some_and(|uid| uid != euid);
+    let changing_gid = identity.gid.is_some_and(|gid| gid != egid);
+    if changing_uid && !identity.groups.is_empty() {
+        // groups is Vec<u32> == Vec<gid_t> on Linux; no allocation in child
+        let groups = identity.groups.as_ptr().cast::<libc::gid_t>();
+        if libc::setgroups(identity.groups.len(), groups) != 0 {
+            return Err(io::Error::from_raw_os_error(*libc::__errno_location()));
+        }
+    }
+    if changing_gid { libc::setgid(...)?; }
+    if changing_uid { libc::setuid(...)?; }
+    Ok(())
+}
+\end{lstlisting}
+\texttt{Command::pre\_exec} in \texttt{children.rs} applies, in order:
+\texttt{signals::reset\_mask\_in\_child()} $\to$
+\texttt{cgroups::write\_self\_pid\_to()} $\to$
+\texttt{users::apply\_in\_child()}. Writing the cgroup pid happens before
+dropping privileges, so unprivileged units are still placed correctly.
+Unit tests cover identity resolution for root, group-only and default
+identities, unknown names, and a forked no-op \texttt{apply\_in\_child}; the
+integration test \texttt{user\_and\_group\_directives\_accept\_current\_identity}
+runs a unit with \texttt{User=<euid>} and \texttt{Group=<egid>}. Changing to a
+different uid is only possible as root and is not exercised by host tests.
+
+\subsection{\texttt{Type=oneshot} with multiple \texttt{ExecStart=} lines}
+\textbf{Problem:} \texttt{Supervisor::start\_service} warned and used only
+\texttt{exec\_start.first()}.
+
+\textbf{Fix:} \texttt{Service} now has \texttt{pending\_exec:
+VecDeque<ExecCommand>}. \texttt{start\_service} spawns the first line and
+stores the rest; when a oneshot main process exits with code 0,
+\texttt{on\_child\_exit} pops the next command and spawns it in the same cgroup,
+concatenating log pipes under the same unit name. When the last one exits 0 the
+unit moves to \texttt{Stopped} (unless \texttt{Restart=always}). A non-zero
+exit clears the queue and follows the normal failure/restart path. Multiple
+\texttt{ExecStart=} lines on non-oneshot units still warn and use the first,
+matching systemd's restriction.
+
+The new integration test \texttt{oneshot\_runs\_all\_execstart\_lines\_in\_order}
+runs three \texttt{ExecStart=} lines, asserts the output order
+\texttt{part1}, \texttt{part2}, \texttt{part3}, three
+\texttt{started multi.service (pid ...)} lines, one final
+\texttt{stopped}, and no scheduled restart.
+
+\section{Part B: Milestone 4 --- Readiness, Control Socket and runixctl}
+
+\subsection{New and changed files}
+\begin{lstlisting}[caption={Milestone 4 file map}]
+crates/runix-core/src/protocol.rs    + Request/Response line protocol + tests
+crates/runix-core/src/units/mod.rs   ~ pub use ExecCommand
+crates/runix-core/src/cli.rs         ~ --enabled-dir, --control-socket
+crates/runix/src/notify.rs           + NotifyRegistry, NOTIFY_SOCKET datagram parsing
+crates/runix/src/control.rs          + ControlServer, connection handling
+crates/runix/src/supervisor.rs       ~ Runtime, notify handling, control requests,
+                                         oneshot queue, clean env, Identity
+crates/runix/src/children.rs         ~ env_clear + default PATH, Identity in pre_exec
+crates/runix/src/users.rs            ~ Identity, getgrouplist, apply_in_child
+crates/runix/src/event_loop.rs       ~ notify/control tokens, startup/shutdown cleanup
+crates/runixctl/src/main.rs          ~ full CLI client (was Hello, world!)
+crates/runixctl/Cargo.toml           ~ depends on runix-core
+crates/runix/tests/control.rs        + 2 control/notify integration tests
+crates/runix/tests/supervisor.rs     + 3 tests (oneshot multi, clean env, identity)
+scripts/mk-initramfs.sh              ~ installs runixctl into the image
+scripts/boot-test.sh                 ~ runs runixctl status inside PID 1
+scripts/virsh-test.sh                ~ 21 serial assertions
+scripts/boot-test.sh / units/boot-demo.service (from Milestone 3)
+\end{lstlisting}
+
+Additional CLI options (Milestone 4):
+\begin{table}[h]
+\centering
+\caption{New CLI options}
+\begin{tabular}{p{0.28\textwidth}p{0.62\textwidth}}
+\toprule
+Option & Meaning \\
+\midrule
+\texttt{--enabled-dir <DIR>} & Directory holding enabled-unit symlinks. Defaults: \texttt{/etc/runix/enabled} in PID~1, \texttt{<tmp>/runix-enabled-<pid>} in subreaper mode. \\
+\texttt{--control-socket <PATH>} & Control socket path. Defaults: \texttt{/run/runix/control.sock} in PID~1, \texttt{<tmp>/runix-control-<pid>.sock} in subreaper mode. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{\texttt{NOTIFY\_SOCKET} implementation}
+For every \texttt{Type=notify} unit \texttt{NotifyRegistry} binds a per-unit
+Unix datagram socket:
+\begin{table}[h]
+\centering
+\caption{Notify socket paths}
+\begin{tabular}{ll}
+\toprule
+Mode & Path \\
+\midrule
+PID 1 & \texttt{/run/runix/notify/<sanitized-unit>.sock} \\
+Subreaper & \texttt{<tmp>/runix-notify-<pid>/<sanitized-unit>.sock} \\
+\bottomrule
+\end{tabular}
+\end{table}
+Long unit names are truncated and hashed so the socket file name stays within
+\texttt{sockaddr\_un::sun\_path} limits. The notify directory is created
+lazily on first registration, so runs without notify units create no files.
+The absolute path is exported in the service environment as
+\texttt{NOTIFY\_SOCKET} (in addition to the unit's
+\texttt{Environment=}/\texttt{EnvironmentFile=}). The socket is registered in
+epoll with tokens starting at \texttt{FIRST\_NOTIFY\_TOKEN = 1\_000\_000}.
+
+\textbf{Datagram parsing.} \texttt{parse\_notify\_datagram(data) -> Vec<(String,
+String)>} splits on lines, ignores blank lines and lines without \texttt{=},
+and handles values containing \texttt{=}. Unit tests:
+\texttt{parses\_sd\_notify\_datagram},
+\texttt{parses\_multiple\_and\_ignores\_bad\_lines},
+\texttt{parses\_empty\_datagram}, \texttt{socket\_file\_names\_are\_bounded},
+\texttt{registry\_binds\_and\_cleans\_up}.
+
+\textbf{Supervisor handling} (\texttt{Supervisor::on\_notify}):
+\begin{table}[h]
+\centering
+\caption{sd\_notify fields handled}
+\begin{tabular}{p{0.22\textwidth}p{0.64\textwidth}}
+\toprule
+Field & Behavior \\
+\midrule
+\texttt{READY=1} & For \texttt{Type=notify} in state \texttt{Starting}: transitions to \texttt{Running} and logs \texttt{<unit>: readiness received (READY=1)}. In other states logs that it was ignored. For non-notify types logs a warning. \\
+\texttt{STATUS=...} & Logs \texttt{<unit>: status: ...} \\
+\texttt{RELOADING=1} & Logs \texttt{<unit>: RELOADING=1} \\
+\texttt{STOPPING=1} & Logs \texttt{<unit>: STOPPING=1} \\
+\texttt{WATCHDOG=1} & Accepted and ignored (watchdogs not implemented yet) \\
+\texttt{MAINPID=...} & If it differs from the spawned pid, warns and ignores it \\
+unknown key & Logs \texttt{<unit>: notify KEY=VALUE} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{State behavior.} A \texttt{Type=notify} service is spawned, logged as
+\texttt{started <unit> (pid N, cgroup=...)} followed by the warning
+\texttt{<unit>: waiting for READY=1 on NOTIFY\_SOCKET}, and stays in state
+\texttt{Starting} until \texttt{READY=1}. \texttt{runixctl status} therefore
+shows \texttt{state=starting} before READY and \texttt{state=running}
+afterwards. If the process exits before READY, the normal failure/restart
+logic applies. The per-unit socket is unregistered and removed when the
+service exits or stops.
+
+\subsection{Control protocol (\texttt{runix-core/src/protocol.rs})}
+The protocol is a line protocol, one request per connection:
+\begin{itemize}
+  \item client writes one line terminated by \texttt{\textbackslash n},
+        maximum \texttt{MAX\_REQUEST\_LEN = 4096} bytes,
+  \item server replies with either \texttt{OK} plus zero or more payload lines,
+        or \texttt{ERR <message>}, and closes the connection; EOF frames the
+        response.
+\end{itemize}
+\begin{lstlisting}[caption={Protocol examples}]
+> STATUS
+OK
+notify-demo.service state=running pid=47802
+simple-demo.service state=stopped pid=-
+
+> START nope.service
+ERR unit not found: nope.service
+
+> STOP simple-demo.service
+OK
+simple-demo.service: stopped
+\end{lstlisting}
+\texttt{Request} variants: \texttt{Status}, \texttt{Start(String)},
+\texttt{Stop(String)}, \texttt{Restart(String)}, \texttt{Enable(String)},
+\texttt{Disable(String)}. Parsing is case-insensitive on the command word and
+rejects missing/extra arguments with messages such as
+\texttt{START requires a unit name} or \texttt{STATUS takes no arguments}.
+\texttt{Response} is \texttt{Ok(Vec<String>)} or \texttt{Err(String)}.
+Serialization/parsing is implemented in \texttt{to\_wire()}/\texttt{parse()} and
+covered by 6 unit tests (\texttt{request\_roundtrip},
+\texttt{request\_parsing\_is\_case\_insensitive\_and\_tolerant},
+\texttt{request\_parse\_errors}, \texttt{response\_roundtrip},
+\texttt{response\_parse\_errors}, \texttt{display\_formats}).
+
+\subsection{Control server and event loop integration}
+\texttt{crates/runix/src/control.rs}:
+\begin{lstlisting}[language=Rust, caption={ControlServer essentials}]
+pub struct ControlServer { listener: UnixListener, path: PathBuf }
+
+pub fn bind(path: &Path) -> io::Result<Self> {
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    // remove stale socket file if it exists
+    let listener = UnixListener::bind(path)?;
+    listener.set_nonblocking(true)?;
+    Ok(Self { listener, path: path.to_path_buf() })
+}
+
+pub fn accept(&self) -> io::Result<Option<UnixStream>> {
+    // WouldBlock / EINTR -> Ok(None), otherwise Ok(Some(stream))
+}
+
+pub fn handle_connection(
+    mut stream: UnixStream,
+    supervisor: &mut Supervisor,
+    rt: &mut Runtime,
+    now: std::time::Instant,
+) {
+    // set read/write timeouts (5s), read bounded request line,
+    // parse via Request::parse, dispatch to supervisor.handle_request(),
+    // write response.to_wire() and flush
+}
+\end{lstlisting}
+The listener is registered in epoll with token 3 (\texttt{TOKEN\_CONTROL}). On
+every event, the loop accepts connections until \texttt{WouldBlock} and handles
+each one. Requests are logged as
+\texttt{control request <REQUEST> -> OK (N line(s))} or
+\texttt{control request <REQUEST> -> ERR <message>}.
+
+\textbf{Startup order in \texttt{event\_loop::run}:}
+\begin{enumerate}[nosep]
+  \item create epoll, signalfd, timerfd; create \texttt{NotifyRegistry} (lazy
+        directory),
+  \item if \texttt{-- COMMAND} was given: spawn the helper child (no
+        supervisor, no control socket),
+  \item otherwise: load units (explicit UNIT args $\to$ enabled dir $\to$
+        all concrete units), detect cgroups, build \texttt{Supervisor}, bind the
+        control socket and register it in epoll, then
+        \texttt{start\_initial()}, then spawn the boot-test script (PID~1),
+  \item enter the event loop.
+\end{enumerate}
+\textbf{Shutdown order:} stop services in reverse order (state machine +
+cgroups), drain log pipes, terminate unmanaged children, drain logs again,
+remove cgroup base, clean up notify sockets/dir, remove control socket (and its
+parent dir if empty), remove the temporary enabled dir in subreaper mode, then
+unmount and reboot (PID~1) or exit~0 (subreaper).
+
+\subsection{\texttt{runixctl} client}
+\texttt{crates/runixctl/src/main.rs} depends on \texttt{runix-core} for the
+protocol and default socket path. Usage:
+\begin{lstlisting}[language=bash, caption={runixctl usage}]
+runixctl [--socket <PATH>] <COMMAND> [UNIT]
+
+  status              Show state and pid of all loaded units
+  start <UNIT>       Start a unit
+  stop <UNIT>        Stop a unit (ExecStop, SIGTERM, grace, then cgroup.kill)
+  restart <UNIT>     Stop then start a unit
+  enable <UNIT>      Enable a unit (symlink in the enabled directory)
+  disable <UNIT>     Disable a unit (remove the enabled symlink)
+\end{lstlisting}
+Exit codes: 0 on \texttt{OK}, 1 on server error or connection failure, 2 on
+usage errors. Errors go to stderr prefixed with \texttt{runixctl: }.
+
+\texttt{Cli::parse} is unit tested (\texttt{parses\_commands},
+\texttt{parses\_socket\_and\_help}, \texttt{rejects\_bad\_input}),
+\texttt{send\_request} is tested against an in-process fake Unix listener
+(\texttt{send\_request\_roundtrip\_with\_fake\_server},
+\texttt{send\_request\_connection\_error}).
+
+\subsection{Enable/disable and boot selection}
+\texttt{ENABLE <unit>} finds the unit file through the loader, creates the
+enabled directory if needed, and creates a symlink
+\texttt{<enabled-dir>/<unit> -> <canonical unit file>}; an existing link is
+replaced. \texttt{DISABLE <unit>} removes the symlink and is idempotent
+(\texttt{<unit>: already disabled} when absent).
+
+Boot selection in \texttt{load\_units}:
+\begin{table}[h]
+\centering
+\caption{Which units get loaded at startup}
+\begin{tabular}{p{0.40\textwidth}p{0.50\textwidth}}
+\toprule
+Situation & Units loaded \\
+\midrule
+\texttt{UNIT...} arguments given & those units, in argument order, deduplicated by canonical name (template fallback supported) \\
+No UNIT args, enabled dir has entries & the enabled unit names, sorted \\
+No UNIT args, enabled dir empty/absent & all concrete \texttt{*.service} files in \texttt{--unit-dir} directories, sorted by name \\
+\bottomrule
+\end{tabular}
+\end{table}
+The fallback keeps the Milestone~3 VM test working (it installs
+\texttt{boot-demo.service} in \texttt{/etc/runix/units} without an enabled
+symlink). The integration test \texttt{enabled\_dir\_selects\_units\_at\_boot}
+verifies both branches: with only \texttt{a.service} symlinked, boot reports
+\texttt{loaded 1 unit(s)} and only \texttt{a-ran}; after removing the symlink,
+boot reports \texttt{loaded 2 unit(s)} and both \texttt{a-ran} and
+\texttt{b-ran}.
+
+\subsection{Manual end-to-end verification}
+Two units were created under \texttt{/tmp/opencode/m4/units}:
+\begin{lstlisting}[caption={notify-demo.service and simple-demo.service}]
+# notify-demo.service
+[Unit]
+Description=Notify demo
+[Service]
+Type=notify
+Restart=no
+ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
+
+# simple-demo.service
+[Unit]
+Description=Simple demo
+[Service]
+Type=simple
+Restart=no
+ExecStart=/bin/sh -c 'echo simple-ran; exec sleep 30'
+\end{lstlisting}
+\texttt{runix} was started with
+\texttt{--unit-dir /tmp/opencode/m4/units --enabled-dir /tmp/opencode/m4/enabled
+--control-socket /tmp/opencode/m4/control.sock} and driven with
+\texttt{runixctl}. Observed output:
+\begin{lstlisting}[language=bash, caption={runixctl session}]
+--- status before READY
+notify-demo.service state=starting pid=47802
+simple-demo.service state=running pid=47807
+rc=0
+--- send READY + STATUS
+sent to /tmp/runix-notify-47800/notify-demo.service.sock
+--- status after READY
+notify-demo.service state=running pid=47802
+simple-demo.service state=running pid=47807
+rc=0
+--- stop simple-demo
+simple-demo.service: stopped
+rc=0
+--- status after stop
+notify-demo.service state=running pid=47802
+simple-demo.service state=stopped pid=-
+rc=0
+--- restart simple-demo
+simple-demo.service: restarted
+rc=0
+--- enable / disable
+enabled simple-demo.service -> /tmp/opencode/m4/units/simple-demo.service
+rc=0
+disabled simple-demo.service
+rc=0
+--- error case
+runixctl: unit not found: nope.service
+rc=1
+runix exit=0
+\end{lstlisting}
+The corresponding runix log (excerpt) shows readiness, control requests and
+clean shutdown:
+\begin{lstlisting}[caption={runix log excerpt}]
+runix: control socket listening: /tmp/opencode/m4/control.sock
+runix: notify-demo.service: state stopped -> starting
+runix: started notify-demo.service (pid 47802, cgroup=.../runix-47800/notify-demo.service)
+runix: warning: notify-demo.service: waiting for READY=1 on NOTIFY_SOCKET
+runix: simple-demo.service: state stopped -> starting
+runix: started simple-demo.service (pid 47807, cgroup=.../runix-47800/simple-demo.service)
+runix: simple-demo.service: state starting -> running
+runix: entering event loop (tick 200 ms)
+runix: notify-demo.service: NOTIFY_SOCKET=/tmp/runix-notify-47800/notify-demo.service.sock
+runix: simple-demo.service: simple-ran
+runix: control request STATUS -> OK (2 line(s))
+runix: notify-demo.service: state starting -> running
+runix: notify-demo.service: readiness received (READY=1)
+runix: notify-demo.service: status: all systems go
+runix: control request STATUS -> OK (2 line(s))
+runix: stopping simple-demo.service: sending SIGTERM to 1 process(es)
+runix: simple-demo.service: state stopping -> stopped
+runix: control request STOP simple-demo.service -> OK (1 line(s))
+runix: control request STATUS -> OK (2 line(s))
+runix: started simple-demo.service (pid 47831, cgroup=.../runix-47800/simple-demo.service)
+runix: control request RESTART simple-demo -> OK (1 line(s))
+runix: control request ENABLE simple-demo.service -> OK (1 line(s))
+runix: control request DISABLE simple-demo.service -> OK (1 line(s))
+runix: control request START nope.service -> ERR unit not found: nope.service
+runix: received signal 15, shutting down (poweroff)
+...
+runix: subreaper mode: exiting cleanly
+\end{lstlisting}
+
+\subsection{Automated tests added in Milestone 4}
+\begin{table}[h]
+\centering
+\caption{Milestone 4 test additions}
+\begin{tabular}{p{0.44\textwidth}p{0.46\textwidth}}
+\toprule
+Test & Verifies \\
+\midrule
+\multicolumn{2}{l}{\textbf{\texttt{crates/runix/tests/control.rs}}} \\
+\texttt{notify\_readiness\_and\_control\_lifecycle} & Type=notify starts in \texttt{starting}; \texttt{NOTIFY\_SOCKET} is exported; \texttt{READY=1} + \texttt{STATUS=} move it to \texttt{running}; \texttt{STATUS}, \texttt{STOP}, \texttt{START}, \texttt{RESTART}; \texttt{ENABLE}/\texttt{DISABLE} create/remove the symlink; unknown unit/command return \texttt{ERR}; shutdown cleans socket and notify dir \\
+\texttt{enabled\_dir\_selects\_units\_at\_boot} & Enabled dir with one entry loads only that unit; empty enabled dir falls back to all concrete units \\
+\hline
+\multicolumn{2}{l}{\textbf{\texttt{crates/runix/tests/supervisor.rs}}} \\
+\texttt{oneshot\_runs\_all\_execstart\_lines\_in\_order} & Three ExecStart lines run in order, 3 starts logged, one final stop, no restart \\
+\texttt{service\_environment\_is\_clean\_and\_unit\_env\_applies} & Inherited env is cleared; unit Environment= applies; default PATH is used \\
+\texttt{user\_and\_group\_directives\_accept\_current\_identity} & User=/Group= with current uid/gid resolve and spawn successfully \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Tier 2 VM test extension}
+\texttt{scripts/mk-initramfs.sh} now installs \texttt{runixctl} as
+\texttt{/bin/runixctl} in the initramfs. \texttt{scripts/boot-test.sh} runs
+\texttt{/bin/runixctl status} from inside the VM and checks that the output
+contains \texttt{boot-demo.service state=running}. \texttt{scripts/virsh-test.sh}
+now asserts 21 markers, adding:
+\begin{lstlisting}[caption={New VM serial assertions}]
+PASS: found 'control socket listening: /run/runix/control.sock'
+PASS: found 'BOOT_TEST: runixctl status ok'
+PASS: found 'BOOT_TEST: status: boot-demo.service state=running pid='
+== BOOT TEST PASSED
+\end{lstlisting}
+The runixctl request is handled by the PID~1 event loop while the boot-test
+script is still running, proving the control socket works in PID~1 mode without
+a host.
+
+\section{Problems Hit and Lessons Learned}
+\begin{enumerate}
+  \item \textbf{\texttt{\$NOTIFY\_SOCKET} inside \texttt{ExecStart=} is
+        expanded by the unit parser at parse time.} The unit environment does
+        not yet contain \texttt{NOTIFY\_SOCKET} (it is injected at start time),
+        so a unit line like
+        \texttt{ExecStart=/bin/sh -c 'echo \$NOTIFY\_SOCKET'} is expanded to an
+        empty string and the shell never sees the variable. To defer expansion
+        to the shell, write \texttt{\$\$NOTIFY\_SOCKET} (the parser turns
+        \texttt{\$\$} into a literal \texttt{\$}), or use the \texttt{env}
+        command. Real \texttt{Type=notify} clients read
+        \texttt{getenv("NOTIFY\_SOCKET")} at runtime, so they are unaffected;
+        only shell snippets in unit files need the double dollar.
+  \item \textbf{\texttt{Type=notify} must stay in \texttt{Starting} until
+        \texttt{READY=1}.} The first implementation set state to
+        \texttt{Running} immediately after spawn; the readiness handler then
+        saw \texttt{Running} and ignored \texttt{READY=1}. Fixed by branching on
+        \texttt{ServiceType::Notify} in \texttt{start\_service}; the
+        \texttt{waiting\_for\_READY} warning is now logged and the transition
+        happens only on \texttt{READY=1}.
+  \item \textbf{``Already running'' was misleading for a not-yet-ready unit.}
+        \texttt{START} on a \texttt{Type=notify} unit in \texttt{Starting}
+        now replies \texttt{<unit>: already active (state=starting)}.
+  \item \textbf{Lazy notify directory creation.} Creating
+        \texttt{<tmp>/runix-notify-<pid>} eagerly in \texttt{NotifyRegistry::new}
+        left one empty directory behind for every run that exited before the
+        shutdown cleanup (for example the unknown-unit fatal-error test
+        created one per \texttt{cargo test} run). The directory is now created
+        in \texttt{register()} only for \texttt{Type=notify} units, and removed
+        on shutdown. After a full test run both
+        \texttt{/tmp/runix-notify-*} and \texttt{runix-*} cgroup directories
+        are empty (verified with count 0).
+  \item \textbf{Token ranges in epoll.} Tokens 1--3 are reserved for
+        signal/timer/control, service log pipes start at 1000, notify sockets
+        start at 1\_000\_000. The event loop dispatches by range, so adding a
+        future subsystem only needs a new constant.
+  \item \textbf{Control socket framing.} One request per connection with EOF as
+        the response terminator keeps the protocol trivial to implement and
+        test; \texttt{read\_request} enforces the 4096-byte limit and socket
+        read/write timeouts (5\,s server, 30\,s client) prevent a stuck client
+        from blocking the event loop.
+  \item \textbf{Control socket and notify cleanup.} \texttt{runixctl} creates
+        no files, but \texttt{runix} removes both the control socket and the
+        notify dir on shutdown; the parent directory is removed only if empty.
+  \item \textbf{Clean environment changes test expectations.} Services no
+        longer see host variables; the integration test explicitly verifies a
+        variable set on the runix process does not leak. \texttt{ExecStartPre=}
+        and \texttt{ExecStop=} inherit the console (not the service log pipe),
+        so their output appears without the \texttt{runix: <unit>:} prefix.
+  \item \textbf{Non-root identity changes need root.} \texttt{resolve\_identity}
+        and the child \texttt{setgroups}/\texttt{setgid}/\texttt{setuid} path
+        can only be exercised end to end as root; host tests cover identity
+        resolution, the no-op path, and same-identity spawn. Root-path
+        integration belongs to the Milestone~5 VM.
+\end{enumerate}
+
+\section{Results}
+\begin{lstlisting}[language=bash, caption={cargo test --workspace (summary)}]
+running 28 tests
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+running 10 tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.50s
+running 71 tests
+test result: ok. 71 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 10 tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+\end{lstlisting}
+
+\begin{table}[h]
+\centering
+\caption{Final verification matrix after Milestone 4}
+\begin{tabular}{p{0.30\textwidth}p{0.38\textwidth}p{0.20\textwidth}}
+\toprule
+Check & Command & Result \\
+\midrule
+\texttt{runix} unit tests & \texttt{cargo test --workspace} & 28 passed \\
+Control/notify integration & \texttt{cargo test --workspace} & 2 passed (0.80\,s) \\
+Subreaper integration & \texttt{cargo test --workspace} & 4 passed (0.90\,s) \\
+Supervisor integration & \texttt{cargo test --workspace} & 10 passed (2.50\,s) \\
+\texttt{runix-core} unit tests & \texttt{cargo test --workspace} & 71 passed \\
+Real-unit integration & \texttt{cargo test --workspace} & 10 passed \\
+\texttt{runixctl} unit tests & \texttt{cargo test --workspace} & 5 passed \\
+Clippy & \texttt{cargo clippy --workspace --all-targets} & 0 warnings \\
+Static musl build & \texttt{./scripts/build-musl.sh} & runix 677\,K, runixctl 385\,K, both statically linked \\
+Initramfs & \texttt{./scripts/mk-initramfs.sh} & 1\,408\,218 bytes \\
+Tier 2 KVM boot & \texttt{./scripts/virsh-test.sh} & BOOT TEST PASSED (21/21) \\
+Leftover state & \texttt{ls -d .../runix-*} / \texttt{/tmp/runix-notify-*} & 0 / 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Total automated tests: 130} (28 + 2 + 4 + 10 + 71 + 10 + 5).
+
+\section{Next Steps}
+\begin{itemize}
+  \item \textbf{Milestone 5: real rootfs validation.} Boot a Void or Alpine VM
+        with \texttt{init=/sbin/runix} and test real units end to end
+        (\texttt{sshd}, \texttt{chronyd}, \texttt{nginx}, \texttt{dbus}).
+  \item \textbf{Remaining review items for Milestones 5+:}
+        \begin{itemize}[nosep]
+          \item \texttt{Type=forking} readiness should read \texttt{PIDFile=}
+                and/or watch \texttt{cgroup.events} \texttt{populated}.
+          \item Drop-in directories \texttt{<unit>.d/*.conf}.
+          \item \texttt{ExecStartPre=}/\texttt{ExecStop=} log capture through
+                the unit log pipeline.
+          \item Configurable start limit / stable uptime (systemd
+                \texttt{StartLimitBurst=}, \texttt{StartLimitIntervalSec=}).
+          \item Non-cgroup fallback should track process groups explicitly if
+                cgroups are unavailable.
+          \item Optional native \texttt{X-Runix-*} extension namespace and
+                later a second parser over the same internal \texttt{Unit} IR.
+        \end{itemize}
+\end{itemize}
+
+\section{Conclusion}
+\noindent Milestones~3 and~4 are now complete and integrated. \texttt{runix}
+supervises services with real cgroups, bounded non-blocking logging, restart
+backoff and start limits; services run with a clean environment and proper
+identity resolution; \texttt{Type=notify} units signal readiness through
+per-unit \texttt{NOTIFY\_SOCKET} datagram sockets; and \texttt{runixctl}
+controls the supervisor over a Unix socket from both the host and inside a
+KVM guest booted with \texttt{runix} as PID~1.
+
+\end{document}

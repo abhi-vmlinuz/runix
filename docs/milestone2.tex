@@ -1,0 +1,791 @@
+% ============================================================
+% runix Milestone 2 study notes
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+% --- Packages ---
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+% --- Code listing style ---
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+% --- Extra listing languages not shipped with every TeX Live ---
+\lstdefinelanguage{Rust}{
+  keywords={as, async, await, break, const, continue, crate, else, enum, extern,
+            false, fn, for, if, impl, in, let, loop, match, mod, move, mut, pub,
+            ref, return, self, Self, static, struct, super, trait, true, type,
+            unsafe, use, where, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+}
+
+% --- Header/footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 2}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Metadata ---
+\title{\Large\textbf{runix --- Milestone 2}\\[0.3em]\large \texttt{.service} Parser, Environment and Specifier Expansion, and the Dependency DAG}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent This document records the work for Milestone~2 of \texttt{runix}:
+the pure-Rust \texttt{runix-core} unit subsystem. It adds real systemd unit
+fixtures, a \texttt{.service} parser covering the MVP directive set plus
+systemd quoting, specifiers (\texttt{\%i}, \texttt{\%n}, \texttt{\%I}, \ldots),
+environment substitution (\texttt{\$VAR}, \texttt{\$\{VAR\}}, \texttt{\$MAINPID}),
+\texttt{EnvironmentFile=} handling and command prefixes, a deterministic
+dependency graph with cycle detection, and template unit instantiation.
+All checks pass: 60 \texttt{runix-core} unit tests, 10 integration tests
+against real upstream units, 4 \texttt{runix} binary integration tests,
+clippy clean, static musl build, and the KVM boot test from Milestone~1 still
+passing.
+\end{abstract}
+
+\thispagestyle{empty}
+\newpage
+
+\tableofcontents
+\newpage
+
+\section{Introduction}
+
+Milestone~1 delivered a bootable PID~1 skeleton and a subreaper test mode.
+Milestone~2 gives \texttt{runix} the ability to understand systemd
+\texttt{.service} files: parse them into typed service definitions, resolve
+templates and environment, and build an in-memory DAG whose start/stop order
+is deterministic and whose cycles are reported with an explicit path.
+
+The scope follows \texttt{Overview.md} Section~5 (MVP directives) and the
+review decision recorded in Milestone~1: test against \emph{real} upstream
+units from the start, and treat unsupported directives as warnings rather
+than fatal errors.
+
+\section{Starting State}
+
+\subsection{Repository after Milestone 1}
+\begin{itemize}[nosep]
+  \item \texttt{crates/runix-core} contained \texttt{lib.rs}, \texttt{paths.rs},
+        \texttt{state.rs} (\texttt{RunMode}, \texttt{ServiceState},
+        \texttt{ChildExit}) and \texttt{cli.rs} (\texttt{Config}).
+  \item \texttt{crates/runix} was a working PID~1/subreaper daemon
+        (\texttt{main.rs}, \texttt{mounts.rs}, \texttt{signals.rs},
+        \texttt{children.rs}, \texttt{event\_loop.rs}, \texttt{panic\_guard.rs}).
+  \item There was no \texttt{units/} directory and \texttt{runix-core}
+        had no parser yet.
+  \item 12 core unit tests and 4 \texttt{runix} integration tests passed.
+\end{itemize}
+
+\subsection{Goals of Milestone 2}
+\begin{enumerate}[nosep]
+  \item Parse \texttt{[Unit]}, \texttt{[Service]} and \texttt{[Install]}
+        sections with systemd-compatible syntax.
+  \item Implement the MVP directive scope while never failing on unknown
+        directives (record them as warnings).
+  \item Expand unit specifiers, \texttt{Environment=}, \texttt{EnvironmentFile=}
+        and command-line environment references.
+  \item Load units from directories, with directory precedence and
+        \texttt{prefix@instance.service} template instantiation.
+  \item Build a dependency graph from \texttt{After=}/\texttt{Before=} ordering
+        and \texttt{Requires=}/\texttt{Wants=} requirements, detect cycles,
+        and produce deterministic start/stop orders.
+  \item Keep everything in \texttt{runix-core} pure Rust with no Linux
+        syscalls, tested by \texttt{cargo test --workspace}.
+\end{enumerate}
+
+\section{Design}
+
+\subsection{New module layout in \texttt{runix-core}}
+\begin{lstlisting}[caption={Milestone 2 files (new files marked +)}]
+crates/runix-core/src/lib.rs                     + pub mod units; re-exports
+crates/runix-core/src/units/mod.rs               + Unit model, parser, timespan, Type/Restart
+crates/runix-core/src/units/specifiers.rs        + %n %N %p %P %i %I %j %J %t %T %V %s %%
+crates/runix-core/src/units/exec.rs              + ExecFlags, ExecCommand, tokenizer, $VAR expansion
+crates/runix-core/src/units/env.rs               + Environment= and EnvironmentFile= parsing
+crates/runix-core/src/units/graph.rs             + UnitGraph, ordering edges, cycle detection
+crates/runix-core/src/units/loader.rs            + UnitLoader, template fallback, load_all
+crates/runix-core/tests/real_units.rs            + tests against units/ fixtures
+units/sshd.service                                + verbatim Fedora 45 unit
+units/chronyd.service                             + verbatim Fedora 45 unit
+units/getty@.service                              + verbatim Fedora 45 template unit
+units/dbus-broker.service                         + verbatim Fedora 45 unit
+units/nginx.service                               + standard nginx package unit
+units/oneshot.service                             + small runix sample
+units/README.md                                   + provenance table
+\end{lstlisting}
+
+\subsection{Supported directives}
+\begin{table}[h]
+\centering
+\caption{Directive coverage in Milestone 2}
+\begin{tabular}{p{0.16\textwidth}p{0.36\textwidth}p{0.40\textwidth}}
+\toprule
+Section & Directive & Behavior \\
+\midrule
+\texttt{[Unit]} & \texttt{Description=} & Expanded with specifiers; stored as \texttt{Option<String>} \\
+& \texttt{After=}, \texttt{Before=} & Ordering edges; unit names normalized (\texttt{foo} $\to$ \texttt{foo.service}); empty value resets the list \\
+& \texttt{Requires=}, \texttt{Wants=} & Hard/soft requirements; tracked separately from ordering; missing units reported \\
+\hline
+\texttt{[Service]} & \texttt{Type=} & \texttt{simple}, \texttt{oneshot}, \texttt{forking}, \texttt{notify}; \texttt{idle}/\texttt{exec} $\to$ \texttt{simple} (warning), \texttt{notify-reload} $\to$ \texttt{notify} (warning); others error \\
+& \texttt{ExecStart=}, \texttt{ExecStartPre=}, \texttt{ExecStop=}, \texttt{ExecReload=} & Tokenized, prefix-parsed, specifier- and env-expanded; empty value resets the list \\
+& \texttt{Restart=} & \texttt{no}, \texttt{always}, \texttt{on-failure}; default \texttt{no} \\
+& \texttt{RestartSec=} & systemd time spans (\texttt{42s}, \texttt{100ms}, \texttt{1min}, \texttt{1s 500ms}); default 100\,ms \\
+& \texttt{User=}, \texttt{Group=} & Stored as \texttt{Option<String>} (specifiers expanded) \\
+& \texttt{WorkingDirectory=}, \texttt{PIDFile=} & Stored as \texttt{Option<String>} (specifiers expanded) \\
+& \texttt{Environment=} & Shell-like quoting, multiple assignments per line, empty resets, specifiers expanded \\
+& \texttt{EnvironmentFile=} & Optional \texttt{-} prefix, shell-like env file syntax, later files override earlier, files override \texttt{Environment=} \\
+\hline
+\texttt{[Install]} & \texttt{WantedBy=} & Stored and normalized; \texttt{Unit::is\_wanted\_by()} helper \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Unsupported directives.} Any unknown key in a known section adds a
+warning such as \texttt{ignored directive [Service] ProtectSystem} and
+parsing continues. An unknown section adds one warning
+(\texttt{ignored section [X]}) and its keys are skipped silently to avoid
+spamming hundreds of lines. Directives outside any section are ignored with a
+warning. This is how real units like \texttt{chronyd.service}, which carries
+over 30 hardening directives, parse successfully.
+
+\subsection{The parsing pipeline}
+\texttt{parse\_unit\_with\_env\_file\_reader(name, text, reader)} runs in two
+phases:
+\begin{enumerate}
+  \item \textbf{Raw scan.} Lines are joined across trailing backslashes
+        (\texttt{logical\_lines}), comments and blank lines are skipped, and
+        sections/directives are classified into a private \texttt{RawUnit}
+        holding raw strings. Syntax errors (missing \texttt{=}, empty key,
+        invalid \texttt{Type=}/\texttt{Restart=}/\texttt{RestartSec=}) return
+        a descriptive \texttt{ParseError} with a line number.
+  \item \textbf{Compile.} Specifiers are expanded, the final environment is
+        built (\texttt{Environment=} in order, then
+        \texttt{EnvironmentFile=} in order), exec lines are tokenized and
+        expanded, and unit-name lists are normalized. The result is a
+        \texttt{Unit} plus a \texttt{warnings} vector.
+\end{enumerate}
+\texttt{parse\_unit(name, text)} is the pure convenience wrapper that passes
+a reader returning \texttt{None} for every environment file. The loader
+(\texttt{UnitLoader}) passes a closure backed by \texttt{std::fs}, so the
+pure parser itself never touches the filesystem.
+
+\subsection{Expansion semantics}
+\begin{table}[h]
+\centering
+\caption{Supported specifiers}
+\begin{tabular}{ll}
+\toprule
+Specifier & Expansion \\
+\midrule
+\texttt{\%\%} & literal \texttt{\%} \\
+\texttt{\%n} / \texttt{\%N} & full unit name / name without type suffix \\
+\texttt{\%p} / \texttt{\%P} & prefix before \texttt{@} (raw / unescaped) \\
+\texttt{\%i} / \texttt{\%I} & instance (raw / unescaped: \texttt{-}$\to$/ and \texttt{\textbackslash xNN}) \\
+\texttt{\%j} / \texttt{\%J} & last \texttt{-}-separated component of the prefix \\
+\texttt{\%t} / \texttt{\%T} / \texttt{\%V} & \texttt{/run}, \texttt{/tmp}, \texttt{/var/tmp} \\
+\texttt{\%s} & \texttt{/bin/sh} \\
+anything else & left verbatim (e.g. \texttt{\%q}, trailing \texttt{\%}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Environment variable expansion in Exec values}
+\begin{tabular}{p{0.28\textwidth}p{0.62\textwidth}}
+\toprule
+Form & Behavior \\
+\midrule
+\texttt{\$VAR} as a whole word & Looked up in the unit environment; if empty/unset the word disappears; otherwise the value is split on whitespace into multiple words (e.g. \texttt{OPTIONS="-4 -p 2222"} $\to$ four words) \\
+\texttt{\$\{VAR\}} & Expanded inline; never split (even if the value contains spaces); if unset/empty the word disappears when unquoted and becomes an empty argument when quoted \\
+\texttt{\$VAR} inside a word & Expanded inline like \texttt{\$\{VAR\}} \\
+\texttt{\$\$} & Literal \texttt{\$} \\
+\texttt{\$MAINPID} / \texttt{\$\{MAINPID\}} & Left literal until runtime when not defined; \texttt{ExecCommand::with\_main\_pid(pid)} substitutes it (e.g. \texttt{ExecReload=/bin/kill -HUP \$MAINPID}) \\
+\texttt{:} prefix & Disables environment expansion for that whole command \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Exec prefixes} parsed in any combination on the first token:
+\texttt{-} (ignore failure), \texttt{@} (next token becomes \texttt{argv[0]}
+while the first token remains the executable), \texttt{+} (full privileges),
+\texttt{!} (no privileges), \texttt{:} (no env expansion).
+
+\textbf{Quoting}: whitespace splits words; single quotes are literal; double
+quotes support \texttt{\textbackslash n}, \texttt{\textbackslash t},
+\texttt{\textbackslash r}, \texttt{\textbackslash s}, \texttt{\textbackslash\textbackslash},
+\texttt{\textbackslash "}; outside quotes a backslash escapes the next
+character. Shell operators are not interpreted. Unterminated quotes are a
+\texttt{ParseError}.
+
+\subsection{Dependency graph model}
+\texttt{UnitGraph} tracks three sets over the loaded units:
+\begin{itemize}
+  \item \textbf{ordering} \texttt{(before, after)} edges derived from
+        \texttt{After=} and \texttt{Before=}. Self-references and references to
+        units that are not loaded (e.g. \texttt{network.target}) are ignored
+        for ordering.
+  \item \textbf{requirements} \texttt{(unit, dependency, kind)} for
+        \texttt{Requires=} / \texttt{Wants=} edges whose target is loaded.
+        Following systemd, requirements do \emph{not} imply ordering; units that
+        need ordering declare \texttt{After=}.
+  \item \textbf{missing\_requirements} for \texttt{Requires=}/\texttt{Wants=}
+        targets that are not loaded.
+\end{itemize}
+\texttt{start\_order()} runs Kahn's algorithm with a sorted ready set
+(\texttt{BTreeSet}) so ties are broken alphabetically and the order is
+deterministic. If nodes remain, a DFS extracts a concrete cycle path such as
+\texttt{a.service -> b.service -> a.service} and returns
+\texttt{GraphError::Cycle \{ path \}}. \texttt{stop\_order()} is the reverse.
+
+\subsection{Template instantiation}
+\texttt{UnitLoader::find\_unit\_file} searches every configured directory for
+the exact name first, then every directory for the template name
+(\texttt{getty@ttyS0.service} $\to$ \texttt{getty@.service}). Loading parses
+under the instantiated name so \texttt{\%i}/\texttt{\%I} resolve to
+\texttt{ttyS0} and \texttt{Description=Getty on \%I} becomes
+\texttt{Getty on ttyS0}. \texttt{load\_all()} skips template filenames
+(those containing \texttt{@}) and returns concrete units sorted by name.
+
+\section{Step-by-Step Implementation}
+
+\subsection{Step 1: real-unit fixtures (\texttt{units/})}
+Four units were copied verbatim from the host's Fedora~45 installation:
+\texttt{sshd.service}, \texttt{chronyd.service}, \texttt{getty@.service} and
+\texttt{dbus-broker.service}; \texttt{nginx.service} and a small
+\texttt{oneshot.service} were added. \texttt{units/README.md} records the
+provenance.
+
+These fixtures immediately exposed the real-world syntax we must handle:
+\begin{itemize}
+  \item \texttt{sshd.service}: \texttt{Type=notify},
+        \texttt{Environment=OPTIONS=},
+        \texttt{EnvironmentFile=-/etc/sysconfig/sshd},
+        \texttt{ExecStart=/usr/sbin/sshd -D \$OPTIONS},
+        \texttt{ExecReload=/bin/kill -HUP \$MAINPID},
+        \texttt{Restart=on-failure}, \texttt{RestartSec=42s},
+        \texttt{After=network.target sshd-keygen.target},
+        \texttt{Wants=ssh-host-keys-migration.service}.
+  \item \texttt{chronyd.service}: \texttt{Type=notify},
+        \texttt{PIDFile=}, \texttt{Environment="OPTIONS="},
+        \texttt{EnvironmentFile=-/etc/sysconfig/chronyd},
+        plus more than 30 hardening directives (\texttt{ProtectSystem},
+        \texttt{SystemCallFilter}, \texttt{CapabilityBoundingSet}, \ldots)
+        that must be ignored with warnings.
+  \item \texttt{getty@.service}: template unit using \texttt{\%I} in
+        \texttt{Description}, \texttt{ExecStart=-/usr/sbin/agetty --noreset
+        --noclear - \$\{TERM\}}, \texttt{Type=idle}, \texttt{Restart=always},
+        \texttt{RestartSec=0}, \texttt{Before=getty.target rescue.service},
+        \texttt{[Install] Alias=autovt@.service} and
+        \texttt{DefaultInstance=tty1}.
+  \item \texttt{dbus-broker.service}: \texttt{Type=notify-reload},
+        \texttt{After=dbus.socket}, \texttt{Requires=dbus.socket},
+        \texttt{Before=basic.target shutdown.target},
+        \texttt{Conflicts=shutdown.target}, \texttt{Alias=dbus.service}.
+\end{itemize}
+
+\subsection{Step 2: specifiers (\texttt{units/specifiers.rs})}
+\begin{lstlisting}[language=Rust, caption={Specifier parsing and expansion}]
+pub struct Specifiers {
+    full: String,
+    stem: String,
+    prefix: String,
+    instance: Option<String>,
+}
+
+impl Specifiers {
+    pub fn new(unit_name: &str) -> Self {
+        let full = unit_name.to_string();
+        let stem = match full.rfind('.') {
+            Some(pos) if pos > 0 => full[..pos].to_string(),
+            _ => full.clone(),
+        };
+        let (prefix, instance) = match stem.find('@') {
+            Some(pos) => (stem[..pos].to_string(), Some(stem[pos + 1..].to_string())),
+            None => (stem.clone(), None),
+        };
+        Self { full, stem, prefix, instance }
+    }
+
+    pub fn expand(&self, input: &str) -> String {
+        // walks chars; on '%' matches the next char against
+        // n N p P i I j J t T V s % and copies or expands
+    }
+}
+\end{lstlisting}
+\texttt{unescape\_component} converts \texttt{-} to \texttt{/} and
+\texttt{\textbackslash xNN} hex escapes, so \texttt{foo@bar-baz.service}
+has \texttt{\%I} = \texttt{bar/baz}.
+
+\textbf{Tests} (\texttt{units::specifiers::tests}): \texttt{template\_specifiers},
+\texttt{non\_template\_specifiers}, \texttt{instance\_escaping\_and\_components},
+\texttt{unknown\_specifier\_is\_kept}, \texttt{hex\_escape\_unescape}.
+
+\subsection{Step 3: exec parsing (\texttt{units/exec.rs})}
+Key types:
+\begin{lstlisting}[language=Rust, caption={ExecFlags and ExecCommand}]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExecFlags {
+    pub ignore_failure: bool,   // '-'
+    pub argv0_override: bool,   // '@'
+    pub full_privileges: bool,  // '+'
+    pub no_privileges: bool,    // '!'
+    pub no_env_expansion: bool, // ':'
+}
+
+pub struct ExecCommand {
+    pub executable: String,
+    pub argv: Vec<String>,
+    pub flags: ExecFlags,
+}
+
+impl ExecCommand {
+    pub fn with_main_pid(&mut self, pid: u32) {
+        let pid_s = pid.to_string();
+        for arg in &mut self.argv {
+            *arg = arg.replace("${MAINPID}", &pid_s).replace("$MAINPID", &pid_s);
+        }
+        // same on executable
+    }
+}
+\end{lstlisting}
+\texttt{parse\_exec\_line(raw, specs, env)}:
+\begin{enumerate}[nosep]
+  \item strip prefix characters \texttt{- @ + ! :} from the start,
+  \item tokenize with \texttt{tokenize(rest)} (quote-aware, shell-like),
+  \item expand \%-specifiers per token first (so spaces from \texttt{\%I} stay
+        inside one argument),
+  \item expand environment references into tokens unless the \texttt{:}
+        prefix is set,
+  \item the first token is the executable;
+        without \texttt{@} argv is all tokens (including \texttt{argv[0]}),
+        with \texttt{@} the second token is \texttt{argv[0]} and the first is
+        only the executable path.
+\end{enumerate}
+
+\begin{lstlisting}[language=Rust, caption={Environment token expansion rules}]
+fn expand_env_tokens(tokens: &[Token], env: &BTreeMap<String, String>) -> Vec<Token> {
+    // For each token:
+    //  * pure $VAR / ${VAR}:
+    //      - MAINPID missing  -> keep token literal
+    //      - value empty      -> drop unquoted token (keep "" if quoted)
+    //      - ${VAR}           -> one token with full value
+    //      - $VAR              -> split value on whitespace (tokenize)
+    //  * embedded $VAR / ${VAR} -> inline expansion, $$ -> literal $
+}
+\end{lstlisting}
+
+\textbf{Tests} (\texttt{units::exec::tests}):
+\texttt{tokenize\_quotes\_and\_escapes}, \texttt{tokenize\_errors},
+\texttt{prefixes\_are\_parsed}, \texttt{argv0\_override},
+\texttt{standalone\_env\_var\_splits\_and\_drops},
+\texttt{braced\_env\_var\_is\_not\_split},
+\texttt{mainpid\_stays\_literal\_until\_runtime},
+\texttt{dollar\_escape\_and\_specifiers}.
+
+\subsection{Step 4: environment parsing (\texttt{units/env.rs})}
+\texttt{parse\_environment\_line(raw, specs)} tokenizes \texttt{Environment=}
+values with the same quote-aware tokenizer, splits each token at the first
+\texttt{=}, expands specifiers in key and value, and validates the variable
+name.
+
+\texttt{parse\_env\_file(content)} handles \texttt{KEY=VALUE},
+\texttt{export KEY=VALUE}, blank lines, \texttt{\#}/\texttt{;} comments,
+single/double quoted values with basic escapes, and inline \texttt{ \#}
+comments on unquoted values. Errors carry the line number.
+
+\textbf{Precedence} (matching systemd's documented behavior): \texttt{Environment=}
+entries are applied in order first, then each \texttt{EnvironmentFile=} in
+order; files override earlier values (including \texttt{Environment=}).
+\texttt{Environment=} with an empty value clears the current list;
+\texttt{EnvironmentFile=} with an empty value clears the file list.
+
+\textbf{Tests} (\texttt{units::env::tests}):
+\texttt{environment\_line\_with\_quotes\_and\_specifiers},
+\texttt{environment\_line\_errors}, \texttt{env\_file\_parsing},
+\texttt{env\_file\_errors}, \texttt{apply\_env\_file\_overrides\_existing}.
+
+\subsection{Step 5: the unit model and parser (\texttt{units/mod.rs})}
+Main types:
+\begin{lstlisting}[language=Rust, caption={Core unit model}]
+pub struct Unit {
+    pub name: String,
+    pub unit: UnitSection,
+    pub service: ServiceSection,
+    pub install: InstallSection,
+    pub warnings: Vec<String>,
+}
+
+pub enum ServiceType { Simple, Oneshot, Forking, Notify }
+pub enum RestartPolicy { No, Always, OnFailure }
+
+pub struct ServiceSection {
+    pub service_type: ServiceType,
+    pub exec_start: Vec<ExecCommand>,
+    pub exec_start_pre: Vec<ExecCommand>,
+    pub exec_stop: Vec<ExecCommand>,
+    pub exec_reload: Vec<ExecCommand>,
+    pub restart: RestartPolicy,
+    pub restart_sec: Duration,           // default 100ms
+    pub user: Option<String>,
+    pub group: Option<String>,
+    pub working_directory: Option<String>,
+    pub environment: BTreeMap<String, String>,
+    pub environment_files: Vec<EnvironmentFile>,
+    pub pid_file: Option<String>,
+}
+\end{lstlisting}
+
+\textbf{\texttt{logical\_lines}}. A trailing backslash joins the next line;
+continuation indentation is stripped and the continuation is separated by a
+single space unless the previous part already ends in whitespace:
+\begin{lstlisting}[language=Rust, caption={Line continuation handling}]
+for (idx, raw) in text.lines().enumerate() {
+    let line = raw.trim_end_matches('\r');
+    if buf.is_empty() {
+        start_line = idx + 1;
+        buf.push_str(line);
+    } else {
+        buf.push_str(line.trim_start());
+    }
+    if buf.ends_with('\\') {
+        buf.pop();
+        if !buf.chars().last().is_some_and(char::is_whitespace) {
+            buf.push(' ');
+        }
+    } else {
+        out.push((start_line, std::mem::take(&mut buf)));
+    }
+}
+\end{lstlisting}
+
+\textbf{\texttt{parse\_timespan}}. Bare integers mean seconds; suffixes
+\texttt{ms}, \texttt{s}, \texttt{sec}, \texttt{m}, \texttt{min},
+\texttt{h}, \texttt{d} are accepted, and space-separated components are
+summed (\texttt{1s 500ms} = 1.5\,s). Used for \texttt{RestartSec=}.
+
+\textbf{Type mapping}. \texttt{simple}, \texttt{oneshot}, \texttt{forking},
+\texttt{notify} are native; \texttt{idle} and \texttt{exec} map to
+\texttt{Simple}; \texttt{notify-reload} maps to \texttt{Notify}; all three
+mappings add a warning; anything else is \texttt{ParseError::InvalidServiceType}.
+
+\textbf{Template warning}. Parsing a template file under its template name
+(\texttt{getty@.service}) leaves the instance empty and adds a warning
+suggesting \texttt{prefix@instance.service} instead.
+
+\textbf{\texttt{ParseError}} variants: \texttt{MissingEquals},
+\texttt{MissingKey}, \texttt{InvalidServiceType}, \texttt{InvalidRestartPolicy},
+\texttt{InvalidTimeSpan}, \texttt{InvalidExecCommand},
+\texttt{InvalidEnvironment}, \texttt{MissingEnvironmentFile}. Each implements
+\texttt{Display} with line context.
+
+\textbf{Tests} (\texttt{units::tests}):
+\texttt{minimal\_defaults}, \texttt{name\_is\_normalized},
+\texttt{full\_mvp\_directives},
+\texttt{unknown\_directives\_become\_warnings\_not\_errors},
+\texttt{type\_mapping\_and\_errors}, \texttt{restart\_policy\_errors},
+\texttt{line\_and\_section\_errors},
+\texttt{comments\_blank\_lines\_and\_continuations},
+\texttt{empty\_value\_resets\_lists},
+\texttt{optional\_and\_required\_environment\_files},
+\texttt{template\_unit\_gets\_instance\_warning\_when\_uninstantiated},
+\texttt{parse\_timespans}.
+
+\subsection{Step 6: the dependency graph (\texttt{units/graph.rs})}
+\begin{lstlisting}[language=Rust, caption={Graph edge construction}]
+for unit in &units {
+    let name = &unit.name;
+    for other in &unit.unit.after {
+        if other != name && self.units.contains_key(other) {
+            ordering.insert((other.clone(), name.clone()));
+        }
+    }
+    for other in &unit.unit.before {
+        if other != name && self.units.contains_key(other) {
+            ordering.insert((name.clone(), other.clone()));
+        }
+    }
+    for dep in &unit.unit.requires {
+        if dep != name {
+            if self.units.contains_key(dep) {
+                requirements.insert((name.clone(), dep.clone(), RequirementKind::Requires));
+            } else {
+                missing.insert((name.clone(), dep.clone(), RequirementKind::Requires));
+            }
+        }
+    }
+    // same loop for wants -> RequirementKind::Wants
+}
+\end{lstlisting}
+
+Kahn's algorithm with a \texttt{BTreeSet<\&str>} ready queue gives the
+deterministic order. If \texttt{order.len() != units.len()}, the remaining
+nodes have non-zero indegree (they are in, or downstream of, a cycle); the
+code then runs a DFS over the remaining nodes to find an actual cycle path.
+\texttt{GraphError::Cycle \{ path \}} formats as
+\texttt{dependency cycle: a.service -> b.service -> a.service}.
+
+\textbf{Tests} (\texttt{units::graph::tests}) cover ordering from
+\texttt{After=} and \texttt{Before=}, chains, alphabetical tie-breaking,
+requirements not implying ordering, missing requirements, external ordering
+references being ignored, two- and three-node cycles, self-ordering being
+ignored, mixed cyclic/acyclic graphs, and retained unit definitions.
+
+\subsection{Step 7: loading and templates (\texttt{units/loader.rs})}
+\begin{lstlisting}[language=Rust, caption={Template fallback in UnitLoader}]
+fn template_name(name: &str) -> Option<String> {
+    let dot = name.rfind('.')?;
+    let (stem, suffix) = name.split_at(dot);
+    let (prefix, instance) = stem.split_once('@')?;
+    if instance.is_empty() {
+        return None;
+    }
+    Some(format!("{prefix}@{suffix}"))
+}
+\end{lstlisting}
+\texttt{find\_unit\_file} tries the exact name in all directories first, then
+the template name in all directories. \texttt{load} reads the file and calls
+\texttt{parse\_unit\_with\_env\_file\_reader} with a closure that reads
+\texttt{EnvironmentFile=} paths from the real filesystem.
+\texttt{load\_all} scans directories in order, lets earlier directories shadow
+later ones, skips template files (names containing \texttt{@}), and returns
+units sorted by name. Errors are typed as
+\texttt{LoadError::NotFound / Io / Parse}.
+
+\textbf{Tests} (\texttt{units::loader::tests}):
+\texttt{template\_name\_derivation},
+\texttt{finds\_exact\_and\_template\_files\_with\_dir\_precedence},
+\texttt{load\_all\_skips\_templates\_and\_shadowed\_files},
+\texttt{missing\_unit\_is\_not\_found},
+\texttt{load\_all\_ignores\_missing\_directories},
+\texttt{load\_reads\_environment\_file\_from\_filesystem}.
+
+\subsection{Step 8: real-unit integration tests
+(\texttt{crates/runix-core/tests/real\_units.rs})}
+\begin{table}[h]
+\centering
+\caption{Integration tests over \texttt{units/}}
+\begin{tabular}{p{0.42\textwidth}p{0.50\textwidth}}
+\toprule
+Test & What it asserts \\
+\midrule
+\texttt{sshd\_unit\_parses} & \texttt{Type=notify}, \texttt{Restart=on-failure}, \texttt{RestartSec=42s}, \texttt{After=}/\texttt{Wants=}, \texttt{ExecStart} drops empty \texttt{\$OPTIONS}, \texttt{ExecReload} keeps \texttt{\$MAINPID}, optional \texttt{EnvironmentFile}, warnings for \texttt{Documentation} and \texttt{KillMode} \\
+\texttt{sshd\_environment\_file\_overrides\_environment\_and\_expands\_exec} & Reader supplies \texttt{OPTIONS="-4 -p 2222"}; argv becomes \texttt{["/usr/sbin/sshd","-D","-4","-p","2222"]} \\
+\texttt{chronyd\_unit\_parses\_with\_many\_unsupported\_directives} & \texttt{Type=notify}, \texttt{PIDFile}, \texttt{ExecStart}, \texttt{[Install]}, $\geq$20 warnings, never an error \\
+\texttt{getty\_template\_instantiates\_and\_maps\_type\_idle} & Template resolved as \texttt{getty@ttyS0.service}, description \texttt{Getty on ttyS0}, \texttt{Type=idle} $\to$ \texttt{Simple} warning, \texttt{Restart=always}, \texttt{RestartSec=0}, \texttt{-} prefix, dropped unset \texttt{\$\{TERM\}} \\
+\texttt{nginx\_unit\_parses} & \texttt{Type=forking}, \texttt{PIDFile}, two \texttt{ExecStartPre}, \texttt{ExecReload} with \texttt{\$MAINPID}, \texttt{Wants=network-online.target} \\
+\texttt{dbus\_broker\_unit\_parses\_and\_maps\_notify\_reload} & \texttt{Type=notify-reload} $\to$ \texttt{Notify} warning, \texttt{Requires=dbus.socket}, \texttt{After}/\texttt{Before} lists, ignored directives \\
+\texttt{oneshot\_unit\_parses} & \texttt{Type=oneshot}, quoted \texttt{-c} payload, \texttt{WantedBy=multi-user.target} \\
+\texttt{loader\_loads\_all\_concrete\_fixtures\_and\_skips\_template} & Five concrete units sorted, template skipped \\
+\texttt{graph\_over\_real\_units\_with\_ordering\_and\_requirements} & Graph over all fixtures + \texttt{getty@ttyS0} + synthetic \texttt{app.service}; ordering, requirement edges, missing requirements (dbus.socket etc.), deterministic order and reversed stop order \\
+\texttt{graph\_cycle\_fixture\_is\_detected} & 3-node cycle returns a path starting and ending with the same unit \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Step 9: problems hit while building this}
+\begin{enumerate}
+  \item \textbf{Test helper put \texttt{[Unit]} directives in the wrong
+        section.} The first graph tests failed with zero ordering edges because
+        the helper generated \texttt{[Service]\textbackslash nAfter=...}.
+        Fixed by generating a real \texttt{[Unit]} section in the helper.
+  \item \textbf{Continuation whitespace.} The first implementation kept the
+        indentation of continuation lines, producing
+        \texttt{"Continued        description"} instead of
+        \texttt{"Continued description"}. The fix trims continuation
+        indentation and avoids double spaces.
+  \item \textbf{\texttt{ExecCommand} test input lacked the \texttt{-} prefix}
+        for the getty line, so the \texttt{ignore\_failure} assertion failed;
+        the test input was corrected to
+        \texttt{-/usr/sbin/agetty ...}.
+  \item \textbf{Partial move in a test.} Matching
+        \texttt{GraphError::Cycle \{ path \}} moved the vector before the test
+        called \texttt{err.to\_string()}; fixed by formatting the error first.
+  \item \textbf{Missing requirements were more than the one expected.}
+        The graph test initially expected only \texttt{dbus.socket}, but real
+        units also \texttt{Wants=} external targets
+        (\texttt{sshd-keygen.target}, \texttt{network-online.target},
+        \texttt{ssh-host-keys-migration.service}); the test now asserts all
+        four.
+  \item \textbf{Clippy \texttt{collapsible\_if}} in
+        \texttt{pure\_variable}; rewritten using Rust 2024 let-chains
+        (\texttt{if let ... \&\& ...}).
+\end{enumerate}
+
+\subsection{Step 10: full verification}
+\begin{lstlisting}[language=bash, caption={cargo test --workspace (summary lines)}]
+$ cargo test --workspace
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+running 60 tests
+test result: ok. 60 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 10 tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+\end{lstlisting}
+
+\begin{lstlisting}[language=bash, caption={Clippy, static build and KVM boot regression check}]
+$ cargo clippy --workspace --all-targets
+    Checking runix-core v0.1.0 (/home/elish4h/projects/runix/crates/runix-core)
+    Checking runix v0.1.0 (/home/elish4h/projects/runix/crates/runix)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.43s
+
+$ ./scripts/build-musl.sh
+    Finished `release` profile [optimized] target(s) in 6.02s
+== /home/elish4h/projects/runix/target/x86_64-unknown-linux-musl/release/runix
+	statically linked
+== /home/elish4h/projects/runix/target/x86_64-unknown-linux-musl/release/runixctl
+	statically linked
+static build ok: target/x86_64-unknown-linux-musl/release/{runix,runixctl}
+
+$ ./scripts/mk-initramfs.sh && ./scripts/virsh-test.sh
+initramfs written: /home/elish4h/projects/runix/target/initramfs.cpio.gz (1101299 bytes)
+...
+PASS: found 'runix: runix '
+PASS: found 'mode Pid1'
+PASS: found 'mounted /proc (proc)'
+PASS: found 'mounted /sys (sysfs)'
+PASS: found 'mounted /dev (devtmpfs)'
+PASS: found 'mounted /run (tmpfs)'
+PASS: found 'mounted /sys/fs/cgroup (cgroup2)'
+PASS: found 'BOOT_TEST: mounts verified'
+PASS: found 'exited with code 0'
+PASS: found '(adopted) exited with code 42'
+PASS: found 'received signal 15, shutting down (poweroff)'
+PASS: found 'calling reboot syscall (PowerOff)'
+PASS: found 'timer tick 1'
+== BOOT TEST PASSED
+\end{lstlisting}
+
+\section{Results}
+
+\begin{table}[h]
+\centering
+\caption{Test counts after Milestone 2}
+\begin{tabular}{lll}
+\toprule
+Suite & Location & Tests \\
+\midrule
+\texttt{runix-core} unit tests & \texttt{crates/runix-core/src/units/*.rs}, \texttt{state.rs}, \texttt{cli.rs} & 60 passed \\
+Real-unit integration & \texttt{crates/runix-core/tests/real\_units.rs} & 10 passed \\
+\texttt{runix} binary integration & \texttt{crates/runix/tests/subreaper.rs} & 4 passed (0.90\,s) \\
+Clippy & \texttt{--workspace --all-targets} & 0 warnings \\
+Static musl build & \texttt{scripts/build-musl.sh} & both binaries statically linked \\
+Tier 2 KVM boot & \texttt{scripts/virsh-test.sh} & 13/13 assertions pass \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The parser now handles every real unit in \texttt{units/} without errors,
+including \texttt{chronyd.service} with over 30 unsupported hardening directives
+(all recorded as warnings), the \texttt{getty@.service} template, and
+\texttt{dbus-broker.service}'s \texttt{Type=notify-reload}. The dependency
+graph produces deterministic start/stop orders and reports concrete cycle
+paths.
+
+\section{Gotchas and Lessons Learned}
+\begin{enumerate}
+  \item \textbf{\texttt{EnvironmentFile=} overrides \texttt{Environment=}},
+        and multiple files are applied in order with the later one winning.
+        \texttt{sshd.service} relies on this: it sets
+        \texttt{Environment=OPTIONS=} and then loads
+        \texttt{EnvironmentFile=-/etc/sysconfig/sshd}.
+  \item \textbf{Empty values are meaningful.} \texttt{Environment=OPTIONS=}
+        defines an empty variable; a completely empty \texttt{Environment=}
+        resets the list. The same reset semantics apply to \texttt{After=},
+        \texttt{Requires=}, \texttt{ExecStart=}, \texttt{EnvironmentFile=}
+        and \texttt{WantedBy=}.
+  \item \textbf{Standalone \texttt{\$VAR} and \texttt{\$\{VAR\}} differ.}
+        Unbraced \texttt{\$VAR} splits on whitespace and disappears when empty
+        or unset; braced \texttt{\$\{VAR\}} is never split and becomes an empty
+        argument only if quoted.
+  \item \textbf{\texttt{\$MAINPID} cannot be expanded at parse time.} It is
+        preserved literally and substituted later with
+        \texttt{ExecCommand::with\_main\_pid(pid)}, because
+        \texttt{ExecReload=/bin/kill -HUP \$MAINPID} needs the running
+        service's pid.
+  \item \textbf{Unknown directives are warnings, not errors.} Real units are
+        full of systemd hardening options; treating them as fatal would make
+        almost no real unit load.
+  \item \textbf{Requirements do not imply ordering.} \texttt{Requires=} and
+        \texttt{Wants=} record dependencies; only \texttt{After=}/\texttt{Before=}
+        order startup. \texttt{app.service} in the graph test declares both
+        \texttt{After=} and \texttt{Requires=} as real systemd units do.
+  \item \textbf{External unit references are normal.} Targets and sockets that
+        are not loaded (\texttt{network.target}, \texttt{dbus.socket},
+        \texttt{network-online.target}) are ignored for ordering; missing
+        \texttt{Requires=}/\texttt{Wants=} targets are still reported through
+        \texttt{missing\_requirements()} for the supervisor to decide on.
+  \item \textbf{\texttt{Type=} values in the wild go beyond the MVP.}
+        \texttt{Type=idle} (\texttt{getty@}) maps to \texttt{simple};
+        \texttt{Type=notify-reload} (\texttt{dbus-broker}) maps to
+        \texttt{notify}; both add warnings.
+  \item \textbf{Template instantiation happens at lookup time.}
+        \texttt{getty@ttyS0.service} is parsed from
+        \texttt{getty@.service} under the instantiated name, so specifiers and
+        the warning about uninstantiated templates behave correctly.
+\end{enumerate}
+
+\section{Next Steps}
+\begin{itemize}
+  \item \textbf{Milestone 3: process supervisor and cgroups v2.} Use
+        \texttt{UnitLoader}/\texttt{UnitGraph} to start real services in
+        start order, create \texttt{/sys/fs/cgroup/runix/<unit>}, place each
+        pid in \texttt{cgroup.procs}, wire non-blocking stdout/stderr pipes with
+        bounded buffers and drop counters, enforce \texttt{cgroup.kill} on stop,
+        and implement \texttt{Restart=} with backoff and a start limit.
+  \item \textbf{Milestone 4: \texttt{NOTIFY\_SOCKET} and \texttt{runixctl}.}
+        Implement \texttt{sd\_notify} readiness over a Unix datagram socket and
+        the \texttt{/run/runix/control.sock} protocol with
+        \texttt{status}/\texttt{start}/\texttt{stop}/\texttt{restart}/
+        \texttt{enable}/\texttt{disable}.
+  \item \textbf{Milestone 5: real rootfs validation.} Boot a Void or Alpine VM
+        with \texttt{init=/sbin/runix} and test real units end to end.
+\end{itemize}
+
+\section{Conclusion}
+\noindent Milestone~2 is complete: \texttt{runix-core} parses real systemd
+\texttt{.service} files, resolves templates and environments, and builds a
+deterministic, cycle-checked dependency graph. The next milestone can focus on
+actually supervising processes, since the unit definitions and ordering are now
+solid and covered by tests.
+
+\end{document}

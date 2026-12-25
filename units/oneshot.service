@@ -1,0 +1,9 @@
+[Unit]
+Description=Sample oneshot unit for runix (runs a one-time setup job)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo runix oneshot done'
+
+[Install]
+WantedBy=multi-user.target

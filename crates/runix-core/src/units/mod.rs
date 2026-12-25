@@ -1,0 +1,1228 @@
+//! systemd `.service` unit parsing and data model.
+//!
+//! The parser is pure: it takes the unit name and file contents as strings and
+//! returns a typed [`Unit`]. `EnvironmentFile=` contents are read through a
+//! caller-supplied callback so tests stay hermetic and the loader can decide
+//! how files are resolved.
+
+pub mod env;
+pub mod exec;
+pub mod graph;
+pub mod loader;
+pub mod specifiers;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use self::env::{parse_env_file, parse_environment_line};
+use self::exec::parse_exec_line;
+use self::specifiers::Specifiers;
+
+pub use self::exec::{ExecCommand, ExecFlags, Token};
+pub use self::graph::{GraphError, RequirementKind, UnitGraph};
+pub use self::loader::{LoadError, UnitLoader};
+
+/// Default `RestartSec=` when the directive is absent (matches systemd's 100ms).
+pub const DEFAULT_RESTART_SEC: Duration = Duration::from_millis(100);
+
+/// Unit type suffixes recognised when normalising unit names.
+pub const UNIT_SUFFIXES: &[&str] = &[
+    ".service",
+    ".socket",
+    ".device",
+    ".mount",
+    ".automount",
+    ".swap",
+    ".target",
+    ".path",
+    ".timer",
+    ".slice",
+    ".scope",
+];
+
+/// Append `.service` when `name` does not already end in a known unit suffix.
+pub fn normalize_unit_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if UNIT_SUFFIXES.iter().any(|suffix| trimmed.ends_with(suffix)) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.service")
+    }
+}
+
+/// A parsed `.service` unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unit {
+    /// Canonical unit name, e.g. `sshd.service` or `getty@ttyS0.service`.
+    pub name: String,
+    pub unit: UnitSection,
+    pub service: ServiceSection,
+    pub install: InstallSection,
+    /// Directives/specifiers that were ignored instead of failing the parse.
+    pub warnings: Vec<String>,
+}
+
+impl Unit {
+    /// True when `[Install] WantedBy=` contains `target`.
+    pub fn is_wanted_by(&self, target: &str) -> bool {
+        let target = normalize_unit_name(target);
+        self.install
+            .wanted_by
+            .iter()
+            .any(|wanted| wanted == &target)
+    }
+}
+
+/// `[Unit]` section.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnitSection {
+    pub description: Option<String>,
+    pub after: Vec<String>,
+    pub before: Vec<String>,
+    pub requires: Vec<String>,
+    pub wants: Vec<String>,
+    /// `StartLimitBurst=` override (defaults to `runix_core::state::START_LIMIT_BURST`).
+    pub start_limit_burst: Option<usize>,
+    /// `StartLimitIntervalSec=` override (defaults to
+    /// `runix_core::state::START_LIMIT_INTERVAL`; zero disables the limit).
+    pub start_limit_interval: Option<Duration>,
+}
+
+/// Supported `Type=` values. `Type=idle`, `Type=exec` and `Type=notify-reload`
+/// are mapped onto these with a warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceType {
+    #[default]
+    Simple,
+    Oneshot,
+    Forking,
+    Notify,
+}
+
+impl fmt::Display for ServiceType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            ServiceType::Simple => "simple",
+            ServiceType::Oneshot => "oneshot",
+            ServiceType::Forking => "forking",
+            ServiceType::Notify => "notify",
+        };
+        f.write_str(s)
+    }
+}
+
+/// Supported `Restart=` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RestartPolicy {
+    #[default]
+    No,
+    Always,
+    OnFailure,
+}
+
+impl fmt::Display for RestartPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            RestartPolicy::No => "no",
+            RestartPolicy::Always => "always",
+            RestartPolicy::OnFailure => "on-failure",
+        };
+        f.write_str(s)
+    }
+}
+
+/// One `EnvironmentFile=` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentFile {
+    pub path: String,
+    /// True when the directive had a leading `-` (missing file is ignored).
+    pub optional: bool,
+}
+
+/// `[Service]` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSection {
+    pub service_type: ServiceType,
+    pub exec_start: Vec<ExecCommand>,
+    pub exec_start_pre: Vec<ExecCommand>,
+    pub exec_stop: Vec<ExecCommand>,
+    pub exec_reload: Vec<ExecCommand>,
+    pub restart: RestartPolicy,
+    pub restart_sec: Duration,
+    pub user: Option<String>,
+    pub group: Option<String>,
+    pub working_directory: Option<String>,
+    /// Fully resolved environment (Environment= then EnvironmentFile=).
+    pub environment: BTreeMap<String, String>,
+    pub environment_files: Vec<EnvironmentFile>,
+    pub pid_file: Option<String>,
+}
+
+impl Default for ServiceSection {
+    fn default() -> Self {
+        Self {
+            service_type: ServiceType::Simple,
+            exec_start: Vec::new(),
+            exec_start_pre: Vec::new(),
+            exec_stop: Vec::new(),
+            exec_reload: Vec::new(),
+            restart: RestartPolicy::No,
+            restart_sec: DEFAULT_RESTART_SEC,
+            user: None,
+            group: None,
+            working_directory: None,
+            environment: BTreeMap::new(),
+            environment_files: Vec::new(),
+            pid_file: None,
+        }
+    }
+}
+
+/// `[Install]` section.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InstallSection {
+    pub wanted_by: Vec<String>,
+}
+
+/// Errors from parsing a unit file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    MissingEquals {
+        line: usize,
+        content: String,
+    },
+    MissingKey {
+        line: usize,
+    },
+    InvalidServiceType {
+        line: usize,
+        value: String,
+    },
+    InvalidRestartPolicy {
+        line: usize,
+        value: String,
+    },
+    InvalidTimeSpan {
+        line: usize,
+        value: String,
+    },
+    InvalidStartLimit {
+        line: usize,
+        key: &'static str,
+        value: String,
+    },
+    InvalidExecCommand {
+        line: usize,
+        message: String,
+    },
+    InvalidEnvironment {
+        line: usize,
+        message: String,
+    },
+    MissingEnvironmentFile {
+        path: String,
+    },
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseError::MissingEquals { line, content } => {
+                write!(f, "line {line}: expected 'Key=Value', got '{content}'")
+            }
+            ParseError::MissingKey { line } => write!(f, "line {line}: empty directive name"),
+            ParseError::InvalidServiceType { line, value } => {
+                write!(f, "line {line}: unsupported Type={value}")
+            }
+            ParseError::InvalidRestartPolicy { line, value } => {
+                write!(f, "line {line}: unsupported Restart={value}")
+            }
+            ParseError::InvalidTimeSpan { line, value } => {
+                write!(f, "line {line}: invalid time span '{value}'")
+            }
+            ParseError::InvalidStartLimit { line, key, value } => {
+                write!(f, "line {line}: invalid {key}={value}")
+            }
+            ParseError::InvalidExecCommand { line, message } => {
+                write!(f, "line {line}: invalid exec command: {message}")
+            }
+            ParseError::InvalidEnvironment { line, message } => {
+                write!(f, "line {line}: invalid environment assignment: {message}")
+            }
+            ParseError::MissingEnvironmentFile { path } => {
+                write!(f, "required EnvironmentFile not found: {path}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Parse a unit using only its text; `EnvironmentFile=` entries are treated as
+/// missing (optional ones are skipped, required ones are an error).
+pub fn parse_unit(name: &str, text: &str) -> Result<Unit, ParseError> {
+    parse_unit_with_env_file_reader(name, text, &mut |_| None)
+}
+
+/// Parse a unit, resolving `EnvironmentFile=` paths through `read_env_file`.
+///
+/// The callback returns `Some(contents)` when the file could be read, or
+/// `None` when it does not exist / cannot be read. Optional files (leading
+/// `-`) are skipped, required ones produce
+/// [`ParseError::MissingEnvironmentFile`].
+pub fn parse_unit_with_env_file_reader(
+    name: &str,
+    text: &str,
+    read_env_file: &mut dyn FnMut(&str) -> Option<String>,
+) -> Result<Unit, ParseError> {
+    let canonical_name = normalize_unit_name(name);
+    let specs = Specifiers::new(&canonical_name);
+    let mut raw = RawUnit::new(&canonical_name);
+    let mut section: Option<Section> = None;
+
+    for (line_no, line) in logical_lines(text) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed[1..trimmed.len() - 1].trim();
+            section = Some(match header {
+                "Unit" => Section::Unit,
+                "Service" => Section::Service,
+                "Install" => Section::Install,
+                other => {
+                    raw.warnings.push(format!("ignored section [{other}]"));
+                    Section::Other
+                }
+            });
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            return Err(ParseError::MissingEquals {
+                line: line_no,
+                content: trimmed.to_string(),
+            });
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() {
+            return Err(ParseError::MissingKey { line: line_no });
+        }
+        match section {
+            None => {
+                raw.warnings
+                    .push(format!("ignored directive outside any section: {key}"));
+            }
+            Some(Section::Unit) => raw.parse_unit_key(key, value, line_no)?,
+            Some(Section::Service) => raw.parse_service_key(key, value, line_no)?,
+            Some(Section::Install) => raw.parse_install_key(key, value, line_no)?,
+            Some(Section::Other) => {
+                // Already warned about the section header; ignore its keys.
+            }
+        }
+    }
+
+    raw.compile(specs, read_env_file)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Unit,
+    Service,
+    Install,
+    Other,
+}
+
+/// Join lines ending with a backslash into one logical line, remembering the
+/// first physical line number.
+fn logical_lines(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut start_line = 0;
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.trim_end_matches('\r');
+        if buf.is_empty() {
+            start_line = line_no;
+            buf.push_str(line);
+        } else {
+            // Continuation lines are joined without their leading indentation.
+            buf.push_str(line.trim_start());
+        }
+        if buf.ends_with('\\') {
+            buf.pop();
+            if !buf.chars().last().is_some_and(char::is_whitespace) {
+                buf.push(' ');
+            }
+        } else {
+            out.push((start_line, std::mem::take(&mut buf)));
+        }
+    }
+    if !buf.is_empty() {
+        out.push((start_line, buf));
+    }
+    out
+}
+
+/// Parse a systemd time span such as `42s`, `100ms`, `1min`, `0`, `1s 500ms`.
+pub fn parse_timespan(input: &str) -> Result<Duration, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("empty time span".to_string());
+    }
+    // A bare integer means seconds.
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Ok(Duration::from_secs(secs));
+    }
+    let mut total = Duration::ZERO;
+    let mut chars = trimmed.chars().peekable();
+    let mut saw_any = false;
+    while chars.peek().is_some() {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut num = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_digit() {
+                num.push(c);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if num.is_empty() {
+            return Err(format!("invalid time span '{input}'"));
+        }
+        let mut unit = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            unit.push(c);
+            chars.next();
+        }
+        let value: u64 = num
+            .parse()
+            .map_err(|_| format!("invalid time span '{input}'"))?;
+        let part = match unit.as_str() {
+            "" | "s" | "sec" | "second" | "seconds" => Duration::from_secs(value),
+            "ms" | "msec" | "millisecond" | "milliseconds" => Duration::from_millis(value),
+            "us" | "usec" | "microsecond" | "microseconds" => Duration::from_micros(value),
+            "m" | "min" | "minute" | "minutes" => Duration::from_secs(value * 60),
+            "h" | "hr" | "hour" | "hours" => Duration::from_secs(value * 3600),
+            "d" | "day" | "days" => Duration::from_secs(value * 86400),
+            other => return Err(format!("unknown time unit '{other}' in '{input}'")),
+        };
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| format!("time span overflow '{input}'"))?;
+        saw_any = true;
+    }
+    if !saw_any {
+        return Err(format!("invalid time span '{input}'"));
+    }
+    Ok(total)
+}
+
+/// Intermediate representation filled while scanning lines, then compiled
+/// into a [`Unit`] once the complete environment is known.
+struct RawUnit {
+    name: String,
+    description: Option<String>,
+    after: Vec<String>,
+    before: Vec<String>,
+    requires: Vec<String>,
+    wants: Vec<String>,
+    start_limit_burst: Option<usize>,
+    start_limit_interval: Option<Duration>,
+    service_type: ServiceType,
+    raw_exec_start: Vec<(usize, String)>,
+    raw_exec_start_pre: Vec<(usize, String)>,
+    raw_exec_stop: Vec<(usize, String)>,
+    raw_exec_reload: Vec<(usize, String)>,
+    restart: RestartPolicy,
+    restart_sec: Duration,
+    user: Option<String>,
+    group: Option<String>,
+    working_directory: Option<String>,
+    pid_file: Option<String>,
+    raw_environment: Vec<(usize, Option<String>)>,
+    raw_environment_files: Vec<(usize, String)>,
+    wanted_by: Vec<String>,
+    warnings: Vec<String>,
+}
+
+impl RawUnit {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            description: None,
+            after: Vec::new(),
+            before: Vec::new(),
+            requires: Vec::new(),
+            wants: Vec::new(),
+            start_limit_burst: None,
+            start_limit_interval: None,
+            service_type: ServiceType::Simple,
+            raw_exec_start: Vec::new(),
+            raw_exec_start_pre: Vec::new(),
+            raw_exec_stop: Vec::new(),
+            raw_exec_reload: Vec::new(),
+            restart: RestartPolicy::No,
+            restart_sec: DEFAULT_RESTART_SEC,
+            user: None,
+            group: None,
+            working_directory: None,
+            pid_file: None,
+            raw_environment: Vec::new(),
+            raw_environment_files: Vec::new(),
+            wanted_by: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn parse_unit_key(&mut self, key: &str, value: &str, line: usize) -> Result<(), ParseError> {
+        match key {
+            "Description" => {
+                self.description = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.to_string())
+                };
+            }
+            "After" => apply_list(&mut self.after, value),
+            "Before" => apply_list(&mut self.before, value),
+            "Requires" => apply_list(&mut self.requires, value),
+            "Wants" => apply_list(&mut self.wants, value),
+            "StartLimitBurst" => {
+                if value.is_empty() {
+                    self.start_limit_burst = None;
+                } else {
+                    let parsed: usize =
+                        value.parse().map_err(|_| ParseError::InvalidStartLimit {
+                            line,
+                            key: "StartLimitBurst",
+                            value: value.to_string(),
+                        })?;
+                    if parsed == 0 {
+                        return Err(ParseError::InvalidStartLimit {
+                            line,
+                            key: "StartLimitBurst",
+                            value: value.to_string(),
+                        });
+                    }
+                    self.start_limit_burst = Some(parsed);
+                }
+            }
+            "StartLimitIntervalSec" => {
+                if value.is_empty() {
+                    self.start_limit_interval = None;
+                } else {
+                    let parsed =
+                        parse_timespan(value).map_err(|_| ParseError::InvalidStartLimit {
+                            line,
+                            key: "StartLimitIntervalSec",
+                            value: value.to_string(),
+                        })?;
+                    self.start_limit_interval = Some(parsed);
+                }
+            }
+            other => self
+                .warnings
+                .push(format!("ignored directive [Unit] {other}")),
+        }
+        Ok(())
+    }
+
+    fn parse_service_key(&mut self, key: &str, value: &str, line: usize) -> Result<(), ParseError> {
+        match key {
+            "Type" => {
+                if value.is_empty() {
+                    self.service_type = ServiceType::Simple;
+                } else {
+                    let (kind, warning) = match value {
+                        "simple" => (ServiceType::Simple, None),
+                        "oneshot" => (ServiceType::Oneshot, None),
+                        "forking" => (ServiceType::Forking, None),
+                        "notify" => (ServiceType::Notify, None),
+                        "idle" => (
+                            ServiceType::Simple,
+                            Some("Type=idle mapped to simple".to_string()),
+                        ),
+                        "exec" => (
+                            ServiceType::Simple,
+                            Some("Type=exec mapped to simple".to_string()),
+                        ),
+                        "notify-reload" => (
+                            ServiceType::Notify,
+                            Some("Type=notify-reload mapped to notify".to_string()),
+                        ),
+                        other => {
+                            return Err(ParseError::InvalidServiceType {
+                                line,
+                                value: other.to_string(),
+                            });
+                        }
+                    };
+                    self.service_type = kind;
+                    if let Some(w) = warning {
+                        self.warnings.push(w);
+                    }
+                }
+            }
+            "ExecStart" => apply_exec(&mut self.raw_exec_start, value, line),
+            "ExecStartPre" => apply_exec(&mut self.raw_exec_start_pre, value, line),
+            "ExecStop" => apply_exec(&mut self.raw_exec_stop, value, line),
+            "ExecReload" => apply_exec(&mut self.raw_exec_reload, value, line),
+            "Restart" => {
+                self.restart = match value {
+                    "" | "no" => RestartPolicy::No,
+                    "always" => RestartPolicy::Always,
+                    "on-failure" => RestartPolicy::OnFailure,
+                    other => {
+                        return Err(ParseError::InvalidRestartPolicy {
+                            line,
+                            value: other.to_string(),
+                        });
+                    }
+                };
+            }
+            "RestartSec" => {
+                self.restart_sec = if value.is_empty() {
+                    DEFAULT_RESTART_SEC
+                } else {
+                    parse_timespan(value).map_err(|_| ParseError::InvalidTimeSpan {
+                        line,
+                        value: value.to_string(),
+                    })?
+                };
+            }
+            "User" => self.user = non_empty(value),
+            "Group" => self.group = non_empty(value),
+            "WorkingDirectory" => self.working_directory = non_empty(value),
+            "PIDFile" => self.pid_file = non_empty(value),
+            "Environment" => {
+                if value.is_empty() {
+                    self.raw_environment.push((line, None));
+                } else {
+                    self.raw_environment.push((line, Some(value.to_string())));
+                }
+            }
+            "EnvironmentFile" => {
+                if value.is_empty() {
+                    self.raw_environment_files.clear();
+                } else {
+                    self.raw_environment_files.push((line, value.to_string()));
+                }
+            }
+            other => self
+                .warnings
+                .push(format!("ignored directive [Service] {other}")),
+        }
+        Ok(())
+    }
+
+    fn parse_install_key(
+        &mut self,
+        key: &str,
+        value: &str,
+        _line: usize,
+    ) -> Result<(), ParseError> {
+        match key {
+            "WantedBy" => apply_list(&mut self.wanted_by, value),
+            other => self
+                .warnings
+                .push(format!("ignored directive [Install] {other}")),
+        }
+        Ok(())
+    }
+
+    fn compile(
+        self,
+        specs: Specifiers,
+        read_env_file: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Result<Unit, ParseError> {
+        // 1. Environment= assignments in order (empty resets the list).
+        let mut environment: BTreeMap<String, String> = BTreeMap::new();
+        for (line, raw) in &self.raw_environment {
+            match raw {
+                None => environment.clear(),
+                Some(raw) => {
+                    let pairs = parse_environment_line(raw, &specs).map_err(|message| {
+                        ParseError::InvalidEnvironment {
+                            line: *line,
+                            message,
+                        }
+                    })?;
+                    for (key, value) in pairs {
+                        environment.insert(key, value);
+                    }
+                }
+            }
+        }
+
+        // 2. EnvironmentFile= entries, in order, overriding Environment=.
+        let mut environment_files = Vec::new();
+        for (line, raw_line) in &self.raw_environment_files {
+            let tokens =
+                exec::tokenize(raw_line).map_err(|message| ParseError::InvalidEnvironment {
+                    line: *line,
+                    message,
+                })?;
+            for token in tokens {
+                let expanded = specs.expand(&token.text);
+                let (optional, path) = match expanded.strip_prefix('-') {
+                    Some(rest) => (true, rest),
+                    None => (false, expanded.as_str()),
+                };
+                if path.is_empty() {
+                    return Err(ParseError::InvalidEnvironment {
+                        line: *line,
+                        message: "empty EnvironmentFile path".to_string(),
+                    });
+                }
+                match read_env_file(path) {
+                    Some(content) => {
+                        let pairs = parse_env_file(&content).map_err(|message| {
+                            ParseError::InvalidEnvironment {
+                                line: *line,
+                                message: format!("{path}: {message}"),
+                            }
+                        })?;
+                        for (key, value) in pairs {
+                            environment.insert(key, value);
+                        }
+                    }
+                    None => {
+                        if !optional {
+                            return Err(ParseError::MissingEnvironmentFile {
+                                path: path.to_string(),
+                            });
+                        }
+                    }
+                }
+                environment_files.push(EnvironmentFile {
+                    path: path.to_string(),
+                    optional,
+                });
+            }
+        }
+
+        // 3. Compile exec lines with the final environment.
+        let compile_exec = |raw: &[(usize, String)]| -> Result<Vec<ExecCommand>, ParseError> {
+            raw.iter()
+                .map(|(line, value)| {
+                    parse_exec_line(value, &specs, &environment).map_err(|message| {
+                        ParseError::InvalidExecCommand {
+                            line: *line,
+                            message,
+                        }
+                    })
+                })
+                .collect()
+        };
+        let exec_start = compile_exec(&self.raw_exec_start)?;
+        let exec_start_pre = compile_exec(&self.raw_exec_start_pre)?;
+        let exec_stop = compile_exec(&self.raw_exec_stop)?;
+        let exec_reload = compile_exec(&self.raw_exec_reload)?;
+
+        // 4. Expand specifiers / normalise names in the remaining fields.
+        let mut warnings = self.warnings;
+        let description = self.description.map(|v| specs.expand(&v));
+        let after = compile_unit_list(&self.after, &specs);
+        let before = compile_unit_list(&self.before, &specs);
+        let requires = compile_unit_list(&self.requires, &specs);
+        let wants = compile_unit_list(&self.wants, &specs);
+        let wanted_by = compile_unit_list(&self.wanted_by, &specs);
+
+        if specs.instance().is_some_and(str::is_empty) {
+            warnings.push(format!(
+                "{} is a template unit with no instance; load it as prefix@instance.service",
+                self.name
+            ));
+        }
+
+        Ok(Unit {
+            name: self.name,
+            unit: UnitSection {
+                description,
+                after,
+                before,
+                requires,
+                wants,
+                start_limit_burst: self.start_limit_burst,
+                start_limit_interval: self.start_limit_interval,
+            },
+            service: ServiceSection {
+                service_type: self.service_type,
+                exec_start,
+                exec_start_pre,
+                exec_stop,
+                exec_reload,
+                restart: self.restart,
+                restart_sec: self.restart_sec,
+                user: self.user.map(|v| specs.expand(&v)),
+                group: self.group.map(|v| specs.expand(&v)),
+                working_directory: self.working_directory.map(|v| specs.expand(&v)),
+                environment,
+                environment_files,
+                pid_file: self.pid_file.map(|v| specs.expand(&v)),
+            },
+            install: InstallSection { wanted_by },
+            warnings,
+        })
+    }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+fn apply_exec(list: &mut Vec<(usize, String)>, value: &str, line: usize) {
+    if value.is_empty() {
+        list.clear();
+    } else {
+        list.push((line, value.to_string()));
+    }
+}
+
+fn apply_list(list: &mut Vec<String>, value: &str) {
+    if value.trim().is_empty() {
+        list.clear();
+        return;
+    }
+    for item in value.split_whitespace() {
+        if !list.iter().any(|existing| existing == item) {
+            list.push(item.to_string());
+        }
+    }
+}
+
+fn compile_unit_list(items: &[String], specs: &Specifiers) -> Vec<String> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let expanded = normalize_unit_name(&specs.expand(item));
+        if !out.contains(&expanded) {
+            out.push(expanded);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = r#"
+[Unit]
+Description=Test service
+
+[Service]
+ExecStart=/bin/true
+"#;
+
+    #[test]
+    fn minimal_defaults() {
+        let unit = parse_unit("test.service", MINIMAL).unwrap();
+        assert_eq!(unit.name, "test.service");
+        assert_eq!(unit.unit.description.as_deref(), Some("Test service"));
+        assert_eq!(unit.service.service_type, ServiceType::Simple);
+        assert_eq!(unit.service.restart, RestartPolicy::No);
+        assert_eq!(unit.service.restart_sec, DEFAULT_RESTART_SEC);
+        assert_eq!(unit.service.exec_start.len(), 1);
+        assert_eq!(unit.service.exec_start[0].argv, vec!["/bin/true"]);
+        assert!(unit.warnings.is_empty());
+    }
+
+    #[test]
+    fn name_is_normalized() {
+        let unit = parse_unit("sshd", MINIMAL).unwrap();
+        assert_eq!(unit.name, "sshd.service");
+        let unit = parse_unit("getty@tty1.service", MINIMAL).unwrap();
+        assert_eq!(unit.name, "getty@tty1.service");
+    }
+
+    #[test]
+    fn full_mvp_directives() {
+        let text = r#"
+[Unit]
+Description=Full service %n
+After=network.target foo
+Before=bar.service bar.target
+Requires=req.service req
+Wants=wants.service
+
+[Service]
+Type=notify
+ExecStartPre=/bin/echo pre
+ExecStart=/usr/bin/app --flag "a b"
+ExecReload=/bin/kill -HUP $MAINPID
+ExecStop=/bin/echo stop
+Restart=on-failure
+RestartSec=5s
+User=nobody
+Group=nogroup
+WorkingDirectory=/var/lib/app
+Environment="A=1" B="two words"
+EnvironmentFile=/etc/default/app
+PIDFile=/run/app.pid
+
+[Install]
+WantedBy=multi-user.target
+"#;
+        let unit = parse_unit_with_env_file_reader("full.service", text, &mut |path| {
+            assert_eq!(path, "/etc/default/app");
+            Some("A=from-file\nC=3\n".to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            unit.unit.description.as_deref(),
+            Some("Full service full.service")
+        );
+        assert_eq!(unit.unit.after, vec!["network.target", "foo.service"]);
+        assert_eq!(unit.unit.before, vec!["bar.service", "bar.target"]);
+        assert_eq!(unit.unit.requires, vec!["req.service"]);
+        assert_eq!(unit.unit.wants, vec!["wants.service"]);
+        assert_eq!(unit.service.service_type, ServiceType::Notify);
+        assert_eq!(unit.service.exec_start_pre.len(), 1);
+        assert_eq!(
+            unit.service.exec_start[0].argv,
+            vec!["/usr/bin/app", "--flag", "a b"]
+        );
+        assert_eq!(
+            unit.service.exec_reload[0].argv,
+            vec!["/bin/kill", "-HUP", "$MAINPID"]
+        );
+        assert_eq!(unit.service.exec_stop.len(), 1);
+        assert_eq!(unit.service.restart, RestartPolicy::OnFailure);
+        assert_eq!(unit.service.restart_sec, Duration::from_secs(5));
+        assert_eq!(unit.service.user.as_deref(), Some("nobody"));
+        assert_eq!(unit.service.group.as_deref(), Some("nogroup"));
+        assert_eq!(
+            unit.service.working_directory.as_deref(),
+            Some("/var/lib/app")
+        );
+        // EnvironmentFile overrides Environment=
+        assert_eq!(
+            unit.service.environment.get("A").map(String::as_str),
+            Some("from-file")
+        );
+        assert_eq!(
+            unit.service.environment.get("B").map(String::as_str),
+            Some("two words")
+        );
+        assert_eq!(
+            unit.service.environment.get("C").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            unit.service.environment_files,
+            vec![EnvironmentFile {
+                path: "/etc/default/app".to_string(),
+                optional: false,
+            }]
+        );
+        assert_eq!(unit.service.pid_file.as_deref(), Some("/run/app.pid"));
+        assert_eq!(unit.install.wanted_by, vec!["multi-user.target"]);
+        assert!(unit.is_wanted_by("multi-user.target"));
+        assert!(!unit.is_wanted_by("graphical.target"));
+    }
+
+    #[test]
+    fn unknown_directives_become_warnings_not_errors() {
+        let text = r#"
+[Unit]
+Description=Warn
+Documentation=man:foo(8)
+Conflicts=other.service
+
+[Service]
+ExecStart=/bin/true
+ProtectSystem=strict
+CapabilityBoundingSet=~CAP_SYS_ADMIN
+KillMode=process
+
+[Install]
+Alias=foo.service
+WantedBy=multi-user.target
+
+[UnknownSection]
+Whatever=yes
+"#;
+        let unit = parse_unit("warn.service", text).unwrap();
+        assert!(
+            unit.warnings
+                .iter()
+                .any(|w| w.contains("ignored section [UnknownSection]"))
+        );
+        assert!(
+            unit.warnings
+                .iter()
+                .any(|w| w.contains("[Unit] Documentation"))
+        );
+        assert!(unit.warnings.iter().any(|w| w.contains("[Unit] Conflicts")));
+        assert!(
+            unit.warnings
+                .iter()
+                .any(|w| w.contains("[Service] ProtectSystem"))
+        );
+        assert!(
+            unit.warnings
+                .iter()
+                .any(|w| w.contains("[Service] KillMode"))
+        );
+        assert!(unit.warnings.iter().any(|w| w.contains("[Install] Alias")));
+        assert!(
+            !unit.warnings.iter().any(|w| w.contains("Whatever")),
+            "keys inside ignored sections must not spam warnings"
+        );
+    }
+
+    #[test]
+    fn type_mapping_and_errors() {
+        for (raw, expected) in [
+            ("simple", ServiceType::Simple),
+            ("oneshot", ServiceType::Oneshot),
+            ("forking", ServiceType::Forking),
+            ("notify", ServiceType::Notify),
+            ("idle", ServiceType::Simple),
+            ("exec", ServiceType::Simple),
+            ("notify-reload", ServiceType::Notify),
+        ] {
+            let text = format!("[Service]\nType={raw}\nExecStart=/bin/true\n");
+            let unit = parse_unit("t.service", &text).unwrap();
+            assert_eq!(unit.service.service_type, expected, "Type={raw}");
+            if raw == "idle" {
+                assert!(
+                    unit.warnings
+                        .iter()
+                        .any(|w| w.contains("Type=idle mapped to simple"))
+                );
+            }
+        }
+        let err = parse_unit("t.service", "[Service]\nType=weird\n").unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::InvalidServiceType {
+                line: 2,
+                value: "weird".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn restart_policy_errors() {
+        let err = parse_unit("t.service", "[Service]\nRestart=sometimes\n").unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::InvalidRestartPolicy {
+                line: 2,
+                value: "sometimes".to_string()
+            }
+        );
+        let err = parse_unit("t.service", "[Service]\nRestartSec=soon\n").unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::InvalidTimeSpan {
+                line: 2,
+                value: "soon".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn line_and_section_errors() {
+        let err = parse_unit("t.service", "[Service]\nnot a directive\n").unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::MissingEquals {
+                line: 2,
+                content: "not a directive".to_string()
+            }
+        );
+        let err = parse_unit("t.service", "[Service]\n=value\n").unwrap_err();
+        assert_eq!(err, ParseError::MissingKey { line: 2 });
+    }
+
+    #[test]
+    fn comments_blank_lines_and_continuations() {
+        let text = r#"
+# comment
+; other comment
+[Unit]
+Description=Continued \
+    description
+
+[Service]
+ExecStart=/usr/bin/app \
+    --one \
+    --two
+"#;
+        let unit = parse_unit("cont.service", text).unwrap();
+        assert_eq!(
+            unit.unit.description.as_deref(),
+            Some("Continued description")
+        );
+        assert_eq!(
+            unit.service.exec_start[0].argv,
+            vec!["/usr/bin/app", "--one", "--two"]
+        );
+    }
+
+    #[test]
+    fn empty_value_resets_lists() {
+        let text = r#"
+[Unit]
+After=a.service b.service
+After=
+Requires=x.service
+Requires=
+
+[Service]
+ExecStart=/bin/true
+ExecStart=
+Environment=A=1
+Environment=
+EnvironmentFile=/tmp/a
+EnvironmentFile=
+
+[Install]
+WantedBy=multi-user.target
+WantedBy=
+"#;
+        let unit = parse_unit("reset.service", text).unwrap();
+        assert!(unit.unit.after.is_empty());
+        assert!(unit.unit.requires.is_empty());
+        assert!(unit.service.exec_start.is_empty());
+        assert!(unit.service.environment.is_empty());
+        assert!(unit.service.environment_files.is_empty());
+        assert!(unit.install.wanted_by.is_empty());
+    }
+
+    #[test]
+    fn optional_and_required_environment_files() {
+        let text = r#"
+[Service]
+ExecStart=/bin/true
+EnvironmentFile=-/etc/optional.conf
+"#;
+        let unit = parse_unit("opt.service", text).unwrap();
+        assert_eq!(unit.service.environment_files.len(), 1);
+        assert!(unit.service.environment_files[0].optional);
+
+        let text = r#"
+[Service]
+ExecStart=/bin/true
+EnvironmentFile=/etc/required.conf
+"#;
+        let err = parse_unit("req.service", text).unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::MissingEnvironmentFile {
+                path: "/etc/required.conf".to_string()
+            }
+        );
+        // With a reader providing content it parses.
+        let unit = parse_unit_with_env_file_reader("req.service", text, &mut |path| {
+            (path == "/etc/required.conf").then(|| "FOO=bar\n".to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            unit.service.environment.get("FOO").map(String::as_str),
+            Some("bar")
+        );
+    }
+
+    #[test]
+    fn template_unit_gets_instance_warning_when_uninstantiated() {
+        let unit = parse_unit("getty@.service", MINIMAL).unwrap();
+        assert!(
+            unit.warnings
+                .iter()
+                .any(|w| w.contains("template unit with no instance"))
+        );
+    }
+
+    #[test]
+    fn start_limit_directives() {
+        let text = r#"
+[Unit]
+StartLimitBurst=3
+StartLimitIntervalSec=250ms
+[Service]
+ExecStart=/bin/true
+"#;
+        let unit = parse_unit("limit.service", text).unwrap();
+        assert_eq!(unit.unit.start_limit_burst, Some(3));
+        assert_eq!(
+            unit.unit.start_limit_interval,
+            Some(Duration::from_millis(250))
+        );
+
+        // Empty resets to defaults (None)
+        let reset = "[Unit]\nStartLimitBurst=3\nStartLimitIntervalSec=250ms\nStartLimitBurst=\nStartLimitIntervalSec=\n[Service]\nExecStart=/bin/true\n";
+        let unit = parse_unit("limit.service", reset).unwrap();
+        assert_eq!(unit.unit.start_limit_burst, None);
+        assert_eq!(unit.unit.start_limit_interval, None);
+
+        // Zero interval disables the limit and is accepted
+        let text = "[Unit]\nStartLimitIntervalSec=0\n[Service]\nExecStart=/bin/true\n";
+        let unit = parse_unit("limit.service", text).unwrap();
+        assert_eq!(unit.unit.start_limit_interval, Some(Duration::ZERO));
+
+        // Invalid values are errors with line numbers
+        let err = parse_unit(
+            "limit.service",
+            "[Unit]\nStartLimitBurst=0\n[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::InvalidStartLimit {
+                line: 2,
+                key: "StartLimitBurst",
+                value: "0".to_string()
+            }
+        );
+        let err = parse_unit(
+            "limit.service",
+            "[Unit]\nStartLimitIntervalSec=soon\n[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::InvalidStartLimit {
+                line: 2,
+                key: "StartLimitIntervalSec",
+                value: "soon".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_timespans() {
+        assert_eq!(parse_timespan("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_timespan("5").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_timespan("42s").unwrap(), Duration::from_secs(42));
+        assert_eq!(parse_timespan("100ms").unwrap(), Duration::from_millis(100));
+        assert_eq!(parse_timespan("1min").unwrap(), Duration::from_secs(60));
+        assert_eq!(parse_timespan("1m").unwrap(), Duration::from_secs(60));
+        assert_eq!(
+            parse_timespan("1s 500ms").unwrap(),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(parse_timespan("2h").unwrap(), Duration::from_secs(7200));
+        assert!(parse_timespan("").is_err());
+        assert!(parse_timespan("abc").is_err());
+        assert!(parse_timespan("5lightyears").is_err());
+    }
+}

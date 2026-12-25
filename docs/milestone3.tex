@@ -1,0 +1,845 @@
+% ============================================================
+% runix Milestone 3 study notes
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+% --- Packages ---
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+% --- Code listing style ---
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+% --- Extra listing languages not shipped with every TeX Live ---
+\lstdefinelanguage{Rust}{
+  keywords={as, async, await, break, const, continue, crate, else, enum, extern,
+            false, fn, for, if, impl, in, let, loop, match, mod, move, mut, pub,
+            ref, return, self, Self, static, struct, super, trait, true, type,
+            unsafe, use, where, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+}
+
+% --- Header/footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 3}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Metadata ---
+\title{\Large\textbf{runix --- Milestone 3}\\[0.3em]\large Process Supervisor, Cgroups v2 and Service Log Pipes}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent This document records Milestone~3 of \texttt{runix}: turning the
+Milestone~2 parser/DAG into a working process supervisor. The daemon now loads
+units from disk, starts them in deterministic graph order, places every
+service in its own cgroup v2 directory before \texttt{exec} (via
+\texttt{cgroup.procs} in \texttt{pre\_exec}), captures stdout/stderr over
+non-blocking epoll-drained pipes with bounded buffers and drop counters,
+applies \texttt{Restart=} policies with exponential backoff and a
+sliding-window start limit, and tears services down with
+\texttt{ExecStop=}, SIGTERM, a grace period and \texttt{cgroup.kill}. All
+checks pass: 101 tests (64 core unit, 10 real-unit integration, 16
+\texttt{runix} unit, 4 subreaper integration, 7 supervisor integration),
+clippy clean, static musl build, and a KVM boot test with 18/18 serial
+assertions including a real unit running in
+\texttt{/sys/fs/cgroup/runix/boot-demo.service} and killed via
+\texttt{cgroup.kill} on shutdown.
+\end{abstract}
+
+\thispagestyle{empty}
+\newpage
+
+\tableofcontents
+\newpage
+
+\section{Introduction}
+
+Milestone~2 gave \texttt{runix-core} the ability to parse systemd
+\texttt{.service} files and build a dependency DAG. Milestone~3 connects that
+machinery to the daemon so that services are actually spawned, tracked,
+logged, restarted and killed. The scope from \texttt{Overview.md} is:
+``Spawn services into \texttt{/sys/fs/cgroup/runix/<unit>}, wire
+\texttt{stdout}/\texttt{stderr} log pipes, and enforce \texttt{cgroup.kill} on
+stop.'' The Milestone~1 review also pinned down the log backpressure policy and
+the restart backoff/start-limit rules, which are implemented here.
+
+Following the ``subreaper supervisor first'' decision, everything is developed
+and tested on the host in subreaper mode using real delegated cgroup v2, then
+the same binary is booted as PID~1 in a KVM guest to verify the PID~1 path.
+
+\section{Starting State}
+
+\begin{itemize}[nosep]
+  \item \texttt{crates/runix-core}: \texttt{units} module (parser,
+        specifiers, exec, env, graph, loader), 64 unit tests, 10 real-unit
+        integration tests.
+  \item \texttt{crates/runix}: PID~1/subreaper event loop with signalfd,
+        timerfd, early mounts, child reaping, panic guard, \texttt{-- COMMAND}
+        development helper, 4 integration tests.
+  \item \texttt{scripts/}: static musl build, initramfs builder, \texttt{virsh}
+        boot test (13 assertions, boot-test script only, no units).
+  \item \texttt{units/}: real unit fixtures, no running supervisor yet.
+\end{itemize}
+
+\section{Design}
+
+\subsection{New and changed files in \texttt{crates/runix}}
+\begin{lstlisting}[caption={Milestone 3 file map (new files marked +)}]
+crates/runix/src/cgroups.rs       + CgroupManager (detect, prepare_unit, pids,
+                                      kill_unit, remove_unit, remove_base,
+                                      write_self_pid_to) + unit tests
+crates/runix/src/logs.rs         + LineBuffer, LogRegistry, LogPipe,
+                                      LOG_BUFFER_LIMIT, LOG_NOTICE_INTERVAL
+crates/runix/src/users.rs        + User=/Group= resolution (libc getpwnam/getgrnam)
+crates/runix/src/supervisor.rs   + Service, Supervisor, load_units,
+                                      start_initial, process_restarts,
+                                      on_child_exit, stop_all, stop_unit,
+                                      reap_and_dispatch, set_state
+crates/runix/src/children.rs     ~ SpawnRequest/SpawnedChild/ReapedChild,
+                                      cgroup.procs in pre_exec, wait()
+crates/runix/src/event_loop.rs   ~ supervisor wiring, log tokens, restart
+                                      deadlines, cgroup-aware shutdown
+crates/runix/src/log.rs          ~ log::service(unit, line)
+crates/runix/tests/supervisor.rs + 7 end-to-end supervisor tests
+crates/runix-core/src/state.rs   ~ restart_delay, StartLimiter, STABLE_UPTIME,
+                                      MAX_RESTART_DELAY, START_LIMIT_BURST,
+                                      START_LIMIT_INTERVAL, Stopped -> Failed
+crates/runix-core/src/cli.rs     ~ --unit-dir, --stop-grace-ms, UNIT args
+crates/runix-core/src/paths.rs   ~ DEFAULT_UNIT_DIRS, DEFAULT_STOP_GRACE_MS
+units/boot-demo.service          + unit used by the Tier 2 VM test
+scripts/mk-initramfs.sh          ~ installs boot-demo.service into the image
+scripts/boot-test.sh             ~ verifies boot-demo cgroup has pids
+scripts/virsh-test.sh            ~ 18 serial assertions incl. cgroup + cgroup.kill
+\end{lstlisting}
+
+\subsection{Command line interface after Milestone 3}
+\begin{table}[h]
+\centering
+\caption{CLI additions}
+\begin{tabular}{p{0.30\textwidth}p{0.60\textwidth}}
+\toprule
+Option / arg & Meaning \\
+\midrule
+\texttt{--unit-dir <DIR>} & Unit search directory, repeatable; highest priority first. When omitted: \texttt{/etc/runix/units}, \texttt{/run/runix/units}, \texttt{/usr/lib/runix/units}. \\
+\texttt{UNIT...} & Positional unit names to start (e.g. \texttt{sshd.service}, \texttt{getty@ttyS0.service}). With no units given, all concrete \texttt{*.service} files in the unit directories are loaded and started in graph order. \\
+\texttt{--stop-grace-ms <N>} & Time to wait after SIGTERM before \texttt{cgroup.kill}; default 2000, 0 rejected. \\
+\texttt{-- COMMAND ...} & Unchanged Milestone~1 helper; cannot be combined with UNIT arguments (exit code 2). \\
+\texttt{--tick-ms <N>} & Unchanged timerfd period; default 1000. \\
+\bottomrule
+\end{tabular}
+\end{table}
+Exit codes: 0 on clean shutdown, 1 on fatal startup errors (missing unit,
+dependency cycle, cgroup failure in PID~1, unit load/parse error), 2 on
+command line errors.
+
+\subsection{Supervision data model}
+Each loaded unit becomes a \texttt{Service}:
+\begin{lstlisting}[language=Rust, caption={Service and Supervisor}]
+pub struct Service {
+    pub unit: Unit,
+    pub state: ServiceState,
+    pub pid: Option<u32>,
+    pub cgroup_dir: Option<PathBuf>,
+    start_limiter: StartLimiter,     // 5 starts / 10s window
+    consecutive_restarts: u32,
+    restart_deadline: Option<Instant>,
+    started_at: Option<Instant>,
+    stop_requested: bool,
+}
+
+pub struct Supervisor {
+    services: BTreeMap<String, Service>,
+    order: Vec<String>,                // deterministic start order from UnitGraph
+    cgroups: Option<CgroupManager>,
+}
+\end{lstlisting}
+New \texttt{ServiceState} transitions: the Milestone~1 table was extended with
+\texttt{Stopped -> Failed} so a unit that never starts (failed
+\texttt{ExecStartPre=}, spawn error, missing
+\texttt{Requires=}) can be marked failed. All 25 state pairs remain exhaustively
+tested in \texttt{runix-core} (\texttt{transition\_table\_is\_exhaustive}).
+Every transition is logged:
+\texttt{runix: demo.service: state running -> stopping}.
+
+\subsection{Cgroup v2 layout and lifecycle}
+\begin{table}[h]
+\centering
+\caption{Cgroup paths by mode}
+\begin{tabular}{p{0.20\textwidth}p{0.36\textwidth}p{0.34\textwidth}}
+\toprule
+Mode & Base directory & Per-unit directory \\
+\midrule
+PID 1 & \texttt{/sys/fs/cgroup/runix} & \texttt{/sys/fs/cgroup/runix/<unit>} \\
+Subreaper & \texttt{<cgroup2-mount>/<current-cgroup>/runix-<pid>} & \texttt{.../runix-<pid>/<unit>} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Detection.} In PID 1 mode the base is the fixed
+\texttt{/sys/fs/cgroup/runix} (after \texttt{mounts::mount\_early} mounted
+cgroup2). In subreaper mode \texttt{find\_cgroup2\_mount()} parses
+\texttt{/proc/self/mounts}, \texttt{current\_cgroup\_path()} parses
+\texttt{/proc/self/cgroup} (\texttt{0::/path}), and the base becomes
+\texttt{<mount>/<path>/runix-<pid>}. The per-instance \texttt{-<pid>} suffix
+prevents collisions between parallel \texttt{runix} instances/tests. If the
+delegated directory is not writable, the supervisor logs
+\texttt{cgroups unavailable (...); continuing without cgroups} and runs
+without cgroups; in PID~1 a cgroup failure is fatal.
+
+\textbf{Placement without races.} \texttt{ChildTable::spawn} turns the
+\texttt{cgroup.procs} path into a \texttt{CString} before \texttt{fork} and
+inside \texttt{Command::pre\_exec}:
+\begin{lstlisting}[language=Rust, caption={cgroup placement between fork and exec}]
+unsafe {
+    cmd.pre_exec(move || {
+        signals::reset_mask_in_child();
+        if let Some(ref cgroup_path) = cgroup_cstring {
+            cgroups::write_self_pid_to(cgroup_path)?;
+        }
+        Ok(())
+    });
+}
+\end{lstlisting}
+\texttt{write\_self\_pid\_to} uses only async-signal-safe
+\texttt{open}/\texttt{write}/\texttt{close} and formats the pid into a stack
+buffer (no allocation). Because the child moves itself into its cgroup before
+\texttt{execve}, even a service that forks immediately has all descendants in
+the right cgroup.
+
+\textbf{Teardown.} \texttt{cgroup.kill} (write \texttt{1} to
+\texttt{cgroup.kill}) atomically SIGKILLs every process in the cgroup. Before
+using it, stop is graceful: \texttt{ExecStop=} (with \texttt{\$MAINPID}
+substituted) runs when defined, then SIGTERM is sent to every pid listed in
+\texttt{cgroup.procs} (plus the tracked main pid), the loop reaps and waits up
+to \texttt{--stop-grace-ms}, and only survivors are killed with
+\texttt{cgroup.kill}. The supervisor then reaps everything, removes the unit
+cgroup directory and, at shutdown, the base directory.
+
+\textbf{Removal retry.} \texttt{remove\_cgroup\_dir} retries
+\texttt{rmdir} up to 20 times with 5\,ms sleeps when the kernel returns
+\texttt{EBUSY}, because a just-emptied cgroup can briefly report busy while
+process references are released.
+
+\subsection{Log pipes and backpressure}
+Each service is spawned with \texttt{Stdio::piped()} for stdout and stderr.
+The read ends become \texttt{OwnedFd}s, are set non-blocking with
+\texttt{rustix::io::ioctl\_fionbio}, and each is registered in epoll with a
+unique token starting at 1000 (tokens 1 and 2 are signalfd and timerfd).
+\begin{itemize}
+  \item On an event, \texttt{LogPipe::read\_lines} reads in 4\,KiB chunks until
+        \texttt{EAGAIN} or EOF. Complete lines are emitted as
+        \texttt{runix: <unit>: <line>} on the console (stderr).
+  \item \texttt{LineBuffer} holds at most \texttt{LOG\_BUFFER\_LIMIT} = 64\,KiB
+        of an incomplete line per service pipe. If a service emits more
+        without a newline, the oldest bytes are dropped, counted, and reported
+        by a rate-limited warning (\texttt{LOG\_NOTICE\_INTERVAL} = 1\,s):
+        \texttt{warning: <unit>: dropped N bytes of log output (log sink too
+        slow)}.
+  \item At EOF the leftover partial line is flushed and the fd is removed from
+        epoll and closed.
+  \item The supervision loop therefore never blocks on a slow or chatty
+        service.
+\end{itemize}
+
+\subsection{Restart policy, backoff and start limit}
+\begin{table}[h]
+\centering
+\caption{Restart rules}
+\begin{tabular}{p{0.28\textwidth}p{0.62\textwidth}}
+\toprule
+Setting & Behavior \\
+\midrule
+\texttt{Restart=no} & never restart \\
+\texttt{Restart=always} & restart on any exit (including exit code 0) \\
+\texttt{Restart=on-failure} & restart on non-zero exit or signal death \\
+base delay & \texttt{RestartSec=} (default 100\,ms), parsed from systemd time spans \\
+backoff & \texttt{base * 2\textasciicircum(n-1)}, capped at 60\,s (\texttt{MAX\_RESTART\_DELAY}) \\
+stable reset & uptime $\geq$ 10\,s (\texttt{STABLE\_UPTIME}) resets the consecutive restart counter \\
+start limit & 5 starts within 10\,s (\texttt{START\_LIMIT\_BURST}, \texttt{START\_LIMIT\_INTERVAL}); the next attempt logs \texttt{start limit reached for <unit>: 5 starts within 10s; giving up} and leaves the unit \texttt{Failed} \\
+\bottomrule
+\end{tabular}
+\end{table}
+The pure logic lives in \texttt{runix-core::state}:
+\texttt{restart\_delay(base, consecutive\_restarts)} and
+\texttt{StartLimiter \{ prune, recent\_count, can\_start, record \}}, both with
+unit tests in \texttt{runix-core}. The event loop computes an epoll timeout
+from the earliest pending restart deadline so restarts do not wait for the next
+timer tick.
+
+\subsection{Service type behavior in Milestone 3}
+\begin{table}[h]
+\centering
+\caption{Type handling before Milestone 4 readiness support}
+\begin{tabular}{p{0.18\textwidth}p{0.72\textwidth}}
+\toprule
+Type & Behavior \\
+\midrule
+\texttt{simple} & Spawn; state \texttt{Starting -> Running}; exit drives restart policy. \\
+\texttt{oneshot} & Same spawn; exit 0 with \texttt{Restart=no} moves to \texttt{Stopped} (via \texttt{Stopping}); non-zero drives \texttt{Failed}/restart. \\
+\texttt{forking} & Spawn; if the parent exits 0 the service stays \texttt{Running} with no tracked main pid and is managed through its cgroup; logs a note that readiness is approximated. \\
+\texttt{notify} & Treated like \texttt{simple} for now (logged warning); \texttt{NOTIFY\_SOCKET} arrives in Milestone~4. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{ExecStart.} The first \texttt{ExecStart=} line is the main process;
+extra lines produce a warning. Each \texttt{ExecStartPre=} command is spawned in
+the unit cgroup and waited for synchronously; a failure aborts the start
+unless the command had the \texttt{-} prefix. \texttt{WorkingDirectory=},
+\texttt{Environment=}, \texttt{EnvironmentFile=}, \texttt{User=} and
+\texttt{Group=} are applied through \texttt{Command}. \texttt{ExecStop=} is
+executed (with \texttt{\$MAINPID}) before the SIGTERM/grace/kill sequence on
+stop.
+
+\subsection{Shutdown sequence}
+\begin{enumerate}[nosep]
+  \item Receive SIGTERM/SIGPWR (poweroff) or SIGINT/SIGQUIT (reboot).
+  \item Stop services in reverse graph order: \texttt{ExecStop=}, SIGTERM to
+        all cgroup pids, grace wait, \texttt{cgroup.kill} for survivors,
+        reap, remove cgroup dirs; remove the cgroup base.
+  \item Drain remaining log pipes.
+  \item Stop unmanaged children (boot-test script, \texttt{--exec} helper,
+        adopted orphans) with SIGTERM, then SIGKILL after grace.
+  \item PID 1: unmount early filesystems, \texttt{sync()}, call
+        \texttt{reboot(PowerOff|Restart)} (park forever if it fails).
+        Subreaper: log \texttt{subreaper mode: exiting cleanly} and exit 0.
+\end{enumerate}
+
+\section{Step-by-Step Implementation}
+
+\subsection{Step 1: \texttt{runix-core::state} additions}
+\texttt{restart\_delay} and \texttt{StartLimiter} were added with constants
+\texttt{MAX\_RESTART\_DELAY = 60s}, \texttt{START\_LIMIT\_BURST = 5},
+\texttt{START\_LIMIT\_INTERVAL = 10s} and \texttt{STABLE\_UPTIME = 10s}:
+\begin{lstlisting}[language=Rust, caption={Restart backoff}]
+pub fn restart_delay(base: Duration, consecutive_restarts: u32) -> Duration {
+    if consecutive_restarts == 0 {
+        return Duration::ZERO;
+    }
+    let shift = (consecutive_restarts - 1).min(31);
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    let delay_ms = base_ms
+        .saturating_mul(1u64 << shift)
+        .min(MAX_RESTART_DELAY.as_millis() as u64);
+    Duration::from_millis(delay_ms)
+}
+\end{lstlisting}
+\texttt{StartLimiter} keeps a \texttt{Vec<Instant>} of starts, prunes entries
+older than the interval, and allows a start when the remaining count is
+below the burst. Tests added: \texttt{restart\_delay\_backs\_off\_and\_caps}
+(0/100/200/400/800/1600\,ms, cap 60\,s, zero base) and
+\texttt{start\_limiter\_window} (5 allowed, 6th blocked, still blocked at
+9.999\,s, first slot free at 10\,s, all free at 10.005\,s).
+
+\subsection{Step 2: CLI additions (\texttt{runix-core/src/cli.rs})}
+\texttt{Config} gained:
+\begin{lstlisting}[language=Rust, caption={New Config fields}]
+pub struct Config {
+    pub exec: Option<Vec<String>>,
+    pub tick_ms: u64,
+    pub stop_grace_ms: u64,       // default 2000
+    pub no_mounts: bool,
+    pub unit_dirs: Vec<PathBuf>,  // --unit-dir (repeatable)
+    pub units: Vec<String>,       // positional UNIT arguments
+    pub help: bool,
+    pub version: bool,
+}
+\end{lstlisting}
+\texttt{ConfigError::ExecAndUnits} is returned when \texttt{UNIT} arguments
+and \texttt{-- COMMAND} are combined. Unit tests updated and extended:
+\texttt{defaults}, \texttt{parses\_flags}, \texttt{parses\_help\_and\_version},
+\texttt{parses\_exec\_command}, \texttt{parses\_units\_and\_unit\_dirs},
+\texttt{rejects\_bad\_input}, \texttt{rejects\_combining\_exec\_and\_units},
+\texttt{everything\_after\_double\_dash\_belongs\_to\_the\_command}.
+\texttt{paths.rs} gained \texttt{DEFAULT\_UNIT\_DIRS} and
+\texttt{DEFAULT\_STOP\_GRACE\_MS}.
+
+\subsection{Step 3: \texttt{cgroups.rs}}
+\texttt{CgroupManager::detect(mode)} returns the base directory.
+\texttt{find\_cgroup2\_mount\_from}, \texttt{current\_cgroup\_from} and
+\texttt{sanitize\_unit\_name} are pure helpers with unit tests.
+\begin{lstlisting}[language=Rust, caption={Subreaper cgroup base detection}]
+RunMode::Subreaper => {
+    let mount = find_cgroup2_mount().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "cgroup2 mount not found")
+    })?;
+    let current = current_cgroup_path().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound,
+            "no cgroup v2 entry in /proc/self/cgroup")
+    })?;
+    let mut base = mount;
+    for part in current.split('/').filter(|p| !p.is_empty()) {
+        base.push(part);
+    }
+    base.push(format!("runix-{}", std::process::id()));
+    fs::create_dir_all(&base)?;
+    Ok(Self { base })
+}
+\end{lstlisting}
+\texttt{write\_self\_pid\_to} writes the child's pid to \texttt{cgroup.procs}
+using raw libc calls and a stack-formatted decimal (no allocation). Unit tests:
+\texttt{sanitize\_unit\_names}, \texttt{parses\_cgroup2\_mount},
+\texttt{parses\_self\_cgroup}, \texttt{unit\_dir\_and\_files},
+\texttt{write\_self\_pid\_to\_regular\_file},
+\texttt{detect\_on\_host\_subreaper\_when\_delegated}.
+
+\subsection{Step 4: \texttt{logs.rs}}
+\begin{lstlisting}[language=Rust, caption={LineBuffer core}]
+pub struct LineBuffer {
+    max_bytes: usize,
+    pending: Vec<u8>,
+    dropped_bytes: u64,
+    last_notice: Option<Instant>,
+    notice_interval: Duration,
+}
+
+pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
+    self.pending.extend_from_slice(bytes);
+    let mut lines = Vec::new();
+    while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+        let line_bytes: Vec<u8> = self.pending.drain(..=pos).collect();
+        let mut line = String::from_utf8_lossy(&line_bytes[..pos]).into_owned();
+        if line.ends_with('\r') { line.pop(); }
+        lines.push(line);
+    }
+    if self.pending.len() > self.max_bytes {
+        let excess = self.pending.len() - self.max_bytes;
+        self.pending.drain(..excess);
+        self.dropped_bytes += excess as u64;
+    }
+    lines
+}
+\end{lstlisting}
+Complete lines are split before the buffer cap is applied, so a large burst
+containing newlines is delivered in full while only an oversized \emph{partial}
+line is trimmed. \texttt{take\_drop\_notice(now)} reports and resets the dropped
+counter at most once per second. Tests:
+\texttt{line\_buffer\_splits\_and\_flushes},
+\texttt{line\_buffer\_handles\_blank\_lines\_and\_invalid\_utf8},
+\texttt{line\_buffer\_drops\_oldest\_bytes\_when\_line\_exceeds\_limit},
+\texttt{drop\_notice\_is\_rate\_limited\_and\_resets\_counter}.
+
+\subsection{Step 5: \texttt{users.rs}}
+\texttt{resolve\_user} / \texttt{resolve\_group} accept numeric ids directly
+and otherwise call libc \texttt{getpwnam} / \texttt{getgrnam}. Applied via
+\texttt{CommandExt::uid} and \texttt{CommandExt::gid}. Tests:
+\texttt{numeric\_ids}, \texttt{unknown\_names\_error},
+\texttt{root\_name\_resolves\_to\_zero}.
+
+\subsection{Step 6: \texttt{children.rs} refactor}
+\texttt{SpawnRequest} now carries the optional cgroup path, environment map,
+working directory, uid and gid. \texttt{spawn} returns a
+\texttt{SpawnedChild \{ pid, stdout, stderr \}}; \texttt{reap\_all} returns a
+vector of \texttt{ReapedChild \{ pid, label, exit \}} instead of logging
+internally, so the event loop can log and dispatch to the supervisor;
+\texttt{wait(pid)} is used for short-lived \texttt{ExecStartPre=} and
+\texttt{ExecStop=} commands; \texttt{terminate\_all} returns the reaped
+children for logging.
+
+\subsection{Step 7: \texttt{supervisor.rs}}
+Key functions:
+\begin{itemize}
+  \item \texttt{load\_units(cfg)}: chooses \texttt{cfg.unit\_dirs} or
+        \texttt{DEFAULT\_UNIT\_DIRS}, uses \texttt{UnitLoader::load\_all} when
+        no unit names were given, otherwise \texttt{UnitLoader::load(name)} for
+        each requested unit (deduplicating by canonical name).
+  \item \texttt{Supervisor::new(units, cgroups)}: logs every unit warning,
+        builds \texttt{UnitGraph}, computes \texttt{start\_order()} (fatal
+        \texttt{dependency cycle: ...} on error), logs missing
+        \texttt{Requires=}/\texttt{Wants=}, and creates one \texttt{Service}
+        per unit.
+  \item \texttt{start\_initial}: iterates graph order; skips units with missing
+        \texttt{Requires=} (logs
+        \texttt{not starting <unit>: missing required unit(s) ...} and marks
+        them \texttt{Failed}); otherwise calls \texttt{start\_service}.
+  \item \texttt{start\_service}: checks the start limiter, creates the unit
+        cgroup, resolves User/Group, records the start, transitions
+        \texttt{Stopped/Failed -> Starting}, runs \texttt{ExecStartPre=},
+        spawns \texttt{ExecStart=} with piped stdout/stderr and cgroup
+        placement, registers log pipes, records the pid and transitions to
+        \texttt{Running}, logging
+        \texttt{started <unit> (pid N, cgroup=<path>)}.
+  \item \texttt{on\_child\_exit}: finds the service by main pid, clears the
+        pid, handles \texttt{stop\_requested} and \texttt{Type=forking},
+        otherwise calls \texttt{handle\_service\_exit} (restart/backoff or
+        stopped/failed) and cleans up leftover processes/cgroup directory.
+  \item \texttt{process\_restarts}: starts services whose
+        \texttt{restart\_deadline} passed.
+  \item \texttt{stop\_unit}: \texttt{ExecStop=}, SIGTERM to all cgroup pids,
+        grace wait with reaping, \texttt{cgroup.kill} for survivors, reap, and
+        cgroup removal.
+  \item \texttt{reap\_and\_dispatch}: shared by the SIGCHLD path and the
+        shutdown loops; logs each \texttt{ReapedChild::describe()} line and
+        forwards it to \texttt{Supervisor::on\_child\_exit}.
+\end{itemize}
+
+Unit tests in \texttt{supervisor.rs}:
+\texttt{supervisor\_builds\_order\_and\_skips\_missing\_requires},
+\texttt{supervisor\_reports\_dependency\_cycle}, and
+\texttt{next\_deadline\_is\_minimum}.
+
+\subsection{Step 8: event loop wiring (\texttt{event\_loop.rs})}
+Startup order:
+\begin{enumerate}[nosep]
+  \item create epoll, signalfd and timerfd as in Milestone~1,
+  \item if \texttt{-- COMMAND} was given: spawn the development helper child
+        (no cgroups, no supervisor),
+  \item otherwise: \texttt{load\_units}, log \texttt{loaded N unit(s)}, detect
+        cgroups, build \texttt{Supervisor}, call \texttt{start\_initial}, and
+        spawn \texttt{/etc/runix/boot-test.sh} when PID~1 and the file exists,
+  \item event loop: process due restarts, compute epoll timeout from the next
+        restart deadline, wait for events,
+        \begin{itemize}[nosep]
+          \item token 1 (\texttt{signalfd}): SIGCHLD $\to$
+                \texttt{reap\_and\_dispatch}; SIGTERM/SIGPWR $\to$ poweroff;
+                SIGINT/SIGQUIT $\to$ reboot,
+          \item token 2 (\texttt{timerfd}): drain, increment counter, log
+                \texttt{timer tick N}, flush rate-limited drop notices,
+          \item any other token: log pipe event in \texttt{LogRegistry}.
+        \end{itemize}
+\end{enumerate}
+On break: \texttt{stop\_all}, drain logs, terminate unmanaged children, drain
+again, remove cgroup base, then the Milestone~1 PID~1/subreaper shutdown path.
+
+\subsection{Step 9: manual host run --- cgroup placement and logs}
+A temporary unit was created in \texttt{/tmp/opencode/m3-demo/demo.service}:
+\begin{lstlisting}[language=bash, caption={Demo unit used for the manual run}]
+[Unit]
+Description=Demo service
+[Service]
+Type=simple
+Restart=no
+ExecStart=/bin/sh -c 'echo "DEMO_CGROUP=$(cat /proc/self/cgroup)"; echo "hello from demo"; trap "" TERM; while true; do sleep 0.2; done'
+\end{lstlisting}
+Run with \texttt{runix --tick-ms 100 --stop-grace-ms 300 --unit-dir
+/tmp/opencode/m3-demo demo.service}, then SIGTERM after 0.8\,s:
+\begin{lstlisting}[language=bash, caption={Observed host output}]
+runix: runix 0.1.0 starting (pid 96592, mode Subreaper)
+runix: PR_SET_CHILD_SUBREAPER enabled
+runix: loaded 1 unit(s)
+runix: cgroups active: /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-dms-opencode-my1l4wh8m70x.scope/runix-96592
+runix: demo.service: state stopped -> starting
+runix: demo.service: state starting -> running
+runix: started demo.service (pid 96595, cgroup=.../runix-96592/demo.service)
+runix: entering event loop (tick 100 ms)
+runix: demo.service: DEMO_CGROUP=0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dms-opencode-my1l4wh8m70x.scope/runix-96592/demo.service
+runix: demo.service: hello from demo
+runix: timer tick 1
+...
+runix: timer tick 8
+runix: received signal 15, shutting down (poweroff)
+runix: demo.service: state running -> stopping
+runix: stopping demo.service: sending SIGTERM to 2 process(es)
+runix: sent cgroup.kill to demo.service (2 remaining process(es))
+runix: child 96595 (demo.service) killed by signal 9
+runix: demo.service: state stopping -> stopped
+runix: child 96606 (adopted) killed by signal 9
+runix: subreaper mode: exiting cleanly
+\end{lstlisting}
+This proves all four pieces at once: the process really was inside its own
+cgroup (\texttt{/proc/self/cgroup} from inside the service), logs flow through
+the pipe registry, SIGTERM was sent, the service ignored it, and
+\texttt{cgroup.kill} killed both the service and its child, all of which was
+reaped and the cgroup removed. Note that in this final output
+\texttt{cgroups active:} is printed after \texttt{loaded 1 unit(s)} because
+unit loading now happens before cgroup detection (see Step 13, item 2).
+
+\subsection{Step 10: manual host run --- restart backoff and start limit}
+A \texttt{crash.service} with \texttt{Restart=always},
+\texttt{RestartSec=50ms} and \texttt{ExecStart=/bin/sh -c 'echo crashing;
+exit 1'} produced:
+\begin{lstlisting}[language=bash, caption={Observed restart sequence}]
+runix: scheduling restart of crash.service in 50ms (attempt 1)
+runix: scheduling restart of crash.service in 100ms (attempt 2)
+runix: scheduling restart of crash.service in 200ms (attempt 3)
+runix: scheduling restart of crash.service in 400ms (attempt 4)
+runix: scheduling restart of crash.service in 800ms (attempt 5)
+...
+runix: error: start limit reached for crash.service: 5 starts within 10s; giving up
+\end{lstlisting}
+Five starts happened; the sixth was refused and the unit stayed failed.
+
+\subsection{Step 11: integration tests
+(\texttt{crates/runix/tests/supervisor.rs})}
+Seven tests run the real binary against temporary unit directories:
+\begin{table}[h]
+\centering
+\caption{Supervisor integration tests}
+\begin{tabular}{p{0.36\textwidth}p{0.56\textwidth}}
+\toprule
+Test & Verifies \\
+\midrule
+\texttt{starts\_unit\_in\_cgroup\_captures\_logs\_and\_stops\_on\_sigterm} & Log capture with unit prefix, SIGTERM, grace, \texttt{cgroup.kill}, clean exit; checks service's own \texttt{/proc/self/cgroup} matches \texttt{<base>/demo.service}, and that the unit cgroup is removed after shutdown (base is per-instance \texttt{runix-<pid>}). \\
+\texttt{restart\_backoff\_and\_start\_limit} & Delay sequence 50/100/200/400/800\,ms, exactly 5 starts and 5 exit-code-1 logs, then \texttt{start limit reached ...}. \\
+\texttt{ordering\_oneshot\_failure\_and\_missing\_requires} & \texttt{b.service} started before \texttt{a.service} due to \texttt{After=b.service}; oneshot exit 0 becomes \texttt{stopped} with no restart; failing \texttt{Restart=no} unit stays failed and starts once; unit with missing \texttt{Requires=} is not started. \\
+\texttt{working\_directory\_environment\_pre\_and\_stop\_commands} & \texttt{ExecStartPre=} runs before \texttt{ExecStart=} (in order), \texttt{WorkingDirectory=/tmp}, \texttt{Environment=GREETING=hello}, \texttt{ExecStop=} runs before SIGTERM; a failing \texttt{ExecStartPre=} blocks \texttt{ExecStart=} and fails the unit; \texttt{Type=notify} warning is logged. \\
+\texttt{forking\_parent\_exit\_keeps\_service\_running\_in\_cgroup} & \texttt{Type=forking} parent exit 0 leaves the unit running without restart, and the background grandchild is stopped during shutdown. \\
+\texttt{dependency\_cycle\_is\_fatal} & Cyclic ordering exits with code 1 and prints \texttt{dependency cycle: a.service -> b.service -> a.service} (or rotated). \\
+\texttt{unknown\_unit\_name\_is\_fatal} & Requesting a non-existent unit exits with code 1 and prints \texttt{unit not found}. \\
+\bottomrule
+\end{tabular}
+\end{table}
+The four Milestone~1 tests in \texttt{crates/runix/tests/subreaper.rs} still
+pass unchanged (including the \texttt{-- COMMAND} helper and the panic-hook
+test).
+
+\subsection{Step 12: Tier 2 VM test with a supervised service}
+\texttt{units/boot-demo.service} was added:
+\begin{lstlisting}[caption={units/boot-demo.service}]
+[Unit]
+Description=runix boot demo service (used by the Tier 2 VM test)
+
+[Service]
+Type=simple
+Restart=no
+ExecStart=/bin/sh -c 'echo "BOOT_DEMO: cgroup=$(cat /proc/self/cgroup)"; trap "" TERM; while true; do sleep 1; done'
+\end{lstlisting}
+\texttt{scripts/mk-initramfs.sh} now also installs that unit into
+\texttt{/etc/runix/units/boot-demo.service}. \texttt{scripts/boot-test.sh}
+checks that \texttt{/sys/fs/cgroup/runix/boot-demo.service/cgroup.procs}
+contains a pid, and \texttt{scripts/virsh-test.sh} asserts 18 markers,
+including:
+\begin{itemize}[nosep]
+  \item \texttt{cgroups active: /sys/fs/cgroup/runix},
+  \item \texttt{loaded 1 unit(s)},
+  \item \texttt{started boot-demo.service (pid ...)},
+  \item \texttt{BOOT\_DEMO: cgroup=0::/runix/boot-demo.service},
+  \item \texttt{BOOT\_TEST: cgroup ok boot-demo.service},
+  \item \texttt{sent cgroup.kill to boot-demo.service},
+  \item all Milestone~1 markers (mounts, adopted orphan exit 42, SIGTERM,
+        reboot PowerOff, timer tick, etc.).
+\end{itemize}
+The boot-demo service ignores SIGTERM on purpose, so the VM test proves that
+the 2\,s stop grace elapses and \texttt{cgroup.kill} actually kills it before
+the early filesystems are unmounted and the kernel powers off.
+
+\subsection{Step 13: bugs and issues hit while building Milestone 3}
+\begin{enumerate}
+  \item \textbf{State machine lacked \texttt{Stopped -> Failed}.} A unit whose
+        first start fails (missing \texttt{ExecStartPre=}, spawn error,
+        missing required dependency) starts in \texttt{Stopped} and must become
+        \texttt{Failed}. The transition was added to
+        \texttt{ServiceState::can\_transition\_to} and to the exhaustive test
+        table.
+  \item \textbf{Leftover empty cgroup directories.} The fatal-error tests
+        (cycle, unknown unit) created \texttt{runix-<pid>} in
+        \texttt{cgroups::detect} and exited before the shutdown cleanup. Fix:
+        load units first, detect cgroups only when actually supervising,
+        remove the base on \texttt{Supervisor::new} failure, skip cgroups for
+        the \texttt{-- COMMAND} helper, and retry \texttt{rmdir} on
+        \texttt{EBUSY}. After the fix a full \texttt{cargo test --workspace}
+        run leaves zero \texttt{runix-*} directories behind.
+  \item \textbf{Log buffer test arithmetic.} The first draft of
+        \texttt{drop\_notice\_is\_rate\_limited\_and\_resets\_counter} expected
+        4 dropped bytes after feeding 8 more bytes into a 4-byte buffer; the
+        correct number is 4 only when feeding 4 bytes (pending 8, excess 4).
+        The test input was corrected.
+  \item \textbf{StartLimiter boundary.} Starts recorded at \texttt{t0}, plus
+        1--4\,ms are still 4 entries at \texttt{t0+10s}; the test now checks 4
+        at 10\,s and 0 at 10.005\,s.
+  \item \textbf{ExecStartPre/ExecStop output goes to the console, not the
+        service log pipe.} They are spawned with \texttt{capture\_output =
+        false}, so their stdout/stderr inherit the console. The integration
+        test now captures stderr and writes hook output to stderr explicitly,
+        which also allowed verifying the order pre $\to$ main $\to$ stop.
+  \item \textbf{\texttt{[ -s file ]} fails on cgroupfs files.}
+        \texttt{cgroup.procs} reports \texttt{st\_size = 0}, so the busybox
+        test \texttt{-s} was false even though the file had a pid. The boot
+        test now reads the file with \texttt{cat} and checks
+        \texttt{[ -n "\$CGROUP\_PIDS" ]}. This initially made boot-test fail
+        and signal PID~1 before the orphan/timer checks.
+  \item \textbf{Serial log printk interleaving.} The first boot with the new
+        image had the kernel message \texttt{Run /init as init process}
+        inserted in the middle of the first \texttt{runix} line, splitting
+        \texttt{mode Pid1} across lines. The fragile \texttt{mode Pid1}
+        assertion was removed; PID~1 mode is already proven by the mount,
+        cgroup and reboot assertions.
+  \item \textbf{Shell job control trap (not a runix bug).} Running
+        \texttt{cd dir \&\& ./runix ... \&} in a shell makes \texttt{\$!} the
+        pid of the subshell running the \texttt{\&\&} list, not \texttt{runix};
+        sending SIGTERM to \texttt{\$!} killed the subshell and left
+        \texttt{runix} running. Put \texttt{cd} on its own line or use
+        \texttt{exec} when backgrounding.
+\end{enumerate}
+
+\subsection{Step 14: final verification}
+\begin{lstlisting}[language=bash, caption={cargo test --workspace}]
+running 16 tests
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+running 7 tests
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.50s
+running 64 tests
+test result: ok. 64 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 10 tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+\end{lstlisting}
+
+\begin{lstlisting}[language=bash, caption={Clippy, static build, KVM boot test}]
+$ cargo clippy --workspace --all-targets
+    Checking runix v0.1.0 (/home/elish4h/projects/runix/crates/runix)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.24s
+
+$ ./scripts/build-musl.sh
+    Finished `release` profile [optimized] target(s) in 4.51s
+== /home/elish4h/projects/runix/target/x86_64-unknown-linux-musl/release/runix
+	statically linked
+== /home/elish4h/projects/runix/target/x86_64-unknown-linux-musl/release/runixctl
+	statically linked
+static build ok: target/x86_64-unknown-linux-musl/release/{runix,runixctl}
+
+$ ./scripts/mk-initramfs.sh && ./scripts/virsh-test.sh
+initramfs written: /home/elish4h/projects/runix/target/initramfs.cpio.gz (1192936 bytes)
+...
+PASS: found 'runix: runix '
+PASS: found 'mounted /proc (proc)'
+PASS: found 'mounted /sys (sysfs)'
+PASS: found 'mounted /dev (devtmpfs)'
+PASS: found 'mounted /run (tmpfs)'
+PASS: found 'mounted /sys/fs/cgroup (cgroup2)'
+PASS: found 'BOOT_TEST: mounts verified'
+PASS: found 'exited with code 0'
+PASS: found '(adopted) exited with code 42'
+PASS: found 'received signal 15, shutting down (poweroff)'
+PASS: found 'calling reboot syscall (PowerOff)'
+PASS: found 'timer tick 1'
+PASS: found 'cgroups active: /sys/fs/cgroup/runix'
+PASS: found 'loaded 1 unit(s)'
+PASS: found 'started boot-demo.service (pid '
+PASS: found 'BOOT_DEMO: cgroup=0::/runix/boot-demo.service'
+PASS: found 'BOOT_TEST: cgroup ok boot-demo.service'
+PASS: found 'sent cgroup.kill to boot-demo.service'
+== BOOT TEST PASSED
+\end{lstlisting}
+
+\begin{lstlisting}[language=bash, caption={Static binary sizes}]
+-rwxr-xr-x. runix    629K
+-rwxr-xr-x. runixctl 369K
+-rw-r--r--. initramfs.cpio.gz 1.2M
+\end{lstlisting}
+
+\section{Results}
+
+\begin{table}[h]
+\centering
+\caption{Verification matrix after Milestone 3}
+\begin{tabular}{p{0.30\textwidth}p{0.38\textwidth}p{0.20\textwidth}}
+\toprule
+Check & Command & Result \\
+\midrule
+\texttt{runix} binary unit tests & \texttt{cargo test --workspace} & 16 passed \\
+Subreaper integration & \texttt{cargo test --workspace} & 4 passed (0.90\,s) \\
+Supervisor integration & \texttt{cargo test --workspace} & 7 passed (2.50\,s) \\
+\texttt{runix-core} unit tests & \texttt{cargo test --workspace} & 64 passed \\
+Real-unit integration & \texttt{cargo test --workspace} & 10 passed \\
+Clippy & \texttt{cargo clippy --workspace --all-targets} & 0 warnings \\
+Static musl build & \texttt{./scripts/build-musl.sh} & both statically linked \\
+Tier 2 KVM boot & \texttt{./scripts/virsh-test.sh} & BOOT TEST PASSED (18/18) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Total automated tests: 101} (16 + 4 + 7 + 64 + 10).
+
+\section{Gotchas and Lessons Learned}
+\begin{enumerate}
+  \item \textbf{Place processes in their cgroup before \texttt{exec}.} Writing
+        the child's own pid to \texttt{cgroup.procs} inside
+        \texttt{Command::pre\_exec} removes the race where a fast service
+        forks a grandchild before the parent moves it.
+  \item \textbf{\texttt{cgroup.kill} is SIGKILL for a whole cgroup.} For a
+        graceful stop, send \texttt{ExecStop=} and SIGTERM first, wait for the
+        grace period, then use \texttt{cgroup.kill} only for survivors.
+  \item \textbf{cgroup removal can transiently return \texttt{EBUSY}} while
+        the kernel releases references to a just-emptied cgroup; retry
+        briefly.
+  \item \textbf{Subreaper cgroups need a delegated cgroup.} On systemd hosts
+        the user session cgroup
+        (\texttt{/sys/fs/cgroup/user.slice/.../\$(0::/path)}) is writable by
+        the user, which lets unprivileged tests exercise real cgroup v2. The
+        per-instance \texttt{runix-<pid>} directory avoids collisions between
+        concurrent \texttt{runix} processes.
+  \item \textbf{Non-blocking pipes and bounded buffers prevent supervisor
+        deadlocks.} Always read until \texttt{EAGAIN}, cap incomplete lines,
+        count dropped bytes, and report with a rate limit instead of blocking.
+  \item \textbf{Restart backoff must be bounded and limited.} Exponential
+        backoff (base \texttt{RestartSec=}, double each attempt, cap 60\,s)
+        plus a 5-starts-in-10\,s limiter prevents hot crash loops; successful
+        uptime resets the backoff.
+  \item \textbf{Requirements vs ordering.} \texttt{Requires=} does not imply
+        startup order; \texttt{UnitGraph} only orders via
+        \texttt{After=}/\texttt{Before=}, and reports missing requirements
+        separately.
+  \item \textbf{Not every directive in real units can be honored yet.}
+        \texttt{Type=notify} is logged as treated like \texttt{simple} until
+        Milestone~4 adds \texttt{NOTIFY\_SOCKET}; \texttt{Type=forking}
+        approximates readiness by the parent exiting 0; \texttt{Type=notify}
+        and \texttt{forking} remain managed in their cgroups.
+  \item \textbf{Virtual files have \texttt{st\_size = 0}.} Use content reads
+        rather than \texttt{test -s} on procfs/sysfs/cgroupfs files.
+  \item \textbf{Kernel \texttt{printk} can interleave with the first
+        \texttt{/dev/console} write.} Tests on serial logs should avoid
+        asserting on the very first line or tolerate interleaving.
+\end{enumerate}
+
+\section{Next Steps}
+\begin{itemize}
+  \item \textbf{Milestone 4: \texttt{NOTIFY\_SOCKET} and \texttt{runixctl}.}
+        Implement \texttt{sd\_notify} readiness over a Unix datagram socket
+        (including \texttt{READY=1}, \texttt{RELOADING=1},
+        \texttt{STOPPING=1}) and the \texttt{/run/runix/control.sock}
+        length-prefixed JSON/line protocol with \texttt{runixctl}
+        \texttt{status}/\texttt{start}/\texttt{stop}/\texttt{restart}/
+        \texttt{enable}/\texttt{disable}.
+  \item \textbf{Milestone 5: real rootfs validation.} Boot a Void or Alpine VM
+        with \texttt{init=/sbin/runix} and test real units end to end.
+\end{itemize}
+
+\section{Conclusion}
+\noindent Milestone~3 is complete. \texttt{runix} now supervises real services
+with per-unit cgroup v2 placement, non-blocking log capture with bounded
+buffers, graceful stop with \texttt{cgroup.kill} fallback, and restart
+policies with exponential backoff and a start limit. The same binary boots in
+a KVM guest as PID~1, runs a supervised \texttt{boot-demo.service} in
+\texttt{/sys/fs/cgroup/runix/boot-demo.service}, and cleanly kills it before
+powering off.
+
+\end{document}

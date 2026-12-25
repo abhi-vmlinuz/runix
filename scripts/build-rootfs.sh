@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Build a Void Linux rootfs disk image (qcow2) for the Tier 3 VM test.
+#
+# Steps:
+#   1. download + sha256-verify the Void x86_64 ROOTFS tarball (cached),
+#   2. extract it and install nginx/chrony/socat/curl with xbps inside a
+#      user-namespace chroot (no host root required),
+#   3. install static runix + runixctl, unit files, drop-ins and boot test,
+#   4. create an ext4 image with root-owned files (via fakeroot + mke2fs -d)
+#      and convert it to qcow2.
+#
+# Usage: scripts/build-rootfs.sh [OUTPUT.qcow2]
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET="${TARGET:-x86_64-unknown-linux-musl}"
+RUNIX_BIN="${RUNIX_BIN:-$ROOT_DIR/target/$TARGET/release/runix}"
+RUNIXCTL_BIN="${RUNIXCTL_BIN:-$ROOT_DIR/target/$TARGET/release/runixctl}"
+CACHE_DIR="$ROOT_DIR/target/rootfs-cache"
+ROOTFS_DIR="$ROOT_DIR/target/rootfs/void"
+RAW_IMAGE="$ROOT_DIR/target/rootfs.img"
+QCOW2_IMAGE="${1:-$ROOT_DIR/target/rootfs.qcow2}"
+IMAGE_SIZE="${IMAGE_SIZE:-512M}"
+
+VOID_RELEASE="20250202"
+VOID_FILE="void-x86_64-ROOTFS-${VOID_RELEASE}.tar.xz"
+VOID_URL="https://repo-default.voidlinux.org/live/current/${VOID_FILE}"
+VOID_SHA256="3f48e6673ac5907a897d913c97eb96edbfb230162731b4016562c51b3b8f1876"
+
+if [ ! -x "$RUNIX_BIN" ] || [ ! -x "$RUNIXCTL_BIN" ]; then
+    echo "== building static musl binaries first"
+    "$ROOT_DIR/scripts/build-musl.sh"
+fi
+
+mkdir -p "$CACHE_DIR"
+if [ ! -f "$CACHE_DIR/$VOID_FILE" ]; then
+    echo "== downloading $VOID_URL"
+    curl -fsSL "$VOID_URL" -o "$CACHE_DIR/$VOID_FILE"
+fi
+echo "== verifying sha256"
+echo "$VOID_SHA256  $CACHE_DIR/$VOID_FILE" | sha256sum -c -
+
+echo "== extracting Void rootfs"
+rm -rf "$ROOTFS_DIR"
+mkdir -p "$ROOTFS_DIR"
+tar -xJpf "$CACHE_DIR/$VOID_FILE" -C "$ROOTFS_DIR"
+cp /etc/resolv.conf "$ROOTFS_DIR/etc/resolv.conf"
+
+echo "== installing nginx, chrony, socat, curl with xbps (in a user namespace)"
+XBPS_LOG="$ROOT_DIR/target/rootfs-xbps.log"
+if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    # Refresh the repository index first so the xbps self-update check sees
+    # the current package version.
+    xbps-install -Syu xbps
+    xbps-install -Sy nginx chrony socat curl
+' >"$XBPS_LOG" 2>&1; then
+    echo "error: xbps-install failed; log follows:" >&2
+    tail -40 "$XBPS_LOG" >&2
+    exit 1
+fi
+tail -3 "$XBPS_LOG"
+
+echo "== generating ssh host keys and configuring nginx"
+unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    ssh-keygen -A
+'
+
+mkdir -p "$ROOTFS_DIR/var/www/runix" "$ROOTFS_DIR/var/lib/nginx"
+printf 'RUNIX_NGINX_OK\n' > "$ROOTFS_DIR/var/www/runix/index.html"
+cat > "$ROOTFS_DIR/etc/nginx/nginx.conf" <<'EOF'
+user nginx;
+worker_processes 1;
+pid /run/nginx.pid;
+error_log /dev/null;
+
+events {
+    worker_connections 64;
+}
+
+http {
+    access_log off;
+    include /etc/nginx/mime.types;
+    server {
+        listen 127.0.0.1:8080;
+        root /var/www/runix;
+        index index.html;
+    }
+}
+EOF
+for d in client_body proxy fastcgi uwsgi scgi; do
+    mkdir -p "$ROOTFS_DIR/var/lib/nginx/$d"
+    chmod 1777 "$ROOTFS_DIR/var/lib/nginx/$d"
+done
+
+echo "== installing runix, runixctl, units, drop-ins and boot test"
+mkdir -p "$ROOTFS_DIR/etc/runix/units" "$ROOTFS_DIR/etc/runix/enabled"
+install -m 0755 "$RUNIX_BIN" "$ROOTFS_DIR/sbin/runix"
+install -m 0755 "$RUNIXCTL_BIN" "$ROOTFS_DIR/bin/runixctl"
+install -m 0644 "$ROOT_DIR/units/nginx.service" "$ROOTFS_DIR/etc/runix/units/nginx.service"
+install -m 0644 "$ROOT_DIR/units/sshd.service" "$ROOTFS_DIR/etc/runix/units/sshd.service"
+install -m 0644 "$ROOT_DIR/units/chronyd.service" "$ROOTFS_DIR/etc/runix/units/chronyd.service"
+
+cat > "$ROOTFS_DIR/etc/runix/units/notify-demo.service" <<'EOF'
+[Unit]
+Description=sd_notify demo service using socat
+
+[Service]
+Type=notify
+Restart=no
+ExecStart=/bin/sh -c '{ echo READY=1; echo "STATUS=rootfs notify demo ready"; } | socat -u - UNIX-SENDTO:$$NOTIFY_SOCKET; exec sleep 300'
+EOF
+
+cat > "$ROOTFS_DIR/etc/runix/units/oneshot.service" <<'EOF'
+[Unit]
+Description=Rootfs oneshot marker
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/bin/sh -c 'echo rootfs-oneshot-ran; echo ROOTFS_ONESHOT_OK > /run/oneshot-ran'
+EOF
+
+# /run is a fresh tmpfs in the guest, so create runtime directories via drop-ins.
+mkdir -p "$ROOTFS_DIR/etc/runix/units/sshd.service.d"
+cat > "$ROOTFS_DIR/etc/runix/units/sshd.service.d/10-runix-rootfs.conf" <<'EOF'
+[Service]
+ExecStartPre=/bin/mkdir -p /run/sshd
+EOF
+
+mkdir -p "$ROOTFS_DIR/etc/runix/units/chronyd.service.d"
+cat > "$ROOTFS_DIR/etc/runix/units/chronyd.service.d/10-runix-rootfs.conf" <<'EOF'
+[Service]
+ExecStartPre=/bin/mkdir -p /run/chrony
+EOF
+
+install -m 0755 "$ROOT_DIR/scripts/rootfs-boot-test.sh" "$ROOTFS_DIR/etc/runix/boot-test.sh"
+
+for unit in nginx.service sshd.service chronyd.service notify-demo.service oneshot.service; do
+    ln -sfn "/etc/runix/units/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
+done
+
+echo "== creating ext4 image ($IMAGE_SIZE)"
+rm -f "$RAW_IMAGE"
+fakeroot -- sh -c '
+    chown -R 0:0 "$1"
+    mke2fs -q -t ext4 -F -L runix-root -d "$1" "$2" "$3"
+' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE"
+
+echo "== converting to qcow2"
+rm -f "$QCOW2_IMAGE"
+qemu-img convert -f raw -O qcow2 "$RAW_IMAGE" "$QCOW2_IMAGE"
+rm -f "$RAW_IMAGE"
+echo "rootfs image written: $QCOW2_IMAGE ($(stat -c%s "$QCOW2_IMAGE") bytes)"

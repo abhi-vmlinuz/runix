@@ -1,0 +1,649 @@
+% ============================================================
+% runix Milestone 5 study notes
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+% --- Packages ---
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+% --- Code listing style ---
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+% --- Extra listing languages not shipped with every TeX Live ---
+\lstdefinelanguage{Rust}{
+  keywords={as, async, await, break, const, continue, crate, else, enum, extern,
+            false, fn, for, if, impl, in, let, loop, match, mod, move, mut, pub,
+            ref, return, self, Self, static, struct, super, trait, true, type,
+            unsafe, use, where, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+}
+
+% --- Header/footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 5}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Metadata ---
+\title{\Large\textbf{runix --- Milestone 5}\\[0.3em]\large Real Void Linux Rootfs Validation and Final Supervisor Fixes}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent This document records Milestone~5 of \texttt{runix}: real-world
+validation by booting a Void Linux rootfs disk image in a KVM guest with
+\texttt{init=/sbin/runix}, plus the last open items from the Milestone~3
+review. The supervisor now supports systemd drop-in directories
+(\texttt{<unit>.d/*.conf}, including template drop-ins),
+\texttt{StartLimitBurst=}/\texttt{StartLimitIntervalSec=}, \texttt{Type=forking}
+\texttt{PIDFile=} tracking with \texttt{cgroup.events} empty detection, and
+log capture for \texttt{ExecStartPre=}/\texttt{ExecStop=}. The Tier~3 Void
+guest boots five real units (\texttt{sshd}, \texttt{chronyd}, \texttt{nginx},
+a socat-based \texttt{Type=notify} demo and a \texttt{Type=oneshot} marker),
+serves HTTP from nginx, reaches \texttt{running} via real \texttt{READY=1}
+notifications from Void's \texttt{sshd} and \texttt{chronyd}, passes
+\texttt{runixctl status} checks, and powers off cleanly. All checks pass: 139
+automated tests, clippy clean, static musl builds, Tier~2 initramfs VM
+21/21 assertions, Tier~3 Void rootfs VM 28/28 assertions.
+\end{abstract}
+
+\thispagestyle{empty}
+\newpage
+
+\tableofcontents
+\newpage
+
+\section{Introduction}
+
+At the end of Milestone~4, \texttt{runix} had a working supervisor, cgroups v2,
+log pipes, restart backoff/start limits, \texttt{NOTIFY\_SOCKET} readiness and
+\texttt{runixctl}. Two things remained:
+\begin{enumerate}[nosep]
+  \item \textbf{Milestone 5 from \texttt{Overview.md}:} boot a real
+        Void/Alpine rootfs VM with \texttt{init=/sbin/runix} and validate
+        multi-service startup and clean shutdown.
+  \item \textbf{Open review items:} drop-in directories, \texttt{Type=forking}
+        \texttt{PIDFile=}/\texttt{cgroup.events} readiness, configurable start
+        limits, and capturing \texttt{ExecStartPre=}/\texttt{ExecStop=} output.
+\end{enumerate}
+This milestone completes both, using Void Linux's official
+\texttt{void-x86\_64-ROOTFS-20250202.tar.xz} image.
+
+\section{Starting State}
+\begin{itemize}[nosep]
+  \item Milestone~4 complete: 130 automated tests passing;
+        \texttt{NOTIFY\_SOCKET} readiness, control socket at
+        \texttt{/run/runix/control.sock}, and
+        \texttt{runixctl} with \texttt{status}/\texttt{start}/\texttt{stop}/
+        \texttt{restart}/\texttt{enable}/\texttt{disable}.
+  \item Tier~2 initramfs VM test: 21/21 assertions.
+  \item \texttt{runix-core} parser handled the MVP directives; unknown
+        directives became warnings.
+  \item Missing: drop-ins, configurable start limits, \texttt{Type=forking}
+        PIDFile/cgroup monitoring, hook log capture, Tier~3 rootfs test.
+\end{itemize}
+
+\section{Part A: Remaining Supervisor Fixes}
+
+\subsection{Configurable start limits}
+\texttt{[Unit]} now accepts the systemd directives:
+\begin{itemize}[nosep]
+  \item \texttt{StartLimitBurst=<N>} --- must be a positive \texttt{usize};
+        empty resets to the default (\texttt{START\_LIMIT\_BURST = 5}),
+  \item \texttt{StartLimitIntervalSec=<timespan>} --- parsed with
+        \texttt{parse\_timespan}; empty resets to the default
+        (\texttt{START\_LIMIT\_INTERVAL = 10s}); zero is accepted and disables
+        the limit because every recorded start is immediately outside the
+        window.
+\end{itemize}
+\texttt{UnitSection} gained \texttt{start\_limit\_burst: Option<usize>} and
+\texttt{start\_limit\_interval: Option<Duration>}; \texttt{ParseError} gained
+\texttt{InvalidStartLimit \{ line, key, value \}}. \texttt{Service::new} builds
+\texttt{StartLimiter::new(burst, interval)} from these overrides. The start
+limit log message is formatted with a small helper:
+\begin{lstlisting}[language=Rust, caption={format\_interval}]
+fn format_interval(duration: Duration) -> String {
+    if duration.subsec_millis() == 0 {
+        format!("{}s", duration.as_secs())
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
+}
+\end{lstlisting}
+so the message is still
+\texttt{start limit reached for crash.service: 5 starts within 10s; giving up}
+for the defaults and \texttt{2 starts within 10s} for
+\texttt{StartLimitBurst=2}.
+
+Tests: \texttt{units::tests::start\_limit\_directives} (values, empty reset,
+zero interval, invalid values with line numbers),
+\texttt{supervisor::tests::start\_limit\_is\_configurable\_per\_unit} (runs a
+unit with \texttt{StartLimitBurst=2}, \texttt{Restart=always},
+\texttt{RestartSec=10ms} and asserts exactly 2 starts and the
+\texttt{2 starts within 10s} error).
+
+\subsection{Drop-in directories}
+\texttt{UnitLoader::dropin\_files(name)} now returns drop-in files in
+application order:
+\begin{itemize}[nosep]
+  \item For an instantiated unit such as \texttt{getty@ttyS0.service}, the
+        template drop-in directory (\texttt{getty@.service.d/}) is applied
+        first, then the instance directory
+        (\texttt{getty@ttyS0.service.d/}).
+  \item Within one directory class, \texttt{*.conf} files are sorted by file
+        name and applied in order.
+  \item For the same file name, a file in an earlier (higher-priority)
+        \texttt{--unit-dir} shadows the later one.
+  \item Non-\texttt{.conf} files are ignored.
+\end{itemize}
+\begin{lstlisting}[language=Rust, caption={Drop-in discovery in loader.rs}]
+pub fn dropin_files(&self, name: &str) -> Vec<PathBuf> {
+    let canonical = normalize_unit_name(name);
+    let mut classes = Vec::new();
+    if let Some(template) = template_name(&canonical) {
+        classes.push(format!("{template}.d"));
+    }
+    classes.push(format!("{canonical}.d"));
+
+    let mut out = Vec::new();
+    for class in classes {
+        let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for dir in &self.dirs {
+            let entries = match fs::read_dir(dir.join(&class)) {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                // ... skip non-.conf / non-files ...
+                found
+                    .entry(file_name.to_string())
+                    .or_insert_with(|| entry.path());
+            }
+        }
+        out.extend(found.into_values());
+    }
+    out
+}
+\end{lstlisting}
+\texttt{UnitLoader::load} concatenates the base unit text and each drop-in's
+content (ensuring newlines) and parses the combined text. The parser's existing
+empty-value reset and later-value override semantics then give systemd-like
+behavior: scalar keys are overridden by later drop-ins; list keys such as
+\texttt{Environment=}, \texttt{After=}, \texttt{ExecStart=} append, and an empty
+assignment (\texttt{ExecStart=}) resets the list for the lines that follow.
+
+Tests in \texttt{units::loader::tests}:
+\texttt{dropins\_override\_extend\_and\_reset},
+\texttt{dropin\_dir\_precedence\_and\_sorting},
+\texttt{template\_dropins\_apply\_to\_instances}; plus the integration test
+\texttt{supervisor::tests::dropin\_overrides\_supervised\_unit} in the
+\texttt{runix} crate. Drop-ins are also used for real in the Void rootfs test
+(Section~\ref{sec:void}): \texttt{sshd.service.d/10-runix-rootfs.conf} and
+\texttt{chronyd.service.d/10-runix-rootfs.conf} create their \texttt{/run}
+directories before the services start.
+
+\subsection{\texttt{Type=forking}: \texttt{PIDFile=} and \texttt{cgroup.events}}
+When a \texttt{Type=forking} parent exits with code~0, the supervisor now:
+\begin{enumerate}[nosep]
+  \item reads \texttt{PIDFile=} (if configured) with a short retry loop
+        (\texttt{read\_pid\_file}: up to 20 attempts, 10\,ms apart) to tolerate
+        a daemon that writes the file just after the parent exits,
+  \item stores that pid in \texttt{Service.pid} and logs
+        \texttt{<unit>: forking parent exited 0; main pid from PIDFile <path>:
+        <pid>}, so later exit/reaping and \texttt{ExecStop=} \$MAINPID can
+        use it,
+  \item if no \texttt{PIDFile=} is set (or it cannot be read), logs that the
+        service is tracked through its cgroup only.
+\end{enumerate}
+In addition, the event loop calls \texttt{Supervisor::check\_cgroups} on every
+timer tick. For every service in state \texttt{Running} with no tracked main
+pid and a cgroup directory, it reads \texttt{cgroup.events} through
+\texttt{CgroupManager::is\_populated}:
+\begin{lstlisting}[language=Rust, caption={cgroup.events populated parsing}]
+pub fn parse_populated(content: &str) -> Option<bool> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("populated ") {
+            return rest.trim().parse::<u32>().ok().map(|value| value > 0);
+        }
+    }
+    None
+}
+\end{lstlisting}
+When \texttt{populated} is 0, the supervisor logs
+\texttt{<unit>: cgroup is empty; forking service exited}, applies the normal
+exit/restart policy treating it as a successful exit, and removes the cgroup
+directory. This covers forked daemons that exit without a tracked pid (their
+exit code cannot be known without a pid, so exit~0 is assumed).
+
+Tests: \texttt{cgroups::tests::parses\_cgroup\_events\_populated},
+\texttt{supervisor::tests::forking\_pidfile\_is\_read\_and\_tracked} and
+\texttt{supervisor::tests::forking\_cgroup\_empty\_is\_detected}. In the Void VM,
+nginx is started through the real upstream unit with \texttt{Type=forking} and
+\texttt{PIDFile=/run/nginx.pid} and logs
+\texttt{nginx.service: forking parent exited 0; main pid from PIDFile
+/run/nginx.pid: 156}.
+
+\subsection{Log capture for \texttt{ExecStartPre=} and \texttt{ExecStop=}}
+Previously these hooks inherited the console, so their output had no unit
+prefix and could not be captured by tests. Now they run through
+\texttt{run\_hook}:
+\begin{itemize}[nosep]
+  \item spawn with piped stdout/stderr in the unit cgroup, same clean env,
+        working directory and identity as the service,
+  \item both pipes are set non-blocking and drained in a small poll loop
+        using \texttt{HookPipe} + \texttt{LineBuffer} while the child is
+        checked with \texttt{ChildTable::try\_wait(pid)} (new
+        \texttt{WaitOutcome::Running / Exited}),
+  \item every line is logged through the standard service prefix:
+        \texttt{runix: <unit>: <line>},
+  \item hooks have a timeout (\texttt{HOOK\_TIMEOUT = 10s} for
+        \texttt{ExecStartPre=}; the stop grace period for
+        \texttt{ExecStop=}); on timeout the child is SIGKILLed and the hook
+        fails.
+\end{itemize}
+The integration test
+\texttt{working\_directory\_environment\_pre\_and\_stop\_commands} now asserts
+the prefixed lines \texttt{runix: pre.service: pre-ran},
+\texttt{runix: pre.service: stop-ran} and
+\texttt{runix: badpre.service: pre-failing}, and their order (pre before main
+before stop).
+
+\section{Part B: Tier 3 --- Real Void Linux Rootfs VM}
+\label{sec:void}
+
+\subsection{Why Void and what base image}
+Void Linux provides an official \texttt{ROOTFS} tarball with a normal glibc
+userspace, \texttt{xbps}, and an OpenSSH build that supports
+\texttt{sd\_notify}. The image used is:
+\begin{itemize}[nosep]
+  \item URL:
+        \url{https://repo-default.voidlinux.org/live/current/void-x86_64-ROOTFS-20250202.tar.xz}
+  \item SHA-256:
+        \texttt{3f48e6673ac5907a897d913c97eb96edbfb230162731b4016562c51b3b8f1876}
+        (from the repository's \texttt{sha256sum.txt}, verified by the script)
+  \item extracted size: about 296\,MiB.
+\end{itemize}
+The Void rootfs already contains \texttt{/usr/sbin/sshd}; nginx, chrony, socat
+and curl are installed with \texttt{xbps} inside a user-namespace chroot (no
+host root required).
+
+\subsection{Rootfs build script (\texttt{scripts/build-rootfs.sh})}
+Steps performed by the script:
+\begin{enumerate}[nosep]
+  \item If the static binaries are missing, run \texttt{scripts/build-musl.sh}.
+  \item Download the tarball into \texttt{target/rootfs-cache/} if missing and
+        verify the SHA-256.
+  \item Extract it into \texttt{target/rootfs/void/}.
+  \item Copy \texttt{/etc/resolv.conf} into the rootfs and install packages:
+        \begin{lstlisting}[language=bash, caption={Package install inside userns chroot}]
+unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    # Refresh the repository index first so the xbps self-update check sees
+    # the current package version.
+    xbps-install -Syu xbps
+    xbps-install -Sy nginx chrony socat curl
+'
+\end{lstlisting}
+  \item Generate SSH host keys with \texttt{ssh-keygen -A} inside the chroot.
+  \item Write a minimal nginx configuration (port 8080 on 127.0.0.1, root
+        \texttt{/var/www/runix}, marker file containing
+        \texttt{RUNIX\_NGINX\_OK}) and create nginx temp directories.
+  \item Install \texttt{runix} as \texttt{/sbin/runix} and \texttt{runixctl}
+        as \texttt{/bin/runixctl}; install units, drop-ins, and
+        \texttt{/etc/runix/boot-test.sh}; create enabled symlinks in
+        \texttt{/etc/runix/enabled/}.
+  \item Create a 512\,MiB ext4 image with root-owned files and convert it to
+        qcow2:
+        \begin{lstlisting}[language=bash, caption={Image creation}]
+fakeroot -- sh -c '
+    chown -R 0:0 "$1"
+    mke2fs -q -t ext4 -F -L runix-root -d "$1" "$2" "$3"
+' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE"
+qemu-img convert -f raw -O qcow2 "$RAW_IMAGE" "$QCOW2_IMAGE"
+\end{lstlisting}
+\end{enumerate}
+Resulting image: \texttt{target/rootfs.qcow2}, 313\,851\,904 bytes
+(512\,MiB raw, sparse actual data).
+
+Kernel prerequisites checked on the host kernel
+(\texttt{7.3.10-300\_tkg\_alderlake\_preempt.fc45.x86\_64}):
+\texttt{CONFIG\_EXT4\_FS=y}, \texttt{CONFIG\_VIRTIO\_BLK=y},
+\texttt{CONFIG\_VIRTIO\_PCI=y}, \texttt{CONFIG\_SERIAL\_8250\_CONSOLE=y},
+\texttt{CONFIG\_DEVTMPFS=y}, \texttt{CONFIG\_DEVTMPFS\_MOUNT=y}.
+
+\subsection{Units installed in the Void rootfs}
+\begin{table}[h]
+\centering
+\caption{Units enabled in the Tier 3 VM}
+\begin{tabular}{p{0.24\textwidth}p{0.16\textwidth}p{0.50\textwidth}}
+\toprule
+Unit & Type & Purpose / notable details \\
+\midrule
+\texttt{nginx.service} & \texttt{forking} & Real upstream nginx unit (from \texttt{units/nginx.service}) with \texttt{PIDFile=/run/nginx.pid}, \texttt{ExecStartPre=/usr/bin/rm -f /run/nginx.pid}, \texttt{ExecStartPre=/usr/sbin/nginx -t}, \texttt{ExecStart=/usr/sbin/nginx}, \texttt{ExecReload=/bin/kill -s HUP \$MAINPID}. \\
+\texttt{sshd.service} & \texttt{notify} & Real upstream Fedora unit (from \texttt{units/sshd.service}); Void's \texttt{sshd} sends \texttt{READY=1}. Drop-in \texttt{sshd.service.d/10-runix-rootfs.conf} adds \texttt{ExecStartPre=/bin/mkdir -p /run/sshd}. \\
+\texttt{chronyd.service} & \texttt{notify} & Real upstream Fedora unit (from \texttt{units/chronyd.service}); Void's \texttt{chronyd} sends \texttt{READY=1}. Drop-in adds \texttt{ExecStartPre=/bin/mkdir -p /run/chrony}. \\
+\texttt{notify-demo.service} & \texttt{notify} & \texttt{ExecStart=/bin/sh -c '\{ echo READY=1; echo "STATUS=rootfs notify demo ready"; \} | socat -u - UNIX-SENDTO:\$\$NOTIFY\_SOCKET; exec sleep 300'}; a controlled \texttt{sd\_notify} sender. \\
+\texttt{oneshot.service} & \texttt{oneshot} & Writes \texttt{ROOTFS\_ONESHOT\_OK} to \texttt{/run/oneshot-ran} and logs \texttt{rootfs-oneshot-ran}. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All five units are symlinked in \texttt{/etc/runix/enabled/}, so the boot
+selection uses the enabled directory rather than \texttt{load\_all}. The
+\texttt{/run} filesystem is a fresh tmpfs mounted by \texttt{runix}; the two
+drop-ins create \texttt{/run/sshd} and \texttt{/run/chrony} before their
+services start.
+
+\subsection{Domain XML and boot command line}
+\texttt{scripts/virsh-rootfs-test.sh} creates a transient KVM domain with:
+\begin{lstlisting}[language=xml, caption={Tier 3 domain essentials}]
+<domain type='kvm'>
+  <name>runix-rootfs-test</name>
+  <memory unit='MiB'>512</memory>
+  <vcpu>1</vcpu>
+  <os>
+    <type arch='x86_64' machine='q35'>hvm</type>
+    <kernel>/boot/vmlinuz-7.3.10-300_tkg_alderlake_preempt.fc45.x86_64</kernel>
+    <cmdline>root=/dev/vda rw init=/sbin/runix console=ttyS0 panic=1</cmdline>
+  </os>
+  <features><acpi/></features>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='.../target/rootfs.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <serial type='pty'>
+      <log file='.../target/runix-rootfs-serial.log' append='off'/>
+      <target port='0'/>
+    </serial>
+  </devices>
+</domain>
+\end{lstlisting}
+No initramfs is needed because ext4 and virtio-blk are built into the host
+kernel. The kernel mounts the disk as root and runs \texttt{/sbin/runix} as
+PID~1; \texttt{runix} mounts \texttt{/proc}, \texttt{/sys}, \texttt{/dev}
+(already mounted by the kernel), \texttt{/run} (fresh tmpfs) and
+\texttt{/sys/fs/cgroup} (cgroup2).
+
+\subsection{In-VM boot test (\texttt{scripts/rootfs-boot-test.sh})}
+Installed as \texttt{/etc/runix/boot-test.sh}, the script:
+\begin{enumerate}[nosep]
+  \item checks \texttt{/proc}, \texttt{/sys}, \texttt{/dev}, \texttt{/run},
+        \texttt{/sys/fs/cgroup} are listed in \texttt{/proc/mounts},
+  \item brings up loopback with \texttt{ip link set lo up} (required before
+        curl can reach \texttt{127.0.0.1}),
+  \item prints \texttt{runixctl status},
+  \item polls \texttt{curl http://127.0.0.1:8080/index.html} until it gets
+        \texttt{RUNIX\_NGINX\_OK},
+  \item checks \texttt{/run/oneshot-ran} exists,
+  \item waits up to 10\,s for \texttt{notify-demo.service},
+        \texttt{sshd.service} and \texttt{chronyd.service} to report
+        \texttt{state=running} through \texttt{runixctl status},
+  \item prints the final status and sends \texttt{SIGTERM} to PID~1 to test
+        clean shutdown and the reboot syscall.
+\end{enumerate}
+
+\subsection{Observed results}
+\texttt{./scripts/virsh-rootfs-test.sh} output (assertions):
+\begin{lstlisting}[caption={Tier 3 assertions (28/28 PASS)}]
+PASS: found 'runix: runix '
+PASS: found 'mounted /proc (proc)'
+PASS: found 'mounted /sys (sysfs)'
+PASS: found /dev mount or already-mounted message
+PASS: found 'mounted /run (tmpfs)'
+PASS: found 'mounted /sys/fs/cgroup (cgroup2)'
+PASS: found 'cgroups active: /sys/fs/cgroup/runix'
+PASS: found 'control socket listening: /run/runix/control.sock'
+PASS: found 'loaded 5 unit(s)'
+PASS: found 'started nginx.service (pid '
+PASS: found 'started sshd.service (pid '
+PASS: found 'started chronyd.service (pid '
+PASS: found 'started notify-demo.service (pid '
+PASS: found 'started oneshot.service (pid '
+PASS: found 'nginx.service: forking parent exited 0; main pid from PIDFile'
+PASS: found 'sshd.service: readiness received (READY=1)'
+PASS: found 'chronyd.service: readiness received (READY=1)'
+PASS: found 'notify-demo.service: readiness received (READY=1)'
+PASS: found 'notify-demo.service: status: rootfs notify demo ready'
+PASS: found 'oneshot.service: state stopping -> stopped'
+PASS: found 'ROOTFS_TEST: nginx ok'
+PASS: found 'ROOTFS_TEST: oneshot ok'
+PASS: found 'ROOTFS_TEST: notify-demo.service ok'
+PASS: found 'ROOTFS_TEST: sshd.service ok'
+PASS: found 'ROOTFS_TEST: chronyd.service ok'
+PASS: found 'ROOTFS_TEST: PASSED'
+PASS: found 'received signal 15, shutting down (poweroff)'
+PASS: found 'calling reboot syscall (PowerOff)'
+== ROOTFS TEST PASSED
+\end{lstlisting}
+
+Key serial console lines from \texttt{target/runix-rootfs-serial.log}:
+\begin{lstlisting}[caption={Void rootfs serial log excerpt}]
+runix: runix 0.1.0 starting (pid 1, mode Pid1)
+runix: stage 1: mounting early filesystems
+runix: mounted /proc (proc)
+runix: mounted /sys (sysfs)
+runix: /dev already mounted
+runix: mounted /run (tmpfs)
+runix: mounted /sys/fs/cgroup (cgroup2)
+runix: loaded 5 unit(s)
+runix: cgroups active: /sys/fs/cgroup/runix
+runix: control socket listening: /run/runix/control.sock
+...
+runix: started chronyd.service (pid 144, cgroup=/sys/fs/cgroup/runix/chronyd.service)
+runix: started nginx.service (pid 149, cgroup=/sys/fs/cgroup/runix/nginx.service)
+runix: started notify-demo.service (pid 150, cgroup=/sys/fs/cgroup/runix/notify-demo.service)
+runix: started oneshot.service (pid 151, cgroup=/sys/fs/cgroup/runix/oneshot.service)
+runix: started sshd.service (pid 155, cgroup=/sys/fs/cgroup/runix/sshd.service)
+runix: nginx.service: forking parent exited 0; main pid from PIDFile /run/nginx.pid: 156
+runix: oneshot.service: state stopping -> stopped
+runix: chronyd.service: readiness received (READY=1)
+runix: notify-demo.service: readiness received (READY=1)
+runix: notify-demo.service: status: rootfs notify demo ready
+runix: sshd.service: readiness received (READY=1)
+runix: control request STATUS -> OK (5 line(s))
+ROOTFS_TEST: nginx ok
+ROOTFS_TEST: oneshot ok
+ROOTFS_TEST: notify-demo.service ok
+ROOTFS_TEST: sshd.service ok
+ROOTFS_TEST: chronyd.service ok
+ROOTFS_TEST: final status: chronyd.service state=running pid=144
+ROOTFS_TEST: final status: nginx.service state=running pid=156
+ROOTFS_TEST: final status: notify-demo.service state=running pid=150
+ROOTFS_TEST: final status: oneshot.service state=stopped pid=-
+ROOTFS_TEST: final status: sshd.service state=running pid=155
+ROOTFS_TEST: sending SIGTERM to PID 1
+ROOTFS_TEST: PASSED
+runix: received signal 15, shutting down (poweroff)
+runix: unmounted /sys/fs/cgroup
+runix: unmounted /run
+runix: unmounted /dev
+runix: unmounted /sys
+runix: unmounted /proc
+runix: calling reboot syscall (PowerOff)
+...
+== ROOTFS TEST PASSED
+\end{lstlisting}
+Note that the final status shows real \texttt{sshd} and \texttt{chronyd}
+reaching \texttt{running} only after their actual \texttt{READY=1} datagrams,
+and \texttt{nginx's} pid (156) came from its \texttt{PIDFile=}. All services
+are stopped in reverse graph order and the VM powers off through
+\texttt{reboot(PowerOff)}.
+
+\subsection{Problems found and fixed while building the Tier 3 test}
+\begin{enumerate}
+  \item \textbf{\texttt{xbps} refused to install on a fresh rootfs.} The first
+        attempt printed
+        \texttt{The 'xbps' package must be updated, please run xbps-install -u
+        xbps}. Running \texttt{xbps-install -yu xbps} alone still said
+        ``Package 'xbps' is up to date'' because the fresh rootfs had no
+        current repository index. Fix: run \texttt{xbps-install -Syu xbps}
+        (refresh index + update) before installing the packages.
+  \item \textbf{Void's \texttt{socat} has no \texttt{UNIX-DGRAM} address.}
+        The notify demo first failed with
+        \texttt{socat[153] E unknown device/address "UNIX-DGRAM"}; this socat
+        build provides \texttt{UNIX-CONNECT} and \texttt{UNIX-SENDTO}. Using
+        \texttt{UNIX-SENDTO} delivers the datagram correctly. A bidirectional
+        \texttt{socat -} stayed alive as a second process in the unit cgroup;
+        adding \texttt{-u} (unidirectional) makes it exit after sending, so
+        \texttt{exec sleep 300} replaces the shell and the unit has one
+        process.
+  \item \textbf{nginx was reachable only after bringing up loopback.} The
+        first VM run showed nginx running but curl in the boot test failed.
+        A fresh guest has \texttt{lo} down; the boot test now runs
+        \texttt{ip link set lo up} before requesting the page.
+  \item \textbf{\texttt{/dev} was already mounted.} With
+        \texttt{CONFIG\_DEVTMPFS\_MOUNT=y}, the kernel mounts devtmpfs on
+        \texttt{/dev} before running \texttt{init}, so runix logs
+        \texttt{/dev already mounted} instead of \texttt{mounted /dev
+        (devtmpfs)} (in the initramfs test the mount is fresh). The Tier~3
+        assertion accepts either message.
+  \item \textbf{\texttt{/run} is a fresh tmpfs, so runtime directories must
+        be created at start time.} The real \texttt{sshd.service} and
+        \texttt{chronyd.service} units do not create \texttt{/run/sshd} or
+        \texttt{/run/chrony}; the test uses real drop-in files
+        (\texttt{ExecStartPre=/bin/mkdir -p ...}), which also demonstrates
+        the new drop-in support.
+\end{enumerate}
+
+\section{Results}
+
+\begin{lstlisting}[language=bash, caption={Final test run (summary lines)}]
+running 29 tests
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+running 14 tests
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.51s
+running 75 tests
+test result: ok. 75 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 10 tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+\end{lstlisting}
+
+\begin{table}[h]
+\centering
+\caption{Final verification matrix after Milestone 5}
+\begin{tabular}{p{0.30\textwidth}p{0.38\textwidth}p{0.20\textwidth}}
+\toprule
+Check & Command & Result \\
+\midrule
+\texttt{runix} unit tests & \texttt{cargo test --workspace} & 29 passed \\
+Control/notify integration & \texttt{cargo test --workspace} & 2 passed (0.80\,s) \\
+Subreaper integration & \texttt{cargo test --workspace} & 4 passed (0.90\,s) \\
+Supervisor integration & \texttt{cargo test --workspace} & 14 passed (2.51\,s) \\
+\texttt{runix-core} unit tests & \texttt{cargo test --workspace} & 75 passed \\
+Real-unit integration & \texttt{cargo test --workspace} & 10 passed \\
+\texttt{runixctl} unit tests & \texttt{cargo test --workspace} & 5 passed \\
+Clippy & \texttt{cargo clippy --workspace --all-targets} & 0 warnings \\
+Static musl build & \texttt{./scripts/build-musl.sh} & runix 685\,K, runixctl 385\,K, both statically linked \\
+Initramfs & \texttt{./scripts/mk-initramfs.sh} & 1\,414\,611 bytes \\
+Tier 2 initramfs VM & \texttt{./scripts/virsh-test.sh} & BOOT TEST PASSED (21/21) \\
+Tier 3 Void rootfs VM & \texttt{./scripts/virsh-rootfs-test.sh} & ROOTFS TEST PASSED (28/28) \\
+Rootfs qcow2 & \texttt{./scripts/build-rootfs.sh} & 313\,851\,904 bytes \\
+Leftover state & cgroup dirs / notify dirs & 0 / 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Total automated tests: 139} (29 + 2 + 4 + 14 + 75 + 10 + 5).
+
+\section{Gotchas and Lessons Learned}
+\begin{enumerate}
+  \item \textbf{Drop-ins are concatenation in systemd semantics.} Applying
+        base text and drop-in text in order makes scalar directives last-wins
+        and list directives append, with empty assignments resetting lists.
+        Template drop-ins must be applied before instance drop-ins, and
+        higher-priority directories must shadow same-named drop-ins.
+  \item \textbf{\texttt{Type=forking} needs both a pid source and an empty
+        cgroup check.} \texttt{PIDFile=} may be written shortly after the
+        parent exits, hence the retry loop. When no pid is tracked, polling
+        \texttt{cgroup.events} on the timer tick detects when the unit's
+        cgroup becomes unpopulated.
+  \textbf{The \texttt{cgroup.events} check treats an unpopulated cgroup as a
+        successful exit,} because without a pid the exit code is unknowable.
+  \item \textbf{Hooks must be drained while waiting.} Reading \texttt{ExecStartPre=}/
+        \texttt{ExecStop=} pipes only after the process exits can deadlock on the
+        64\,KiB pipe buffer; the \texttt{run\_hook} loop drains both pipes while
+        polling the child with \texttt{WNOHANG}.
+  \item \textbf{Void's \texttt{socat} build lacks \texttt{UNIX-DGRAM};}
+        \texttt{UNIX-SENDTO} is the working address, and \texttt{-u} makes it
+        exit after sending.
+  \item \textbf{Bring up \texttt{lo} in a fresh guest} before testing any
+        localhost network client.
+  \item \textbf{Fresh rootfs images have no repository index;} run
+        \texttt{xbps-install -Syu xbps} before any other \texttt{xbps}
+        operation.
+  \item \textbf{\texttt{/dev} can already be mounted by the kernel} when
+        booting a disk rootfs with \texttt{CONFIG\_DEVTMPFS\_MOUNT=y}; the
+        mount table handles \texttt{EBUSY} as ``already mounted''.
+  \item \textbf{Real upstream units can be run as-is once their runtime
+        \texttt{/run} directories and files are prepared}: Void's \texttt{sshd}
+        and \texttt{chronyd} sent real \texttt{READY=1} messages, and nginx
+        forked and wrote its pid to the configured \texttt{PIDFile=}.
+\end{enumerate}
+
+\section{Next Steps}
+\begin{itemize}
+  \item Socket activation units (\texttt{.socket}) and timers (\texttt{.timer})
+        are outside the current MVP and remain future work.
+  \item \texttt{dropin} parse errors currently report line numbers in the
+        concatenated text; mapping lines back to the originating file would
+        improve diagnostics.
+  \item A native extension namespace (e.g. \texttt{X-Runix-*}) and a second
+        parser over the existing \texttt{Unit} IR remain optional post-MVP
+        work; \texttt{.service} is the primary format.
+  \item \texttt{Type=notify-reload} currently maps to \texttt{Notify};
+        \texttt{RELOADING=1}/\texttt{READY=1} notifications are already parsed
+        and logged.
+\end{itemize}
+
+\section{Conclusion}
+\noindent Milestone~5 completes the initial roadmap. \texttt{runix} boots a
+real Void Linux root filesystem as PID~1, starts five units representing
+real-world patterns (upstream \texttt{Type=notify} sshd and chronyd, upstream
+\texttt{Type=forking} nginx with PIDFile, a controlled \texttt{sd\_notify}
+service, and a \texttt{Type=oneshot} marker), serves HTTP from nginx, accepts
+\texttt{runixctl status} queries over the control socket, and shuts everything
+down in reverse order before powering the VM off cleanly.
+
+\end{document}

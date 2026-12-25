@@ -1,0 +1,7 @@
+[Unit]
+Description=runix boot demo service (used by the Tier 2 VM test)
+
+[Service]
+Type=simple
+Restart=no
+ExecStart=/bin/sh -c 'echo "BOOT_DEMO: cgroup=$(cat /proc/self/cgroup)"; trap "" TERM; while true; do sleep 1; done'
