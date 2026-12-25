@@ -61,16 +61,31 @@ fn send_ready(runix_pid: u32) {
         .unwrap();
 }
 
-fn wait_for_status(socket: &Path, expected_prefix: &str) -> Vec<String> {
+fn unit_row(lines: &[String], unit: &str) -> Option<String> {
+    lines
+        .iter()
+        .find(|line| line.split_whitespace().next() == Some(unit))
+        .cloned()
+}
+
+fn unit_state(lines: &[String], unit: &str) -> Option<String> {
+    unit_row(lines, unit).and_then(|line| line.split_whitespace().nth(1).map(str::to_string))
+}
+
+fn unit_pid(lines: &[String], unit: &str) -> Option<String> {
+    unit_row(lines, unit).and_then(|line| line.split_whitespace().nth(2).map(str::to_string))
+}
+
+fn wait_for_unit_state(socket: &Path, unit: &str, state: &str) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let lines = status_lines(socket);
-        if lines.iter().any(|line| line.starts_with(expected_prefix)) {
+        if unit_state(&lines, unit).as_deref() == Some(state) {
             return lines;
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for '{expected_prefix}'; last status: {lines:?}"
+            "timed out waiting for {unit} state={state}; last status: {lines:?}"
         );
         sleep(Duration::from_millis(20));
     }
@@ -84,21 +99,7 @@ fn status_lines(socket: &Path) -> Vec<String> {
 }
 
 fn wait_for_running(socket: &Path) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let lines = status_lines(socket);
-        if lines
-            .iter()
-            .any(|line| line.starts_with("notify-demo.service state=running pid="))
-        {
-            return lines;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "service never reached running: {lines:?}"
-        );
-        sleep(Duration::from_millis(20));
-    }
+    wait_for_unit_state(socket, "notify-demo.service", "running")
 }
 
 fn run_instance(root: &Path, args: &[&str], run_for: Duration) -> String {
@@ -175,10 +176,9 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
 
     // Before READY=1 a Type=notify unit is still `starting`.
     let lines = status_lines(&socket);
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("notify-demo.service state=starting pid=")),
+    assert_eq!(
+        unit_state(&lines, "notify-demo.service").as_deref(),
+        Some("starting"),
         "expected starting, got {lines:?}"
     );
 
@@ -197,9 +197,7 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
     send_ready(runix_pid);
     let lines = wait_for_running(&socket);
     assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("notify-demo.service state=running pid=")),
+        unit_pid(&lines, "notify-demo.service").is_some_and(|pid| pid != "-"),
         "{lines:?}"
     );
 
@@ -207,11 +205,10 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
         send(&socket, "STOP notify-demo.service").unwrap(),
         Response::Ok(vec!["notify-demo.service: stop requested".to_string()])
     );
-    let lines = wait_for_status(&socket, "notify-demo.service state=stopped pid=-");
-    assert!(
-        lines
-            .iter()
-            .any(|line| line == "notify-demo.service state=stopped pid=-"),
+    let lines = wait_for_unit_state(&socket, "notify-demo.service", "stopped");
+    assert_eq!(
+        unit_pid(&lines, "notify-demo.service").as_deref(),
+        Some("-"),
         "{lines:?}"
     );
 
@@ -255,12 +252,11 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
         send(&socket, "RESTART notify-demo.service").unwrap(),
         Response::Ok(vec!["notify-demo.service: restart requested".to_string()])
     );
-    let lines = wait_for_status(&socket, "notify-demo.service state=starting pid=");
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("notify-demo.service state=starting pid=")),
-        "expected starting after restart, got {lines:?}"
+    let lines = wait_for_unit_state(&socket, "notify-demo.service", "starting");
+    assert_eq!(
+        unit_state(&lines, "notify-demo.service").as_deref(),
+        Some("starting"),
+        "{lines:?}"
     );
 
     // error cases
@@ -368,10 +364,9 @@ fn stalled_and_oversized_control_clients_do_not_block_other_requests() {
         "STATUS took too long with stalled clients: {elapsed:?}"
     );
     match response {
-        Response::Ok(lines) => assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("demo.service state=running pid=")),
+        Response::Ok(lines) => assert_eq!(
+            unit_state(&lines, "demo.service").as_deref(),
+            Some("running"),
             "{lines:?}"
         ),
         other => panic!("unexpected response: {other:?}"),
@@ -382,10 +377,9 @@ fn stalled_and_oversized_control_clients_do_not_block_other_requests() {
     let mut partial_response = String::new();
     partial.read_to_string(&mut partial_response).unwrap();
     match Response::parse(&partial_response).unwrap() {
-        Response::Ok(lines) => assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("demo.service state=running")),
+        Response::Ok(lines) => assert_eq!(
+            unit_state(&lines, "demo.service").as_deref(),
+            Some("running"),
             "{lines:?}"
         ),
         other => panic!("unexpected partial response: {other:?}"),
@@ -666,30 +660,33 @@ fn enable_loads_unit_and_status_reports_per_unit_details() {
         !lines.iter().any(|line| line.starts_with("keyd.service ")),
         "{lines:?}"
     );
-    assert_eq!(
-        send(&socket, "STATUS keyd").unwrap(),
-        Response::Ok(vec![
-            "unit: keyd.service".to_string(),
-            "description: Key remapping daemon".to_string(),
-            "state: stopped".to_string(),
-            "pid: -".to_string(),
-            "type: simple".to_string(),
-            "exec: /bin/sh -c exec sleep 30".to_string(),
-            format!("unit-file: {}", units.join("keyd.service").display()),
-            "enabled: no".to_string(),
-            "user: root".to_string(),
-            "group: root".to_string(),
-            "standard-input: null".to_string(),
-            "standard-output: null".to_string(),
-            "standard-error: capture".to_string(),
-            "restart: no (restart-sec 100ms)".to_string(),
-            "consecutive-restarts: 0".to_string(),
-            "requires: -".to_string(),
-            "wants: -".to_string(),
-            "after: -".to_string(),
-            "before: -".to_string(),
-        ])
-    );
+    let Response::Ok(stopped_details) = send(&socket, "STATUS keyd").unwrap() else {
+        panic!("STATUS keyd failed");
+    };
+    for expected in [
+        "keyd.service".to_string(),
+        "  Description: Key remapping daemon".to_string(),
+        "  State:       stopped".to_string(),
+        "  Type:        simple".to_string(),
+        "  PID:         -".to_string(),
+        "  Enabled:     no".to_string(),
+        format!("  Unit file:   {}", units.join("keyd.service").display()),
+        "  ExecStart:   /bin/sh -c exec sleep 30".to_string(),
+        "  User:        root".to_string(),
+        "  Group:       root".to_string(),
+        "  Standard:    stdin=null stdout=null stderr=capture".to_string(),
+        "  Restart:     no (100ms), consecutive restarts: 0".to_string(),
+        "  Last exit:   -".to_string(),
+        "    Requires: -".to_string(),
+        "    Wants:    -".to_string(),
+        "    After:    -".to_string(),
+        "    Before:   -".to_string(),
+    ] {
+        assert!(
+            stopped_details.contains(&expected),
+            "missing {expected:?} in {stopped_details:?}"
+        );
+    }
 
     // ENABLE loads the unit into the running supervisor (without starting it).
     let enabled_response = send(&socket, "ENABLE keyd").unwrap();
@@ -701,10 +698,14 @@ fn enable_loads_unit_and_status_reports_per_unit_details() {
         other => panic!("ENABLE failed: {other:?}"),
     }
     let lines = status_lines(&socket);
-    assert!(
-        lines
-            .iter()
-            .any(|line| line == "keyd.service state=stopped pid=-"),
+    assert_eq!(
+        unit_state(&lines, "keyd.service").as_deref(),
+        Some("stopped"),
+        "{lines:?}"
+    );
+    assert_eq!(
+        unit_pid(&lines, "keyd.service").as_deref(),
+        Some("-"),
         "{lines:?}"
     );
 
@@ -713,39 +714,39 @@ fn enable_loads_unit_and_status_reports_per_unit_details() {
         send(&socket, "START keyd").unwrap(),
         Response::Ok(vec!["keyd.service: start requested".to_string()])
     );
-    wait_for_status(&socket, "keyd.service state=running pid=");
+    let lines = wait_for_unit_state(&socket, "keyd.service", "running");
+    assert!(
+        unit_pid(&lines, "keyd.service").is_some_and(|pid| pid != "-"),
+        "{lines:?}"
+    );
 
     // Per-unit STATUS reports detailed properties.
     let Response::Ok(details) = send(&socket, "STATUS keyd").unwrap() else {
         panic!("STATUS keyd failed");
     };
+    for expected in [
+        "keyd.service",
+        "  Description: Key remapping daemon",
+        "  State:       running",
+        "  Type:        simple",
+        "  Enabled:     yes",
+        "  Standard:    stdin=null stdout=null stderr=capture",
+    ] {
+        assert!(
+            details.contains(&expected.to_string()),
+            "missing {expected:?} in {details:?}"
+        );
+    }
     assert!(
-        details.contains(&"unit: keyd.service".to_string()),
-        "{details:?}"
-    );
-    assert!(
-        details.contains(&"description: Key remapping daemon".to_string()),
-        "{details:?}"
-    );
-    assert!(
-        details.contains(&"state: running".to_string()),
-        "{details:?}"
-    );
-    assert!(details.contains(&"enabled: yes".to_string()), "{details:?}");
-    assert!(
-        details.contains(&"standard-output: null".to_string()),
+        details
+            .iter()
+            .any(|line| line.starts_with("  ExecStart:   /bin/sh -c ")),
         "{details:?}"
     );
     assert!(
         details
             .iter()
-            .any(|line| line.starts_with("exec: /bin/sh -c ")),
-        "{details:?}"
-    );
-    assert!(
-        details
-            .iter()
-            .any(|line| line.starts_with("pid: ") && line != "pid: -"),
+            .any(|line| line.starts_with("  PID:         ") && line != "  PID:         -"),
         "{details:?}"
     );
 
@@ -754,13 +755,87 @@ fn enable_loads_unit_and_status_reports_per_unit_details() {
         send(&socket, "START ondemand").unwrap(),
         Response::Ok(vec!["ondemand.service: start requested".to_string()])
     );
-    wait_for_status(&socket, "ondemand.service state=running pid=");
+    wait_for_unit_state(&socket, "ondemand.service", "running");
 
     // Unknown units still report the familiar error.
     assert_eq!(
         send(&socket, "STATUS nope.service").unwrap(),
         Response::Err("unit not found: nope.service".to_string())
     );
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn failed_unit_overview_and_status_show_exit_and_output() {
+    let root = temp_dir("failure-status");
+    let units = root.join("units");
+    let enabled = root.join("enabled");
+    let socket = root.join("control.sock");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(
+        units.join("fail.service"),
+        "[Unit]\nDescription=Failing demo\n[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'echo boom-cause; echo boom-stderr >&2; exit 42'\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("fail.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&socket, "control socket");
+    let lines = wait_for_unit_state(&socket, "fail.service", "failed");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("Summary: 1 unit (1 failed)")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"Failed: fail.service: exited with code 42".to_string()),
+        "{lines:?}"
+    );
+
+    let Response::Ok(details) = send(&socket, "STATUS fail").unwrap() else {
+        panic!("STATUS fail failed");
+    };
+    for expected in [
+        "fail.service",
+        "  Description: Failing demo",
+        "  State:       failed",
+        "  PID:         -",
+        "  Last exit:   exited with code 42",
+        "  Recent output:",
+        "    boom-cause",
+        "    boom-stderr",
+    ] {
+        assert!(
+            details.contains(&expected.to_string()),
+            "missing {expected:?} in {details:?}"
+        );
+    }
 
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);

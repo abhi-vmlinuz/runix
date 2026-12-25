@@ -3,7 +3,7 @@
 _runixctl_units() {
     local -a units
     if (( $+commands[runixctl] )); then
-        units=(${(f)"$(runixctl status 2>/dev/null | awk '{print $1}')"})
+        units=(${(f)"$(runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}')"})
     fi
     compadd -a units
 }

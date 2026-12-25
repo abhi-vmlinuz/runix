@@ -3,7 +3,7 @@
 
 def "nu-complete runixctl units" [] {
     try {
-        ^runixctl status err> /dev/null | lines | each {|line| $line | split row ' ' | first }
+        ^runixctl status err> /dev/null | lines | each {|line| $line | split row ' ' | first } | where {|unit| $unit | str ends-with '.service'}
     } catch {
         []
     }

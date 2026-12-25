@@ -105,15 +105,17 @@ target_gid() {
 set_mode() {
     local path="$1" mode="$2" grp="${3:-}" gid=""
     [ -e "$path" ] || return 0
-    chmod "$mode" "$path"
     if [ -n "$grp" ]; then
         gid="$(target_gid "$grp" || true)"
     fi
+    # chown must happen BEFORE chmod: chown(2) clears setuid/setgid bits, so
+    # doing chmod first would immediately discard the restored setuid bit.
     if [ -n "$gid" ]; then
         chown "0:$gid" "$path" 2>/dev/null || true
     else
         chown "0:0" "$path" 2>/dev/null || true
     fi
+    chmod "$mode" "$path"
 }
 for b in sudo su passwd chsh chfn mount umount gpasswd newgrp chage ksu; do
     set_mode "$TARGET/usr/bin/$b" 4755 ""

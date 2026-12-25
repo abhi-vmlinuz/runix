@@ -316,3 +316,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Relying only on `mount -t vfat` (failed with `unknown filesystem type 'vfat'` after the running kernel's modules were upgraded away), and logging only `runix: error: <unit>: failed` without the exit status or stderr.
 - Because: The user hit the vfat mount failure during a kernel upgrade and could not see why keyd failed at the default warn level.
 - Verification: `./scripts/ci.sh` passes 160 Rust tests (new `recent_lines_are_bounded_and_truncated`, updated failure assertions); interactive VM test 49/49 PASS including `INTERACTIVE_TEST: boot sync ok` through mtools; bootloader test PASSED (44 PASS lines).
+
+## D-046: Patch script must chown before chmod; status overview/detail redesign with failure cause
+- Date: 2026-12-26
+- Chose: In `scripts/patch-runix-on-existing-arch.sh::set_mode`, run `chown` before `chmod` (root `chown(2)` clears setuid/setgid bits). Redesign `runixctl status` to print an aligned `UNIT STATE PID DESCRIPTION` table, a `Summary: N units (...)` state-count line and `Failed: <unit>: <exit description>` lines. Redesign `runixctl status UNIT` to print a sectioned report including `Last exit:` and `Recent output:` lines from `LogRegistry`'s bounded per-unit ring. Store `last_exit` on `Service`; retain recent output after failure instead of clearing it.
+- Over: The old one-line `<unit> state=<state> pid=<pid>` overview and `unit:/description:/...` flat detail format, which hid the exit cause after a failure (keyd showed only `failed`).
+- Because: The user reported that the suid error persisted after running the in-place patcher (chown had cleared the restored bit) and that `runixctl status keyd` did not explain why keyd failed.
+- Verification: Userns `chown` ordering test leaves `sudo`/`su` 4755, `unix_chkpwd` 6755, `wall` 2755; control test `failed_unit_overview_and_status_show_exit_and_output` passes; `scripts/ci.sh` passes 161 Rust tests; interactive VM test 49/49 PASS (new status labels); UEFI bootloader test 44 PASS lines.

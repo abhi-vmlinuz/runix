@@ -515,7 +515,7 @@ the script and hook.
 \end{lstlisting}
 Observed:
 \begin{lstlisting}
-Rust tests: 158 passed at that point (now 160; runix 35, control 6, subreaper 4, supervisor 21,
+Rust tests: 158 passed at that point (now 161; runix 35, control 7, subreaper 4, supervisor 21,
              runix-core 79, real_units 10, runixctl 5)
 == LOCAL CI PASSED
 INTERACTIVE_TEST: dynamic unit start/status ok
@@ -759,7 +759,7 @@ normal \texttt{Restart=} policy. Host integration tests cover both the default
 
 \subsection{Final verification after these fixes}
 \begin{lstlisting}
-./scripts/ci.sh                          -> 160 Rust tests, LOCAL CI PASSED
+./scripts/ci.sh                          -> 161 Rust tests, LOCAL CI PASSED
 ./scripts/virsh-arch-interactive-test.sh -> 49 PASS lines, INTERACTIVE TEST PASSED
 ./scripts/virsh-arch-bootloader-test.sh  -> 44 PASS lines, BOOTLOADER TEST PASSED
 \end{lstlisting}
@@ -770,6 +770,89 @@ runix-core 79, real\_units 10, runixctl 5. The interactive VM test includes:
 \texttt{dynamic unit start/status ok}, \texttt{boot sync ok},
 \texttt{journal dir ok} (2755 root:systemd-journal),
 \texttt{bash completion ok}, DHCP on eth0, pacman and Docker hello-world.
+
+\section{Follow-up: status redesign and failure cause in per-unit status}
+The user asked for a redesigned status overview and unit-wise status summary,
+and reported that after the in-place patcher the `sudo` setuid error was still
+present and that `runixctl status keyd` only said `failed` without the cause.
+
+\subsection{Bug in the in-place patcher: chown cleared setuid}
+\texttt{scripts/patch-runix-on-existing-arch.sh} originally ran
+\texttt{chmod} before \texttt{chown} in its \texttt{set\_mode} helper.
+\texttt{chown(2)} clears setuid/setgid bits, so as real root the restored mode
+was immediately discarded and \texttt{/usr/bin/sudo} stayed \texttt{4755->0755}.
+The unprivileged build-host test did not catch it because \texttt{chown} failed
+silently there. The helper now chowns first and chmods last; verified in a user
+namespace where \texttt{chown 0:0} succeeds and clears the bit before the final
+\texttt{chmod}: \texttt{sudo} and \texttt{su} end as \texttt{4755},
+\texttt{unix\_chkpwd} as \texttt{6755}, \texttt{wall} as \texttt{2755}.
+
+\subsection{New overview output}
+\texttt{runixctl status} now prints an aligned table plus a summary and a cause
+line for each failed unit:
+\begin{lstlisting}
+UNIT            STATE     PID  DESCRIPTION
+docker.service  failed      -  Docker Application Container Engine
+getty.service   running  9266  Getty on tty1
+Summary: 2 units (1 running, 1 failed)
+Failed: docker.service: exited with code 1
+\end{lstlisting}
+The row columns are unit name, state, pid and description; the summary counts
+running/starting/stopping/stopped/failed units. Widths are computed from the
+actual unit names/states/pids, so columns stay aligned. Failed rows include the
+last exit description (for example \texttt{exited with code 255}) in the
+trailing \texttt{Failed:} lines.
+
+\subsection{New per-unit output}
+\texttt{runixctl status UNIT} now prints a sectioned report, including the last
+exit status and retained output:
+\begin{lstlisting}
+docker.service
+  Description: Docker Application Container Engine
+  State:       failed
+  Type:        notify
+  PID:         -
+  Enabled:     no
+  Unit file:   /usr/lib/systemd/system/docker.service
+  ExecStart:   /usr/bin/dockerd ...
+  User:        root
+  Group:       root
+  Standard:    stdin=null stdout=capture stderr=capture
+  Restart:     always (100ms), consecutive restarts: 2
+  Last exit:   exited with code 1
+  Dependencies:
+    Requires: -
+    Wants:    -
+    After:    -
+    Before:   -
+  Recent output:
+    dockerd-log
+\end{lstlisting}
+\texttt{Service} now stores \texttt{last\_exit} from the last main process, and
+the detailed status reads \texttt{LogRegistry}'s bounded recent-output ring
+(last 20 lines per unit). Output lines remain available after a failure even
+when \texttt{runix.log\_level=warn} suppressed them on the console; starting
+the unit again clears the previous retained output.
+
+\subsection{Tests}
+\begin{itemize}[nosep]
+  \item \texttt{status\_overview\_and\_unit\_details\_format} (unit test in
+        \texttt{supervisor.rs}) checks the table header, row, summary and
+        detailed fields.
+  \item \texttt{failed\_unit\_overview\_and\_status\_show\_exit\_and\_output}
+        in \texttt{crates/runix/tests/control.rs} starts a unit that prints
+        \texttt{boom-cause} and \texttt{boom-stderr} and exits 42, waits for
+        \texttt{failed}, asserts the overview contains
+        \texttt{Failed: fail.service: exited with code 42} and the detailed
+        status contains \texttt{Last exit: exited with code 42},
+        \texttt{Recent output:} and both output lines.
+  \item The interactive VM test created \texttt{console-probe.service} at
+        runtime and validated the new detailed-status labels in the VM
+        (\texttt{dynamic unit start/status ok}).
+  \item Shell completions now filter only rows whose first field ends in
+        \texttt{.service} so headers and summary lines are not completed as
+        unit names.
+\end{itemize}
 
 \section{Remaining gaps}
 \begin{itemize}[nosep]

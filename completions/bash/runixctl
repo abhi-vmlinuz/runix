@@ -2,7 +2,7 @@
 
 _runixctl_units() {
     if command -v runixctl >/dev/null 2>&1; then
-        runixctl status 2>/dev/null | awk '{print $1}'
+        runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}'
     fi
 }
 

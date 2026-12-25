@@ -28,12 +28,17 @@ Control socket path (default: /run/runix/control.sock).
 .SH COMMANDS
 .TP
 .B status
-Show state and pid of all loaded units, in start order.
+Show an aligned table of all loaded units (unit, state, pid, description),
+followed by a summary line with per-state counts and a
+.B Failed:
+line with the last exit status of every failed unit.
 .TP
 .B status " UNIT"
-Show detailed status for one unit (state, pid, type, exec command, unit file,
-enabled flag, user/group, standard streams, restart policy, cgroup and
-ordering/requirement lists).
+Show detailed status for one unit: description, state, type, pid, enabled flag,
+unit file, ExecStart command, user/group, working directory, standard streams
+and tty path, restart policy, last exit status, cgroup, dependencies and the
+most recent captured output lines (which explain failures even when console
+logging is suppressed).
 If the unit is installed but not loaded yet, it is loaded from the unit
 directories on demand.
 .TP

@@ -2,7 +2,7 @@
 
 function __runixctl_units
     if command -q runixctl
-        runixctl status 2>/dev/null | string replace -r ' .*' ''
+        runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}'
     end
 end
 

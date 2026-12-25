@@ -194,7 +194,7 @@ if /bin/runixctl start console-probe > /tmp/probe-start.log 2>&1; then
     i=0
     while [ "$i" -lt 50 ]; do
         if /bin/runixctl status console-probe > /tmp/probe-status.log 2>&1 \
-            && grep -q '^state: running$' /tmp/probe-status.log; then
+            && grep -q '^  State:       running$' /tmp/probe-status.log; then
             probe_ok=1
             break
         fi
@@ -202,12 +202,13 @@ if /bin/runixctl start console-probe > /tmp/probe-start.log 2>&1; then
         sleep 0.1
     done
     if [ "$probe_ok" -eq 1 ] \
-        && grep -q '^unit: console-probe.service$' /tmp/probe-status.log \
-        && grep -q '^description: Console probe$' /tmp/probe-status.log \
-        && grep -q '^type: simple$' /tmp/probe-status.log \
-        && grep -q '^exec: /bin/sh -c exec sleep 30$' /tmp/probe-status.log \
-        && grep -q '^enabled: no$' /tmp/probe-status.log \
-        && grep -q '^standard-output: null$' /tmp/probe-status.log; then
+        && grep -q '^console-probe.service$' /tmp/probe-status.log \
+        && grep -q '^  Description: Console probe$' /tmp/probe-status.log \
+        && grep -q '^  State:       running$' /tmp/probe-status.log \
+        && grep -q '^  Type:        simple$' /tmp/probe-status.log \
+        && grep -q '^  ExecStart:   /bin/sh -c exec sleep 30$' /tmp/probe-status.log \
+        && grep -q '^  Enabled:     no$' /tmp/probe-status.log \
+        && grep -q '^  Standard:    stdin=null stdout=null stderr=capture$' /tmp/probe-status.log; then
         echo "INTERACTIVE_TEST: dynamic unit start/status ok"
     else
         echo "INTERACTIVE_TEST: dynamic unit status FAILED"
