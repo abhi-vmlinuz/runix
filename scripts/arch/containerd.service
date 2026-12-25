@@ -1,0 +1,9 @@
+[Unit]
+Description=containerd container runtime
+After=network.service udev-trigger.service
+
+[Service]
+Type=notify
+Restart=always
+RestartSec=1s
+ExecStart=/usr/bin/containerd

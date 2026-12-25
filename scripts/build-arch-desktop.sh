@@ -21,7 +21,7 @@ ROOTFS_DIR="$WORK_DIR/rootfs"
 RAW_IMAGE="$WORK_DIR/arch-desktop.img"
 QCOW2_IMAGE="${1:-$WORK_DIR/rootfs-desktop.qcow2}"
 PACMAN_CACHE="$CACHE_DIR/pkgs"
-IMAGE_SIZE="${IMAGE_SIZE:-3072M}"
+IMAGE_SIZE="${IMAGE_SIZE:-5120M}"
 WM_COMPOSITOR="${WM_COMPOSITOR:-sway}"
 USER_NAME="arch"
 USER_UID=1000
@@ -84,7 +84,7 @@ if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
         niri sway swaybg foot foot-terminfo ttf-dejavu mesa seatd grim \
         xorg-server xorg-xinit xf86-video-vesa xf86-input-libinput \
         xfce4-session xfwm4 xfce4-panel xfce4-settings xfce4-terminal \
-        xfdesktop thunar polkit polkit-gnome dbus kexec-tools dhcpcd
+        xfdesktop thunar polkit polkit-gnome dbus kexec-tools dhcpcd docker
 ' >"$WORK_DIR/pacman.log" 2>&1; then
     echo "error: pacman failed; log follows:" >&2
     tail -40 "$WORK_DIR/pacman.log" >&2
@@ -183,6 +183,15 @@ install -m 0644 "$ROOT_DIR/scripts/arch/xfce.service" "$ROOTFS_DIR/etc/runix/sys
 install -m 0644 "$ROOT_DIR/scripts/arch/session-check.service" "$ROOTFS_DIR/etc/runix/system/session-check.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$ROOTFS_DIR/etc/runix/system/getty-tty1.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$ROOTFS_DIR/etc/runix/system/network.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/modules-load.service" "$ROOTFS_DIR/etc/runix/system/modules-load.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$ROOTFS_DIR/etc/runix/system/sysctl.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$ROOTFS_DIR/etc/runix/system/udev.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$ROOTFS_DIR/etc/runix/system/udev-trigger.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/containerd.service" "$ROOTFS_DIR/etc/runix/system/containerd.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/docker.service" "$ROOTFS_DIR/etc/runix/system/docker.service"
+mkdir -p "$ROOTFS_DIR/etc/modules-load.d" "$ROOTFS_DIR/etc/sysctl.d"
+install -m 0644 "$ROOT_DIR/scripts/arch/modules-dev.conf" "$ROOTFS_DIR/etc/modules-load.d/runix-dev.conf"
+install -m 0644 "$ROOT_DIR/scripts/arch/sysctl-dev.conf" "$ROOTFS_DIR/etc/sysctl.d/99-runix-dev.conf"
 install -m 0755 "$ROOT_DIR/scripts/arch/interactive-boot-test.sh" "$ROOTFS_DIR/etc/runix/boot-test.sh"
 mkdir -p "$ROOTFS_DIR/home/arch/.config/autostart"
 install -m 0644 "$ROOT_DIR/scripts/arch/runix-demo.desktop" "$ROOTFS_DIR/home/arch/.config/autostart/runix-demo.desktop"
@@ -198,7 +207,7 @@ if [ "$WM_COMPOSITOR" = "xfce" ]; then
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 elif [ "$WM_COMPOSITOR" = "interactive" ]; then
-    for unit in user-runtime-dir.service journald.service dbus-broker.service elogind.service polkit.service control-socket-perms.service network.service getty-tty1.service; do
+    for unit in user-runtime-dir.service journald.service dbus-broker.service elogind.service polkit.service control-socket-perms.service modules-load.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service containerd.service docker.service; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 else
@@ -213,6 +222,10 @@ ln -sfn "/usr/lib/systemd/system/sshdgenkeys.service" "$ROOTFS_DIR/etc/runix/ena
 ln -sfn "/usr/lib/systemd/system/sshd.service" "$ROOTFS_DIR/etc/runix/enabled/sshd.service"
 
 chmod 1777 "$ROOTFS_DIR/tmp" "$ROOTFS_DIR/var/tmp" 2>/dev/null || true
+
+mkdir -p "$WORK_DIR/boot"
+cp "$ROOTFS_DIR/boot/vmlinuz-linux" "$WORK_DIR/boot/vmlinuz-linux"
+cp "$ROOTFS_DIR/boot/initramfs-linux.img" "$WORK_DIR/boot/initramfs-linux.img"
 
 echo "== creating ext4 image ($IMAGE_SIZE)"
 rm -f "$RAW_IMAGE"

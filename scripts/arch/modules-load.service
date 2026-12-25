@@ -1,0 +1,8 @@
+[Unit]
+Description=Load kernel modules from /etc/modules-load.d
+Before=udev.service sysctl.service
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/usr/lib/systemd/systemd-modules-load

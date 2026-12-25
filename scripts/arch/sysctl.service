@@ -1,0 +1,8 @@
+[Unit]
+Description=Apply kernel sysctl settings
+After=modules-load.service
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/usr/bin/sysctl --system

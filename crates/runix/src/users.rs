@@ -4,6 +4,12 @@
 //! daemon), numeric ids are accepted directly, and supplementary groups are
 //! computed in the parent with `getgrouplist` so the child can apply them with
 //! only async-signal-safe syscalls between `fork` and `exec`.
+//!
+//! musl caveat: `runix` is built as a static musl binary, so musl's
+//! `getpwnam`/`getgrouplist` only consult local files (`/etc/passwd`,
+//! `/etc/group`). glibc NSS modules such as SSSD or LDAP are not loaded. This
+//! is sufficient for local accounts on Arch/Void; network-backed user lookup
+//! would require an optional glibc build or reading the user database directly.
 
 use std::ffi::CString;
 use std::io;
