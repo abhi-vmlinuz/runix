@@ -1,0 +1,53 @@
+# bash completion for runixctl
+
+_runixctl_units() {
+    if command -v runixctl >/dev/null 2>&1; then
+        runixctl status 2>/dev/null | awk '{print $1}'
+    fi
+}
+
+_runixctl() {
+    local cur prev i cmd opts commands
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    opts="-h --help -V --version --socket"
+    commands="status start stop restart enable disable cat override poweroff reboot"
+
+    if [[ "$prev" == "--socket" ]]; then
+        COMPREPLY=( $(compgen -f -- "$cur") )
+        return 0
+    fi
+
+    cmd=""
+    i=1
+    while [[ $i -lt $COMP_CWORD ]]; do
+        case "${COMP_WORDS[i]}" in
+            --socket) i=$((i + 2)); continue ;;
+            -*) i=$((i + 1)); continue ;;
+            *) cmd="${COMP_WORDS[i]}"; break ;;
+        esac
+    done
+
+    if [[ -z "$cmd" ]]; then
+        if [[ "$cur" == -* ]]; then
+            COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+        else
+            COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
+        fi
+        return 0
+    fi
+
+    case "$cmd" in
+        start|stop|restart|enable|disable|cat|override)
+            COMPREPLY=( $(compgen -W "$(_runixctl_units)" -- "$cur") )
+            return 0
+            ;;
+        *)
+            COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+            return 0
+            ;;
+    esac
+}
+
+complete -F _runixctl runixctl

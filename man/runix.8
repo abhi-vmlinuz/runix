@@ -1,0 +1,205 @@
+.TH RUNIX 8 "2026-12-25" "runix 0.1.0" "System Administration Manual"
+.SH NAME
+runix \- minimal Linux init system and service supervisor
+.SH SYNOPSIS
+.B runix
+[\fIOPTIONS\fR] [\fIUNIT\fR...]
+.br
+.B runix
+[\fIOPTIONS\fR] \fB\-\-\fR \fICOMMAND\fR [\fIARGS\fR...]
+.SH DESCRIPTION
+.B runix
+is a minimal, memory-safe Linux init system and service supervisor written in
+Rust.
+It parses systemd-style
+.BR .service (5)
+unit files, builds a dependency graph, supervises services in per-unit
+cgroup v2 directories, captures standard output and standard error through
+non-blocking pipes, applies
+.B Restart=
+policies with exponential backoff and a sliding-window start limit, and
+implements
+.B sd_notify
+readiness over
+.BR NOTIFY_SOCKET .
+.SH MODES
+.TP
+.B PID 1
+When the process ID is 1,
+.B runix
+mounts early filesystems (/proc, /sys, /dev, /dev/pts, /dev/shm, /run and
+/sys/fs/cgroup), enables cgroup v2 controllers, spawns and supervises the
+configured units, reaps orphaned children and performs a clean poweroff or
+reboot on termination signals.
+.TP
+.B Subreaper
+When the process ID is not 1,
+.B runix
+enables
+.BR PR_SET_CHILD_SUBREAPER ,
+uses the delegated cgroup of the current process (falling back to no cgroups
+if it is not writable), uses a per-process control socket and exits cleanly
+with status 0 on termination signals.
+This mode is intended for development, tests and CI.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show help and exit with status 0.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit with status 0.
+.TP
+.B \-\-no\-mounts
+Skip early mounts even when running as PID 1.
+.TP
+.B \-\-tick\-ms " N"
+Event loop timerfd period in milliseconds (default: 1000; must be positive).
+.TP
+.B \-\-stop\-grace\-ms " N"
+Time to wait after SIGTERM before using cgroup.kill when stopping a service
+(default: 2000).
+A unit's
+.B TimeoutStopSec=
+overrides this value.
+.TP
+.B \-\-unit\-dir " DIR"
+Unit search directory, repeatable; earlier directories have higher priority.
+When omitted, the default search path is used (see
+.B UNIT SEARCH PATH
+).
+Using this option replaces the default list.
+.TP
+.B \-\-enabled\-dir " DIR"
+Directory holding enabled-unit symlinks.
+Default in PID 1: /etc/runix/enabled.
+In subreaper mode the default is $TMPDIR/runix-enabled-<pid>.
+.TP
+.B \-\-control\-socket " PATH"
+Control socket path.
+Default in PID 1: /run/runix/control.sock.
+In subreaper mode the default is $TMPDIR/runix-control-<pid>.sock.
+.TP
+.BI \-\- " COMMAND [ARGS...]"
+Development/test helper: spawn a single command under supervision.
+Cannot be combined with positional
+.I UNIT
+arguments.
+.SH ARGUMENTS
+.TP
+.IR UNIT ...
+Unit names to start (for example
+.B sshd.service
+or
+.B getty@ttyS0.service).
+Without
+.I UNIT
+arguments, if the enabled directory has entries those units are loaded;
+otherwise every concrete
+.B *.service
+file in the unit search directories is loaded and started in graph order.
+.SH UNIT SEARCH PATH
+When
+.B \-\-unit\-dir
+is not given, units are searched in this order (highest priority first):
+.PP
+.nf
+/etc/runix/system
+/run/runix/system
+/usr/lib/runix/system
+/etc/systemd/system
+/run/systemd/system
+/usr/lib/systemd/system
+.fi
+.PP
+The first matching file wins.
+Template units (
+.BR prefix@.service )
+are used when an instance name such as
+.B prefix@instance.service
+is requested.
+Drop-in files in
+.B <unit>.d/*.conf
+are applied after the base unit (template drop-ins before instance
+drop-ins, sorted by file name).
+A symlink to
+.B /dev/null
+in a higher-priority directory masks the unit.
+.SH ENABLEMENT
+.B runix
+loads the unit names listed in the enabled directory (one entry per unit).
+Entries are normally symlinks to the unit file, created by
+.BR "runixctl enable UNIT"
+and removed by
+.BR "runixctl disable UNIT" .
+Installing a package does not automatically start its service; enable it
+explicitly.
+.SH SIGNALS
+.TP
+.B SIGCHLD
+Reap exited children (including adopted orphans) and advance service state.
+.TP
+.BR SIGTERM ", " SIGPWR
+Clean shutdown: stop services in reverse order, then power off in PID 1
+(reboot(RB_POWER_OFF)) or exit 0 in subreaper mode.
+.TP
+.BR SIGINT ", " SIGQUIT
+Clean shutdown followed by reboot in PID 1 (reboot(RB_AUTOBOOT)) or exit 0
+in subreaper mode.
+.SH EXIT STATUS
+.TP
+.B 0
+Clean shutdown.
+.TP
+.B 1
+Fatal startup error (missing unit, dependency cycle, unit parse error,
+cgroup failure in PID 1, event-loop error).
+In PID 1 mode, fatal errors are logged and the process parks forever instead
+of exiting (exiting PID 1 would panic the kernel).
+.TP
+.B 2
+Command line usage error.
+.SH FILES
+.TP
+.I /etc/runix/system
+Native runix unit directory (highest priority).
+.TP
+.I /etc/runix/enabled
+Directory of enabled-unit symlinks.
+.TP
+.I /run/runix/control.sock
+Control socket served to
+.BR runixctl (1).
+.TP
+.I /run/runix/notify/<unit>.sock
+Per-unit NOTIFY_SOCKET datagram sockets (Type=notify units).
+.TP
+.I /sys/fs/cgroup/runix/<unit>
+Per-unit cgroup v2 directory (PID 1 mode).
+.TP
+.I /etc/runix/boot-test.sh
+If present and the kernel command line contains
+.BR runix.boot_test=1 ,
+PID 1 spawns it as an unmanaged test child.
+.SH EXAMPLES
+.TP
+Run as PID 1 with all enabled units (normal boot):
+.br
+.B runix
+.TP
+Start specific units from a test directory in subreaper mode:
+.br
+.B runix \-\-unit\-dir units \-\-tick\-ms 250 sshd.service nginx.service
+.TP
+Supervise a single command for development:
+.br
+.B runix \-\-unit\-dir units \-\- /bin/sh \-c \(aqecho hello\(aq
+.TP
+Use systemd package unit directories explicitly (instead of the defaults):
+.br
+.B runix \-\-unit\-dir /etc/systemd/system \-\-unit\-dir /usr/lib/systemd/system sshd.service
+.SH SEE ALSO
+.BR runixctl (1),
+.BR runix.service (5),
+.BR systemd.service (5),
+.BR cgroups (7),
+.BR sd_notify (3)

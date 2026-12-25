@@ -208,3 +208,11 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Requiring GitHub Actions for CI, or adding systemd user-linking to runix.
 - Because: User cannot run GitHub CI due to billing, and DMS needs a user session bus, not PID 1 changes.
 - Revisit if: `.socket` units are implemented or a local CI runner is needed for VM tests.
+
+## D-031: Man pages and shell completions are shipped and validated in local CI
+- Date: 2026-12-25
+- Chose: Add roff man pages `man/runix.8`, `man/runixctl.1`, `man/runix.service.5`, and completions for bash, zsh, fish and nushell under `completions/`. Add `scripts/install-docs.sh <destdir>` to install them into standard paths, and call it from both `scripts/build-rootfs.sh` (Void) and `scripts/build-arch-desktop.sh` (Arch). Extend `scripts/ci.sh` to validate man pages with `groff -man -Tutf8 -ww` and syntax-check bash/fish (and zsh if installed) completions.
+- Over: Shipping undocumented CLI flags, or relying only on `--help` text.
+- Because: Users and packagers need man pages, and interactive shells benefit from completions (including unit-name completion via `runixctl status`). Keeping completion generation static avoids adding shell-specific crates to runix.
+- Verification: groff exit 0 with zero stderr for all three man pages; `bash -n` and fish source/complete checks pass; `./scripts/ci.sh` prints `== LOCAL CI PASSED` with 153 Rust tests passing.
+- Caveat: zsh and nushell are not installed in this dev environment, so their completion files were not executed here (I-058); `scripts/ci.sh` syntax-checks zsh when available.

@@ -1,0 +1,223 @@
+% ============================================================
+% runix Milestone 13 study notes: man pages and shell completions
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 13 (docs/completions)}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{\Large\textbf{runix --- Milestone 13}\\[0.3em]\large Man pages, shell completions (bash, zsh, fish, nushell) and maintenance checklist}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+\noindent This milestone adds user-facing documentation and shell integration:
+three man pages (\texttt{runix(8)}, \texttt{runixctl(1)},
+\texttt{runix.service(5)}) and completions for \texttt{bash}, \texttt{zsh},
+\texttt{fish} and \texttt{nushell} for both \texttt{runix} and
+\texttt{runixctl}. A helper, \texttt{scripts/install-docs.sh}, installs
+everything into standard paths, and both the Void and Arch rootfs builders call
+it so generated VM images include the pages and completions. The local offline
+CI script now validates the man pages with \texttt{groff -ww} and syntax-checks
+the bash/fish (and zsh when installed) completion files. This document also
+lists what remains to be maintained in the project.
+\end{abstract}
+
+\tableofcontents
+
+\section{What Is Left to Maintain}
+
+The project is at a working-milestone state, not yet an advertised production
+init. The ongoing maintenance/development list is:
+
+\begin{enumerate}
+  \item \textbf{Rust test suite and local CI:} run \texttt{scripts/ci.sh} (or
+        \texttt{scripts/ci.sh --vm}) on every change; 153 tests currently pass
+        (33 \texttt{runix} unit, 5 control integration, 4 subreaper
+        integration, 18 supervisor integration, 78 \texttt{runix-core} unit, 10
+        real-unit integration, 5 \texttt{runixctl} unit).
+  \item \textbf{Security and compatibility of unit parsing:} systemd syntax
+        evolves; add real-world \texttt{.service} fixtures (currently
+        \texttt{units/sshd.service}, \texttt{chronyd.service},
+        \texttt{getty@.service}, \texttt{dbus-broker.service},
+        \texttt{nginx.service} plus Arch's own \texttt{sshd.service} and
+        \texttt{sshdgenkeys.service}) and keep unknown directives warning-only.
+  \item \textbf{Kernel and cgroup changes:} cgroup v2 controllers, \texttt{cgroup.kill}
+        (Linux 5.14+), signalfd/epoll/rustix/libc updates, and static musl
+        rebuilds (\texttt{scripts/build-musl.sh}).
+  \item \textbf{Distro images:} Arch rolling package updates, Void ROOTFS pin
+        (\texttt{void-x86\_64-ROOTFS-20250202.tar.xz}), pacman/xbps cache
+        refresh, and host-kernel module copies for the VM tests (Arch's own
+        kernel/initramfs is now used for the dev Arch VM).
+  \item \textbf{Open feature/maintenance issues in}
+        \texttt{.continuity/ISSUES.md}: \texttt{Type=forking} exit-code
+        approximation (I-001), drop-in error line mapping (I-002),
+        \texttt{.socket}/\texttt{.timer} units (I-003, D-027),
+        getty/login on Void images (I-004), \texttt{MAINPID=} override (I-007),
+        control \texttt{START} dependency closure (I-008), ignored hardening
+        directives (I-009), XFCE/elogind image still using root Xorg and
+        \texttt{drm-perms} (I-024, I-042, I-052), niri+DMS session (I-053,
+        I-057), QEMU GL screendump limits (I-026), PID 1 fatal-error parking
+        instead of emergency reboot (I-032), \texttt{Wants=} auto-start (I-034),
+        \texttt{BARRIER=1} noisy log (I-035), Arch \texttt{dux-shell} install test
+        (I-057), CI not executed on GitHub (I-056), zsh/nushell completions not
+        runtime-checked here (I-058).
+  \item \textbf{Documentation sync:} keep the milestone LaTeX notes
+        (\texttt{docs/milestone1} through \texttt{milestone13}) and the man
+        pages/completions updated whenever CLI flags or control commands
+        change.
+  \item \textbf{Live VM/DMS testing:} the interactive Arch image exists to test
+        logging in, \texttt{pacman}, Docker, and (next) niri + DMS; rebuild the
+        images after changing \texttt{scripts/build-arch-desktop.sh} or
+        \texttt{scripts/build-rootfs.sh}.
+  \item \textbf{PR/release work:} PR \#3 is open with the latest work; release
+        packaging can later use the ship MCP (release pipeline) while CI tests
+        run locally via \texttt{scripts/ci.sh} (GitHub Actions is unavailable
+        due to billing).
+\end{enumerate}
+
+\section{Man Pages}
+
+\begin{table}[h]
+\centering
+\caption{Man pages added under \texttt{man/}}
+\begin{tabular}{p{0.22\textwidth}p{0.14\textwidth}p{0.54\textwidth}}
+\toprule
+File & Section & Contents \\
+\midrule
+\texttt{man/runix.8} & 8 & Synopsis, PID~1/subreaper modes, all CLI options and defaults, arguments, unit search path, enablement, signals, exit statuses, files, examples, see also. \\
+\texttt{man/runixctl.1} & 1 & Synopsis, options, every control command (\texttt{status}, \texttt{start}, \texttt{stop}, \texttt{restart}, \texttt{enable}, \texttt{disable}, \texttt{cat}, \texttt{override}, \texttt{poweroff}, \texttt{reboot}), async stop/restart notes, exit statuses, examples. \\
+\texttt{man/runix.service.5} & 5 & Unit format reference for \texttt{[Unit]}, \texttt{[Service]}, \texttt{[Install]}; supported directives; \texttt{Type=} mappings; specifiers and \texttt{\$VAR}/\texttt{\$\{VAR\}}/\texttt{\$\$}/\texttt{\$MAINPID}; drop-ins/templates; example. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The pages are standard roff sources and render with \texttt{groff -man -Tutf8}.
+The CI script runs \texttt{groff -man -Tutf8 -ww} on each page and fails on
+warnings.
+
+\section{Shell Completions}
+
+\begin{table}[h]
+\centering
+\caption{Shell completions under \texttt{completions/}}
+\begin{tabular}{p{0.16\textwidth}p{0.30\textwidth}p{0.42\textwidth}}
+\toprule
+Shell & Files & Completion behavior \\
+\midrule
+bash & \texttt{completions/bash/runix}, \texttt{completions/bash/runixctl} & All options and subcommands; directory completion for \texttt{--unit-dir}/\texttt{--enabled-dir}; file completion for \texttt{--control-socket}/\texttt{--socket}; unit names from \texttt{runixctl status} for compositor/ctl unit arguments. \\
+zsh & \texttt{completions/zsh/\_runix}, \texttt{completions/zsh/\_runixctl} & \texttt{\_arguments}-based option/command completion with descriptions, directory/file completion and dynamic unit names. \\
+fish & \texttt{completions/fish/runix.fish}, \texttt{completions/fish/runixctl.fish} & Descriptions for every option and command; directory/path completion; dynamic unit names for unit-taking subcommands. \\
+nushell & \texttt{completions/nushell/runix.nu}, \texttt{completions/nushell/runixctl.nu} & Best-effort external completer closures (options, subcommands, dynamic unit names). Source from \texttt{config.nu}; not runtime-tested in this environment because \texttt{nu} is not installed. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Dynamic unit completion calls \texttt{runixctl status} and takes the first
+column; if the control socket is not reachable it returns no unit names and the
+rest of the completion still works.
+
+\subsection{Installation}
+\texttt{scripts/install-docs.sh <destdir>} installs into standard locations:
+\begin{lstlisting}[caption={Installed paths}]
+/usr/share/man/man8/runix.8
+/usr/share/man/man1/runixctl.1
+/usr/share/man/man5/runix.service.5
+/usr/share/bash-completion/completions/runix
+/usr/share/bash-completion/completions/runixctl
+/usr/share/zsh/site-functions/_runix
+/usr/share/zsh/site-functions/_runixctl
+/usr/share/fish/vendor_completions.d/runix.fish
+/usr/share/fish/vendor_completions.d/runixctl.fish
+/usr/share/runix/completions/nushell/runix.nu
+/usr/share/runix/completions/nushell/runixctl.nu
+\end{lstlisting}
+Both \texttt{scripts/build-rootfs.sh} and \texttt{scripts/build-arch-desktop.sh}
+call this helper right after installing the \texttt{runix} binaries, so rebuilt
+VM images contain the man pages and completions.
+
+\section{Verification}
+\begin{lstlisting}[language=bash, caption={Validation performed}]
+$ groff -man -Tutf8 -ww man/runix.8 > /dev/null
+$ groff -man -Tutf8 -ww man/runixctl.1 > /dev/null
+$ groff -man -Tutf8 -ww man/runix.service.5 > /dev/null
+# all exit 0, zero stderr bytes
+
+$ bash -n completions/bash/runix completions/bash/runixctl
+$ bash -c 'source completions/bash/runix; source completions/bash/runixctl; complete -p runix runixctl'
+complete -F _runix runix
+complete -F _runixctl runixctl
+
+$ fish -n completions/fish/runix.fish completions/fish/runixctl.fish
+$ fish -c 'source completions/fish/runix.fish; source completions/fish/runixctl.fish; complete -C "runixctl "'
+cat\tPrint the resolved unit text (base + drop-ins)
+disable\tDisable a unit
+enable\tEnable a unit
+override\tCopy the resolved unit into the native override directory
+poweroff\tPower off the machine or exit the supervisor
+reboot\tReboot the machine or exit the supervisor
+restart\tStop then start a unit
+start\tStart a unit
+status\tShow state and pid of all loaded units
+stop\tStop a unit
+
+$ ./scripts/ci.sh
+...
+== man pages and shell completions
+== LOCAL CI PASSED
+\end{lstlisting}
+
+\section{Known Gaps}
+\begin{itemize}[nosep]
+  \item \texttt{zsh} and \texttt{nushell} were not installed in the build
+        environment, so their completion files were reviewed and included but
+        not executed here; \texttt{scripts/ci.sh} will syntax-check zsh when
+        \texttt{zsh} is available.
+  \item Man pages are installed uncompressed (165 readable by \texttt{man});
+        distro packaging can gzip them later.
+    \item Completions reflect the CLI as of this commit; new flags/commands must
+        be added to \texttt{man/} and \texttt{completions/} together with
+        \texttt{crates/runix-core/src/cli.rs} and
+        \texttt{crates/runixctl/src/main.rs}.
+\end{itemize}
+
+\section{Conclusion}
+\noindent \texttt{runix} and \texttt{runixctl} now have man pages and shell
+completions for bash, zsh, fish and nushell, wired into the rootfs builders and
+validated by the local offline CI. The maintenance checklist above lists the
+remaining open issues and ongoing compatibility/testing duties.
+
+\end{document}

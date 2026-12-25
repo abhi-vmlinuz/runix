@@ -1,0 +1,113 @@
+.TH RUNIXCTL 1 "2026-12-25" "runix 0.1.0" "User Commands"
+.SH NAME
+runixctl \- control client for the runix init system and service supervisor
+.SH SYNOPSIS
+.B runixctl
+[\fB\-\-socket\fR \fIPATH\fR] \fICOMMAND\fR [\fIUNIT\fR]
+.SH DESCRIPTION
+.B runixctl
+connects to a running
+.BR runix (8)
+instance over a Unix domain socket and sends one line-protocol request per
+connection.
+The server replies with
+.B OK
+followed by zero or more payload lines, or
+.B ERR
+followed by an error message, and closes the connection.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show help and exit with status 0.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit with status 0.
+.TP
+.B \-\-socket " PATH"
+Control socket path (default: /run/runix/control.sock).
+.SH COMMANDS
+.TP
+.B status
+Show state and pid of all loaded units, in start order.
+.TP
+.B start " UNIT"
+Request that a unit be started (it is queued behind its dependency ordering).
+.TP
+.B stop " UNIT"
+Stop a unit: run ExecStop=, send SIGTERM to all processes in the unit cgroup,
+wait the stop grace period (or TimeoutStopSec=), then use cgroup.kill for
+survivors.
+The response is
+.B "stop requested"
+(or
+.B stopped
+if nothing was running); poll
+.B status
+until it reaches
+.B state=stopped
+.
+.TP
+.B restart " UNIT"
+Request a stop followed by a start (async; response is
+.B "restart requested").
+.TP
+.B enable " UNIT"
+Create an enabled-unit symlink in the enabled directory pointing at the
+resolved unit file.
+.TP
+.B disable " UNIT"
+Remove the enabled-unit symlink.
+.TP
+.B cat " UNIT"
+Print the resolved unit text (base file plus drop-ins) with the source path as
+the first comment line.
+.TP
+.B override " UNIT"
+Copy the resolved unit file into the first (native) unit directory, for
+example /etc/runix/system/UNIT.service, so the original vendor/systemd file can
+remain untouched.
+.TP
+.B poweroff
+Ask
+.B runix
+to shut down and power off (in subreaper mode, exit cleanly).
+.TP
+.B reboot
+Ask
+.B runix
+to shut down and reboot (in subreaper mode, exit cleanly).
+.SH EXIT STATUS
+.TP
+.B 0
+The server returned
+.BR OK .
+.TP
+.B 1
+The server returned
+.B ERR ,
+or connecting to/speaking with the control socket failed.
+.TP
+.B 2
+Command line usage error.
+.SH EXAMPLES
+.TP
+Show all units:
+.br
+.B runixctl status
+.TP
+Enable and start sshd:
+.br
+.B runixctl enable sshd.service
+.br
+.B runixctl start sshd.service
+.TP
+Inspect the resolved unit text:
+.br
+.B runixctl cat sshd.service
+.TP
+Power off the machine:
+.br
+.B runixctl poweroff
+.SH SEE ALSO
+.BR runix (8),
+.BR runix.service (5)

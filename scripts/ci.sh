@@ -21,6 +21,18 @@ cargo test --workspace
 echo "== static musl build"
 ./scripts/build-musl.sh
 
+echo "== man pages and shell completions"
+for f in man/runix.8 man/runixctl.1 man/runix.service.5; do
+    groff -man -Tutf8 -ww "$f" >/dev/null
+done
+bash -n completions/bash/runix completions/bash/runixctl
+if command -v fish >/dev/null 2>&1; then
+    fish -n completions/fish/runix.fish completions/fish/runixctl.fish
+fi
+if command -v zsh >/dev/null 2>&1; then
+    zsh -n completions/zsh/_runix completions/zsh/_runixctl
+fi
+
 if [ "${1:-}" = "--vm" ]; then
     echo "== Tier 2 initramfs VM test"
     ./scripts/mk-initramfs.sh
