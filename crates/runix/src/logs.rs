@@ -12,7 +12,7 @@
 
 use rustix::event::epoll::{self, EventData, EventFlags};
 use rustix::io::ioctl_fionbio;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
@@ -23,6 +23,10 @@ use crate::log;
 pub const LOG_BUFFER_LIMIT: usize = 64 * 1024;
 /// Minimum interval between "dropped bytes" warnings for one service pipe.
 pub const LOG_NOTICE_INTERVAL: Duration = Duration::from_secs(1);
+/// Number of recent lines retained per unit for failure diagnostics.
+pub const RECENT_LINES_PER_UNIT: usize = 20;
+/// Maximum bytes stored per retained line.
+pub const RECENT_LINE_LIMIT: usize = 512;
 const READ_CHUNK: usize = 4096;
 const FIRST_LOG_TOKEN: u64 = 1000;
 
@@ -157,6 +161,9 @@ impl LogPipe {
 pub struct LogRegistry {
     next_token: u64,
     pipes: BTreeMap<u64, LogPipe>,
+    /// Most recent output lines per unit, kept even when console logging is
+    /// suppressed so a failed service can report why it failed.
+    recent: BTreeMap<String, VecDeque<String>>,
 }
 
 impl Default for LogRegistry {
@@ -170,7 +177,35 @@ impl LogRegistry {
         Self {
             next_token: FIRST_LOG_TOKEN,
             pipes: BTreeMap::new(),
+            recent: BTreeMap::new(),
         }
+    }
+
+    /// Remember one output line for failure diagnostics (bounded per unit).
+    fn remember_line(&mut self, unit: &str, line: &str) {
+        let mut stored = line.to_string();
+        if stored.len() > RECENT_LINE_LIMIT {
+            stored.truncate(RECENT_LINE_LIMIT);
+            stored.push_str("...");
+        }
+        let entry = self.recent.entry(unit.to_string()).or_default();
+        if entry.len() >= RECENT_LINES_PER_UNIT {
+            entry.pop_front();
+        }
+        entry.push_back(stored);
+    }
+
+    /// Most recent output lines for `unit`, oldest first.
+    pub fn recent_lines(&self, unit: &str) -> Vec<String> {
+        self.recent
+            .get(unit)
+            .map(|lines| lines.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Drop retained output for `unit` (called when a new service start begins).
+    pub fn clear_recent(&mut self, unit: &str) {
+        self.recent.remove(unit);
     }
 
     /// Set `fd` non-blocking, add it to epoll and remember it under a fresh
@@ -187,22 +222,25 @@ impl LogRegistry {
     /// Handle readability on one log pipe: emit all complete lines, emit a
     /// rate-limited drop notice if needed, and unregister at EOF.
     pub fn handle_event(&mut self, epoll_fd: &OwnedFd, token: u64, now: Instant) -> io::Result<()> {
-        let Some(pipe) = self.pipes.get_mut(&token) else {
-            return Ok(());
-        };
-        let lines = match pipe.read_lines() {
-            Ok(lines) => lines,
-            Err(err) => {
-                log::warn(format_args!("{}: log read failed: {err}", pipe.unit));
-                Vec::new()
-            }
+        let (unit, lines, dropped, eof) = {
+            let Some(pipe) = self.pipes.get_mut(&token) else {
+                return Ok(());
+            };
+            let lines = match pipe.read_lines() {
+                Ok(lines) => lines,
+                Err(err) => {
+                    log::warn(format_args!("{}: log read failed: {err}", pipe.unit));
+                    Vec::new()
+                }
+            };
+            let dropped = pipe.buffer.take_drop_notice(now);
+            let eof = pipe.eof;
+            (pipe.unit.clone(), lines, dropped, eof)
         };
         for line in lines {
-            log::service(&pipe.unit, &line);
+            self.remember_line(&unit, &line);
+            log::service(&unit, &line);
         }
-        let dropped = pipe.buffer.take_drop_notice(now);
-        let eof = pipe.eof;
-        let unit = pipe.unit.clone();
         if let Some(count) = dropped {
             log::warn(format_args!(
                 "{unit}: dropped {count} bytes of log output (log sink too slow)"
@@ -273,6 +311,30 @@ mod tests {
         assert_eq!(buf.dropped_bytes, 4);
         // Completing the line yields the retained tail
         assert_eq!(buf.feed(b"mnop\n"), vec!["efghijklmnop".to_string()]);
+    }
+
+    #[test]
+    fn recent_lines_are_bounded_and_truncated() {
+        let mut logs = LogRegistry::new();
+        for i in 0..(RECENT_LINES_PER_UNIT + 5) {
+            logs.remember_line("demo.service", &format!("line-{i}"));
+        }
+        let recent = logs.recent_lines("demo.service");
+        assert_eq!(recent.len(), RECENT_LINES_PER_UNIT);
+        assert_eq!(recent.first().unwrap(), "line-5");
+        assert_eq!(
+            recent.last().unwrap(),
+            &format!("line-{}", RECENT_LINES_PER_UNIT + 4)
+        );
+        assert!(logs.recent_lines("other.service").is_empty());
+        logs.clear_recent("demo.service");
+        assert!(logs.recent_lines("demo.service").is_empty());
+
+        let long = "x".repeat(RECENT_LINE_LIMIT + 50);
+        logs.remember_line("long.service", &long);
+        let stored = logs.recent_lines("long.service");
+        assert_eq!(stored[0].len(), RECENT_LINE_LIMIT + 3);
+        assert!(stored[0].ends_with("..."));
     }
 
     #[test]

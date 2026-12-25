@@ -1,0 +1,251 @@
+.TH RUNIX.SERVICE 5 "2026-12-25" "runix 0.1.0" "File Formats"
+.SH NAME
+runix.service \- systemd-compatible service unit format understood by runix
+.SH DESCRIPTION
+.B runix
+reads systemd-style
+.B .service
+files.
+The syntax is INI-like: sections in brackets, directives as
+.B Key=Value
+lines, comments starting with
+.B #
+or
+.BR ; ,
+and line continuation with a trailing backslash.
+Unknown directives and sections are ignored with a warning rather than causing
+a parse failure.
+.SH FILE LOCATIONS
+Default search order (highest priority first):
+/etc/runix/system, /run/runix/system, /usr/lib/runix/system,
+/etc/systemd/system, /run/systemd/system, /usr/lib/systemd/system.
+Drop-in directories
+.B <unit>.d/*.conf
+are applied after the base unit.
+.SH [UNIT] SECTION
+.TP
+.B Description=
+Human-readable unit description.
+Specifiers are expanded.
+.TP
+.B After=, Before=
+Ordering constraints.
+The unit starts after its
+.B After=
+predecessors finish activating.
+Names without a suffix get
+.B .service
+appended.
+References to units that are not loaded are ignored for ordering.
+.TP
+.B Requires=
+Hard dependencies.
+The unit is not started if a required unit is missing or fails.
+The unit waits for loaded
+.B Requires=
+units to finish activating.
+.TP
+.B Wants=
+Soft dependencies.
+Missing units are reported as warnings and do not block the unit.
+.TP
+.B StartLimitBurst=, StartLimitIntervalSec=
+Override the start-limit burst and window (defaults: 5 starts within 10
+seconds).
+A zero interval disables the limit.
+.SH [SERVICE] SECTION
+.TP
+.B Type=
+One of
+.BR simple ,
+.BR oneshot ,
+.BR forking ,
+.BR notify .
+.B Type=idle
+and
+.B Type=exec
+map to
+.B simple
+and
+.B Type=notify-reload
+maps to
+.B notify
+with a warning.
+For
+.B notify
+the service stays in state
+.B starting
+until it sends
+.B READY=1
+to
+.BR NOTIFY_SOCKET .
+.TP
+.B ExecStart=, ExecStartPre=, ExecStop=, ExecReload=
+Command lines.
+The first
+.B ExecStart=
+is the main process; for
+.B Type=oneshot
+all
+.B ExecStart=
+lines run sequentially.
+Prefixes:
+.B \-
+ignore failure,
+.B @
+next token is argv[0],
+.B +
+full privileges,
+.B !
+no privileges,
+.B :
+disable environment expansion.
+Quoting supports single/double quotes and backslash escapes.
+.TP
+.B Restart=
+One of
+.BR no ,
+.BR always ,
+.BR on-failure .
+.TP
+.B RestartSec=
+Base delay between restarts (default 100ms).
+Consecutive restarts use exponential backoff, capped at 60 seconds.
+A service that stays up 10 seconds resets the backoff.
+.TP
+.B TimeoutStartSec=
+Startup timeout (default 90 seconds).
+If exceeded while activating, the unit is failed and restarted according to
+.B Restart=.
+.TP
+.B TimeoutStopSec=
+Overrides the CLI stop grace period for this unit before
+.BR cgroup.kill .
+.TP
+.B User=, Group=
+Run the unit as the given user/group (resolved in the parent; supplementary
+groups are applied with setgroups). The identifier can be a name or numeric
+id.
+.TP
+.B WorkingDirectory=
+Working directory for the service.
+.TP
+.B Environment=
+Space-separated
+.B KEY=VALUE
+assignments (shell-like quoting).
+An empty value resets the list.
+.TP
+.B EnvironmentFile=
+Load environment variables from files; a leading
+.B \-
+makes the file optional.
+Files override variables from
+.B Environment=
+and later files override earlier ones.
+.TP
+.B PIDFile=
+PID file used by
+.B Type=forking
+to find the daemon process after the parent exits.
+.TP
+.B StandardInput=
+Where standard input comes from: 
+.B null
+(default),
+.B tty
+(also
+.B tty-force
+and
+.B tty-fail
+) or
+.B inherit .
+With
+.BR tty ,
+runix starts the child in a new session, opens
+.B TTYPath
+(read/write), makes it the controlling terminal and connects it to fd 0.
+This is what
+.B agetty
+expects when invoked with the
+.B \-
+port argument, as in systemd's
+.BR getty@.service .
+.TP
+.B StandardOutput=, StandardError=
+Where standard output/error go:
+.B capture
+(default; the runix equivalent of
+.BR journal ,
+piped and forwarded to the console as
+.B runix: <unit>: <line> ),
+.B null
+(discard),
+.B tty
+(the
+.B TTYPath
+terminal) or
+.B inherit
+(the runix process's stream).
+.B journal
+and
+.B kmsg
+map to
+.B capture
+because runix has no binary journal.
+.TP
+.B TTYPath=
+Terminal device used by
+.B StandardInput=tty
+or
+.B StandardOutput=tty
+(default
+.BR /dev/console ).
+.SH [INSTALL] SECTION
+.TP
+.B WantedBy=
+Target name recorded for enablement metadata (the enabled directory is the
+actual source of truth for what starts).
+.SH COMMAND EXPANSION
+.TP
+Specifiers
+.B %n, %N, %p, %P, %i, %I, %j, %J, %t, %T, %V, %s, %%
+are expanded.
+Unknown specifiers are kept verbatim.
+.TP
+Environment variables:
+.B $VAR
+as a standalone word drops when unset/empty and splits its value on
+whitespace when set;
+.B ${VAR}
+expands inline without splitting;
+.B $$
+is a literal dollar sign;
+.B $MAINPID
+stays literal until runtime (for example in
+.B ExecReload=
+).
+.SH EXAMPLE
+.PP
+.nf
+[Unit]
+Description=OpenSSH server daemon
+After=network.target sshdgenkeys.service
+Wants=sshdgenkeys.service
+
+[Service]
+Type=notify
+Environment=OPTIONS=
+EnvironmentFile=-/etc/sysconfig/sshd
+ExecStart=/usr/sbin/sshd -D $OPTIONS
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=42s
+
+[Install]
+WantedBy=multi-user.target
+.fi
+.SH SEE ALSO
+.BR runix (8),
+.BR runixctl (1),
+.BR systemd.service (5)

@@ -16,6 +16,7 @@
 //! Teardown uses `cgroup.kill` (Linux 5.14+), which atomically SIGKILLs every
 //! process in the cgroup and eliminates PID-file races.
 
+use crate::log;
 use runix_core::RunMode;
 use runix_core::paths;
 use std::ffi::CString;
@@ -37,7 +38,31 @@ impl CgroupManager {
             RunMode::Pid1 => {
                 let base = PathBuf::from(paths::CGROUP_ROOT);
                 fs::create_dir_all(&base)?;
-                Ok(Self { base })
+                let manager = Self { base };
+                // Containers (Docker/Kubernetes) need controllers available in
+                // the hierarchy. Ignore individual failures with a warning so a
+                // restricted kernel never stops init.
+                match enable_controllers_in(Path::new("/sys/fs/cgroup")) {
+                    Ok(list) if !list.is_empty() => log::info(format_args!(
+                        "enabled root cgroup controllers: {}",
+                        list.join(" ")
+                    )),
+                    Ok(_) => {}
+                    Err(err) => {
+                        log::warn(format_args!("cannot enable root cgroup controllers: {err}"))
+                    }
+                }
+                match enable_controllers_in(&manager.base) {
+                    Ok(list) if !list.is_empty() => log::info(format_args!(
+                        "enabled runix cgroup controllers: {}",
+                        list.join(" ")
+                    )),
+                    Ok(_) => {}
+                    Err(err) => log::warn(format_args!(
+                        "cannot enable runix cgroup controllers: {err}"
+                    )),
+                }
+                Ok(manager)
             }
             RunMode::Subreaper => {
                 let mount = find_cgroup2_mount().ok_or_else(|| {
@@ -119,6 +144,25 @@ impl CgroupManager {
     pub fn remove_base(&self) -> io::Result<()> {
         remove_cgroup_dir(&self.base)
     }
+}
+
+/// Enable every controller listed in `dir/cgroup.controllers` by writing
+/// `+name` entries to `dir/cgroup.subtree_control`. Used at PID 1 startup so
+/// child cgroups (including container runtime cgroups) can use CPU, memory,
+/// pids and io controllers.
+pub fn enable_controllers_in(dir: &Path) -> io::Result<Vec<String>> {
+    let content = fs::read_to_string(dir.join("cgroup.controllers"))?;
+    let list: Vec<String> = content.split_whitespace().map(str::to_string).collect();
+    if list.is_empty() {
+        return Ok(list);
+    }
+    let request: String = list
+        .iter()
+        .map(|name| format!("+{name}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    fs::write(dir.join("cgroup.subtree_control"), &request)?;
+    Ok(list)
 }
 
 /// Parse the `populated` field from a cgroup v2 `cgroup.events` file.
@@ -364,6 +408,27 @@ tmpfs /run tmpfs rw 0 0
 
         let missing = cstring_path(Path::new("/nonexistent/runix-test/cgroup.procs")).unwrap();
         assert!(unsafe { write_self_pid_to(&missing) }.is_err());
+    }
+
+    #[test]
+    fn enable_controllers_writes_subtree_control() {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("runix-cgroup-ctrl-test-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cgroup.controllers"), "cpu io memory pids\n").unwrap();
+        let list = enable_controllers_in(&dir).unwrap();
+        assert_eq!(list, vec!["cpu", "io", "memory", "pids"]);
+        assert_eq!(
+            fs::read_to_string(dir.join("cgroup.subtree_control")).unwrap(),
+            "+cpu +io +memory +pids"
+        );
+        // Empty controllers list writes nothing.
+        fs::write(dir.join("cgroup.controllers"), "\n").unwrap();
+        let list = enable_controllers_in(&dir).unwrap();
+        assert!(list.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

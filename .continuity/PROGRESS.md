@@ -3,42 +3,49 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-Interactive Arch VM is working (hostname now `runix-arch`, login prompt verified; latest commit 43f68a9). PR #2 contains the complete Arch desktop/interactive work and is being merged at the user's request. Continuity refreshed after the architecture discussion (D-027, D-028). Decision: defer `.socket` unit activation for now; niri + DMS needs a session D-Bus and user daemons, not PID 1 socket units. Arch guests remain glibc with static-musl runix. `scripts/virsh-arch-interactive-test.sh` passes 31/31 assertions: tty1 getty login, `/run/user/1000` mode 0700, DHCP lease 10.0.2.15 via `dhcpcd`, `pacman -Sy`, installing `sl`, `runixctl poweroff` and clean PowerOff. Persistent domain `runix-arch-live` is running for use in virt-manager (login root/runix or arch/runix). Rust suite: 152 tests pass; clippy clean; static musl binaries; Tier 2 initramfs 21/21; Void Tier 3 28/28; Arch cloud 25/25; Arch sway 28/28; Arch niri 28/28; Arch XFCE 29/29; interactive Arch 31/31.
+Interactive Arch console, status redesign and in-place patching are complete; PR #3 (`feat/arch-dev-ready`) is being merged into `main` at session end. `runix` supports `StandardInput=`/`StandardOutput=`/`StandardError=`/`TTYPath=`, `RUNIX_LOG_LEVEL`/`runix.log_level=`, on-demand unit loading, redesigned `runixctl status [UNIT]` (table + summary + Failed causes; per-unit Last exit + Recent output), default child umask 0022, and bounded recent output for failure diagnostics. Arch images/installer include bash-completion, linux-firmware, mtools, generic dhcpcd manager networking (`runix-network.sh`), `/var/log/journal` 2755, setuid preservation via fakeroot extraction, `uinput` modules-load for keyd, and `runix-sync-boot` + pacman hook to mirror `/boot` to ARCHESP. `scripts/patch-runix-on-existing-arch.sh` updates an existing p6 in place without pacman/network and chowns before chmod. Verified: `scripts/ci.sh` passes 161 Rust tests; interactive VM test 49/49 PASS; UEFI systemd-boot bootloader test 44 PASS lines; real tty1 login + niri verified; DMS + niri confirmed working on the real laptop (user screenshot). `/home/arch/doctor.txt` was read from p6 via udisks and its 9 warnings are recorded as I-081.
 
 ## Current task
-- Goal: none in flight; continuity updated after design discussion about `.socket` and niri+DMS.
-- In scope (files/dirs): none.
-- Out of scope: none.
-- Done when: n/a.
-- Status: complete.
+- Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.
+- In scope (files/dirs): `crates/runix-core/src/units/mod.rs`, `crates/runix/src/{children,event_loop,log,logs,main,supervisor}.rs`, `crates/runix-core/tests/real_units.rs`, `crates/runix/tests/{supervisor,control}.rs`, `crates/runixctl/src/main.rs`, `scripts/arch/*`, `scripts/{build-arch-desktop,install-runix-on-arch,write-arch-image-to-partitions,patch-runix-on-existing-arch,virsh-arch-bootloader-test,virsh-arch-interactive-test,ci}.sh`, `completions/*`, `man/*`, `docs/milestone15.tex`, `.continuity`.
+- Out of scope for this completed session: `.socket` unit activation (D-027), DMS doctor/session helper items (I-081), GRUB real boot (I-060), 50GB partition validation (I-061).
+- Status: complete; PR #3 merged into `main`.
 
 ## Last session
 - Done:
-  - Added `runixctl poweroff`/`reboot` protocol and CLI (committed in a87b500 earlier in this branch).
-  - Added Arch interactive image mode (`WM_COMPOSITOR=interactive`): `getty-tty1.service`, `network.service` (dhcpcd), virtio_net/net_failover/failover modules, test passwords, interactive boot test.
-  - Fixed dbus-broker wrapper READY ordering (`NOTIFY_SOCKET=` cleared for systemd-socket-activate; wrapper sends READY after chmod 0666) to eliminate polkit restart race.
-  - Verified interactive VM: 31/31 assertions, login screenshot `target/runix-arch-login.png`; live domain `runix-arch-live` running.
-  - Wrote docs/milestone11.tex/pdf.
+  - Added `StandardInput`, `StandardOutput`, `StandardError`, `TTYPath` to the unit IR/parser and implemented tty stdio in `ChildTable::spawn` (`setsid`, open `TTYPath`, `TIOCSCTTY`, `dup2` before privilege drop).
+  - Added `RUNIX_LOG_LEVEL`/`runix.log_level=` log levels; generated Arch boot entries use `runix.log_level=warn`.
+  - Fixed `getty-tty1.service` to run canonical `agetty --noreset - linux` on `/dev/tty1` with no daemon `After=` dependencies; Docker/containerd units discard stdout/stderr and use quiet daemon log levels.
+  - Replaced the QEMU-specific image `network.service` with generic `scripts/arch/runix-network.sh` (USB tether modules + `dhcpcd -B -4 -q -Z 'docker* veth* virbr* br-* dummy*'`).
+  - Installed `bash-completion` in the image so root's login shell loads `runix`/`runixctl` completions.
+  - Added on-demand unit loading (`ensure_unit_loaded`) and redesigned `runixctl status [UNIT]` (protocol `STATUS <unit>`): overview table + summary + Failed causes; detailed per-unit Last exit and Recent output.
+  - Fixed `/var/log/journal` 2755 root:systemd-journal, added `linux-firmware` and `mtools`, and added `runix-sync-boot` + `95-runix-esp-sync.hook` to mirror `/boot` kernel/initramfs onto ARCHESP.
+  - Fixed setuid/setgid preservation by extracting the Arch cloud image under fakeroot; fixed default service umask 0022 and `user-runtime-dir.service` `/run/user` 0755; added `uinput` modules-load for keyd.
+  - Added `scripts/patch-runix-on-existing-arch.sh` for no-download in-place p6 updates (chown before chmod).
+  - Verified: pty stdin test, log-level test, 161 Rust tests, 49/49 interactive VM test, serial getty login with active elogind session and niri tty1 start, UEFI systemd-boot bootloader test (44 PASS lines), real-laptop DMS+niri confirmation.
 - Half-finished (files touched, what's missing): none.
 
 ## Next up
-1. Build a niri + DankMaterialShell (DMS) session test on Arch: `dbus-run-session` around niri, spawn PipeWire/WirePlumber/portals/polkit agent/DMS (I-053).
-2. Verify real PAM login session + unprivileged `startxfce4`/Xorg (I-052), then optional lightdm/display manager.
-3. `.socket` activation is deferred (D-027); if needed, implement minimal systemd-compatible subset later (I-003/I-044) or switch guest dbus to `dbus-daemon --system --nofork --nopidfile`.
-4. Address remaining open issues: I-001, I-002, I-003, I-004, I-007, I-008, I-009, I-011, I-012, I-024, I-025, I-026, I-032, I-034, I-035, I-036, I-037, I-038, I-042, I-043, I-044, I-045, I-046, I-047, I-048, I-049, I-051, I-052.
-4. Merge PR #2 after user reviews.
+1. Build a runix-native niri session startup helper for the DMS doctor gaps (I-081): start pipewire/wireplumber, `xdg-desktop-portal` + backend, `gnome-keyring-daemon`, `accounts-daemon`, optionally power-profiles-daemon; configure niri portals.conf; decide NetworkManager vs dhcpcd for DMS network page.
+2. Optional boot-time optimization: leaner initramfs on the target and/or `.socket` activation (D-027) for true on-demand Docker/containerd.
+3. Keep stock systemd boot entry working; test GRUB path (I-060) and 50GB partition validation (I-061) when hardware changes are available.
 
 ## Open questions / blockers
-- None blocking. Interactive VM uses `(none)` hostname (I-051) and test-only passwords `runix`.
+- Real laptop confirmation of USB tethering with the generic dhcpcd manager networking and root completions after the latest patch is pending.
+- Prebuilt ESP initramfs is the cloud-image one until `mkinitcpio -P` is run on the laptop (I-073); pacman kernel updates now sync to ESP through the hook.
+- DMS + niri are confirmed working on the real laptop; `/home/arch/doctor.txt` has 9 warnings recorded in I-081.
 
 ## Noticed, not touched
-- QEMU user networking gives DHCP 10.0.2.15/24 and DNS 10.0.2.3; verified in guest.
-- Sway/niri/XFCE desktop images still use root-started Xorg for XFCE and root-run compositor units; interactive image has login.
-- `.socket` support deferred (D-027); DMS+niri session uses `dbus-run-session`, not PID 1 socket units.
+- GRUB boot path not boot-tested (I-060).
+- 50GB bare-metal partition validation (I-061).
+- DMS doctor optional/gap items (I-081).
+- No persistent log sink / no `.socket` activation (I-065, I-003).
 
 ## Don't redo
-- Do not add a background sync agent between systemd and runix directories (D-023).
-- Do not put D-Bus/logind into runix PID 1 (D-024/D-025).
+- Do not modify `/sbin/init` in the target; keep stock systemd bootable and add separate boot entries.
+- Do not spawn agetty with stdin `/dev/null` and pipe stdout/stderr; use `StandardInput=tty` + `TTYPath=/dev/tty1` and `agetty --noreset - linux`.
+- Do not add `After=elogind.service` (or any daemon dependency) to getty; it must start first.
+- Do not put `quiet`/`runix.log_level=warn` on VM test entries that assert info lifecycle lines; the bootloader test appends `runix.log_level=info` last (last occurrence wins).
 - Do not use `rustix::process::set_child_subreaper(None)` (clears flag); use `libc::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)`.
 - Do not use `[ -s ]` on cgroupfs/procfs virtual files; read content instead.
 - Do not put `<serial>` outside `<devices>` in libvirt XML.
@@ -47,7 +54,8 @@ Interactive Arch VM is working (hostname now `runix-arch`, login prompt verified
 - guestfish: one command per line, no `;` chaining; use `stat`, not `ls -l`.
 - Arch `sshd.service` is `Type=notify-reload` and requires `sshdgenkeys.service` for host keys.
 - pacman in user-namespace chroot: comment `DownloadUser = alpm`, `CheckSpace`, set `SigLevel = Never` (test image only).
-- `dbus-broker-launch` needs journald socket and inherited listener; systemd-socket-activate sends READY too early, wrapper clears NOTIFY_SOCKET for it and sends READY after chmod 0666.
+- `dbus-broker-launch` needs journald socket + inherited listener; wrapper clears NOTIFY_SOCKET for systemd-socket-activate and sends READY after chmod 0666.
 - Xorg needs `-keeptty -logfile /dev/stderr` when supervised without a tty; `/tmp/.X11-unix` and `/tmp/.ICE-unix` must be 1777.
-- `$NOTIFY_SOCKET` in ExecStart is expanded by the parser at parse time; use `$$NOTIFY_SOCKET` for shell runtime expansion.
-- Boot test must be opt-in (`runix.boot_test=1`) so the same image can be used live; tests use overlays.
+- In Arch VM boot tests, wait for `eth0` explicitly (`docker0` may appear first) and for non-127.0.0.53 resolv.conf/DNS before running pacman/docker.
+- If using udev with the test boot test, append `net.ifnames=0` to cmdline or the interface is renamed from eth0.
+- Do not clear setuid bits by running chown after chmod in permission-restoring scripts; chown first, then chmod.

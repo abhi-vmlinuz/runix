@@ -1,0 +1,24 @@
+#compdef runix
+
+_runix_units() {
+    local -a units
+    if (( $+commands[runixctl] )); then
+        units=(${(f)"$(runixctl status 2>/dev/null | awk '{print $1}')"})
+    fi
+    compadd -a units
+}
+
+_runix() {
+    _arguments -s \
+        '(-h --help)'{-h,--help}'[Show help and exit]' \
+        '(-V --version)'{-V,--version}'[Show version and exit]' \
+        '--no-mounts[Skip early mounts even when running as PID 1]' \
+        '--tick-ms=[Event loop timerfd period in milliseconds]:milliseconds:' \
+        '--stop-grace-ms=[Time to wait after SIGTERM before cgroup.kill]:milliseconds:' \
+        '*--unit-dir=[Unit search directory]:directory:_files -/' \
+        '--enabled-dir=[Directory holding enabled-unit symlinks]:directory:_files -/' \
+        '--control-socket=[Control socket path]:socket:_files' \
+        '*:unit:_runix_units'
+}
+
+_runix "$@"

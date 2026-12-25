@@ -1,0 +1,9 @@
+[Unit]
+Description=Trigger udev events for existing devices
+After=udev.service
+Requires=udev.service
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/bin/sh -c 'udevadm trigger --action=add; udevadm settle --timeout=10'

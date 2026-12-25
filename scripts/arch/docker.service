@@ -1,0 +1,12 @@
+[Unit]
+Description=Docker Application Container Engine
+After=network.service containerd.service
+Requires=containerd.service
+
+[Service]
+Type=notify
+Restart=always
+RestartSec=1s
+StandardOutput=null
+StandardError=null
+ExecStart=/usr/bin/dockerd --log-level=warn --host=unix:///var/run/docker.sock --containerd=/run/containerd/containerd.sock

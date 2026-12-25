@@ -12,7 +12,7 @@
 use runix_core::RunMode;
 use runix_core::cli::Config;
 use runix_core::paths;
-use runix_core::units::UnitLoader;
+use runix_core::units::{StandardInput, StandardOutput, UnitLoader};
 use rustix::buffer::spare_capacity;
 use rustix::event::Timespec;
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
@@ -159,7 +159,10 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
             argv,
             label: &label,
             cgroup_procs: None,
-            capture_output: false,
+            standard_input: StandardInput::Inherit,
+            standard_output: StandardOutput::Inherit,
+            standard_error: StandardOutput::Inherit,
+            tty_path: None,
             env: None,
             working_directory: None,
             identity: None,
@@ -274,7 +277,10 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
                 argv: &argv,
                 label: "boot-test",
                 cgroup_procs: None,
-                capture_output: false,
+                standard_input: StandardInput::Inherit,
+                standard_output: StandardOutput::Inherit,
+                standard_error: StandardOutput::Inherit,
+                tty_path: None,
                 env: None,
                 working_directory: None,
                 identity: None,
@@ -339,6 +345,9 @@ fn run_loop(
 
     let mut events = Vec::with_capacity(MAX_EVENTS);
     let mut ticks: u64 = 0;
+    // Tick logging is opt-in (RUNIX_LOG_TICKS=1) so a long-running PID 1 does
+    // not spam the console every second and overwrite the login prompt.
+    let log_ticks = std::env::var_os("RUNIX_LOG_TICKS").is_some();
     let action;
 
     'outer: loop {
@@ -419,7 +428,9 @@ fn run_loop(
                 TOKEN_TIMER => {
                     let expirations = drain_timerfd(&timerfd)?;
                     ticks += expirations;
-                    log::info(format_args!("timer tick {ticks}"));
+                    if log_ticks {
+                        log::info(format_args!("timer tick {ticks}"));
+                    }
                     let now = Instant::now();
                     rt.logs.flush_drop_notices(now);
                     if let Some(sup) = supervisor.as_mut() {

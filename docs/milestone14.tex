@@ -1,0 +1,383 @@
+% ============================================================
+% runix Milestone 14 study notes: installer + real bootloader test
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\usepackage{fancyhdr}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  captionpos=b,
+  columns=fullflexible,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5}
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small \leftmark}
+\lhead{\small runix --- Milestone 14 (installer)}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{\Large\textbf{runix --- Milestone 14}\\[0.3em]\large Arch installer script and real-bootloader disk boot (UEFI + systemd-boot)}
+\author{runix development notes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+\noindent This milestone adds \texttt{scripts/install-runix-on-arch.sh}, an
+idempotent installer/updater for runix on an Arch Linux system (live \texttt{/}
+or a mounted target such as \texttt{/mnt}). It installs the static
+\texttt{runix}/\texttt{runixctl} binaries, man pages and completions, a native
+unit set (including \texttt{iwd}/\texttt{NetworkManager}/\texttt{dhcpcd},
+\texttt{seatd}, \texttt{elogind}, \texttt{polkit}, \texttt{udev},
+\texttt{docker}/\texttt{containerd} and \texttt{niri}), recreates
+\texttt{/etc/runix/enabled/} symlinks, leaves stock \texttt{/sbin/init}
+untouched, and generates a separate bootloader entry with
+\texttt{init=/sbin/runix} for both systemd-boot and GRUB.
+\texttt{scripts/virsh-arch-bootloader-test.sh} verifies the whole flow by
+installing into a fresh Arch rootfs, building a GPT disk with a vfat ESP and
+ext4 root, and booting it through OVMF UEFI + systemd-boot (no direct kernel
+boot). The test entry passed the full in-guest test (getty, udev, sysctl,
+cgroups, DHCP/DNS, pacman, Docker hello-world, runixctl poweroff) and a second
+normal-entry boot reached the \texttt{runix-arch login:} prompt.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{Installer: scripts/install-runix-on-arch.sh}
+
+\subsection{Usage}
+\begin{lstlisting}[language=bash, caption={Installing on live root or a mounted Arch target}]
+# live system
+sudo ./scripts/install-runix-on-arch.sh
+
+# mounted target (e.g. new Arch partition mounted at /mnt)
+sudo ./scripts/install-runix-on-arch.sh /mnt
+\end{lstlisting}
+The script is idempotent: every file is overwritten in place, enabled symlinks
+are recreated only for the managed unit set, and running it twice produces the
+same layout. It requires root and warns if the target's
+\texttt{/etc/os-release} does not contain \texttt{ID=arch}.
+
+Environment overrides:
+\begin{itemize}[nosep]
+  \item \texttt{RUNIX\_BIN}, \texttt{RUNIXCTL\_BIN}: binary paths (default
+        \texttt{target/x86\_64-unknown-linux-musl/release/runix} and
+        \texttt{.../runixctl});
+  \item \texttt{RUNIX\_SESSION\_USER}, \texttt{RUNIX\_SESSION\_UID},
+        \texttt{RUNIX\_SESSION\_GID}: desktop session user (defaults to uid 1000
+        from target \texttt{/etc/passwd}, else \texttt{arch}/1000);
+  \item \texttt{RUNIX\_NETWORK}: \texttt{dhcpcd} (default),
+        \texttt{networkmanager}, \texttt{iwd}, or a space-separated combination;
+  \item \texttt{RUNIX\_ROOT\_UUID}, \texttt{RUNIX\_ROOTFLAGS},
+        \texttt{RUNIX\_EXTRA\_CMDLINE}: overrides for bootloader entry values;
+  \item \texttt{RUNIX\_SKIP\_BOOTLOADER=1}: do not generate bootloader files.
+\end{itemize}
+
+\subsection{What it installs}
+\begin{itemize}[nosep]
+  \item \texttt{/sbin/runix} and \texttt{/usr/bin/runixctl} (static musl);
+  \item man pages and completions via \texttt{scripts/install-docs.sh};
+  \item native units into \texttt{/etc/runix/system/}:
+        \texttt{user-runtime-dir.service},
+        \texttt{journald.service}, \texttt{dbus-broker.service},
+        \texttt{modules-load.service}, \texttt{sysctl.service},
+        \texttt{udev.service}, \texttt{udev-trigger.service},
+        \texttt{seatd.service}, \texttt{elogind.service},
+        \texttt{polkit.service}, \texttt{control-socket-perms.service},
+        \texttt{network.service} (dhcpcd),
+        \texttt{iwd.service}, \texttt{NetworkManager.service},
+        \texttt{containerd.service}, \texttt{docker.service},
+        \texttt{niri.service}, \texttt{sway.service},
+        \texttt{getty-tty1.service};
+  \item enabled symlinks in \texttt{/etc/runix/enabled/} for the core set
+        (\texttt{user-runtime-dir}, \texttt{journald}, \texttt{dbus-broker},
+        \texttt{modules-load}, \texttt{sysctl}, \texttt{udev},
+        \texttt{udev-trigger}, \texttt{seatd}, \texttt{elogind},
+        \texttt{polkit}, \texttt{control-socket-perms}, \texttt{getty-tty1}),
+        plus networking per \texttt{RUNIX\_NETWORK} (default
+        \texttt{network.service}), real Arch \texttt{sshd.service} +
+        \texttt{sshdgenkeys.service} when present, \texttt{containerd.service}
+        + \texttt{docker.service} when Docker is installed, and
+        \texttt{niri.service} when niri is installed. On the test target this is
+        18 enabled units.
+  \item \texttt{/usr/bin/runix-dbus-broker} wrapper for
+        \texttt{dbus-broker-launch} using \texttt{systemd-socket-activate}.
+\end{itemize}
+
+\subsection{Bootloader entries: separate runix entry, stock init untouched}
+\texttt{/sbin/init} is never modified (on Arch it stays
+\texttt{../lib/systemd/systemd}). The script detects the root filesystem UUID
+(and btrfs \texttt{subvol=} if present), the kernel/initramfs in
+\texttt{/boot}, and writes:
+\begin{itemize}[nosep]
+  \item \textbf{systemd-boot:}
+        \texttt{<ESP>/loader/entries/runix-arch.conf} with
+        \texttt{title runix on Arch Linux},
+        \texttt{linux /vmlinuz-linux}, \texttt{initrd /initramfs-linux.img} and
+        \texttt{options root=UUID=<root> rw init=/sbin/runix console=tty0}
+        (kernel/initrd are copied into the ESP if the ESP is not
+        \texttt{/boot}); existing entries remain untouched so the stock Arch
+        entry is still available.
+  \item When \texttt{/boot} is a separate filesystem (for example the ESP mounted at \texttt{/boot} with systemd-boot), the GRUB snippet searches the UUID of the filesystem mounted at \texttt{<target>/boot} for the kernel/initramfs while still passing \texttt{root=UUID=<root>} for the root filesystem; the systemd-boot entry uses ESP-relative paths.
+  \item \textbf{GRUB:} writes \texttt{<target>/etc/grub.d/41\_runix}
+        (executable, contains a menuentry with \texttt{search --fs-uuid},
+        \texttt{linux /boot/vmlinuz-linux ... init=/sbin/runix} and
+        \texttt{initrd /boot/initramfs-linux.img}), and prints the same snippet
+        for the GRUB that owns the boot menu (e.g.\ Fedora's
+        \texttt{/etc/grub.d/40\_custom}, followed by
+        \texttt{sudo grub2-mkconfig -o /boot/grub2/grub.cfg}). This allows
+        dual-boot: stock systemd entry vs runix entry.
+\end{itemize}
+
+\section{Real-Bootloader Disk Test}
+
+\subsection{Test script}
+\texttt{scripts/virsh-arch-bootloader-test.sh}:
+\begin{enumerate}[nosep]
+  \item runs \texttt{scripts/install-runix-on-arch.sh} under a user namespace
+        against the fresh Arch rootfs (\texttt{target/arch/rootfs}) with a
+        fixed root UUID and \texttt{RUNIX\_EXTRA\_CMDLINE="console=ttyS0 quiet
+        loglevel=0 net.ifnames=0"}; verifies \texttt{/sbin/init} still points
+        to \texttt{../lib/systemd/systemd};
+  \item builds a 300\,MiB vfat ESP containing systemd-boot
+        (\texttt{EFI/BOOT/BOOTX64.EFI}), the Arch kernel/initramfs, the
+        installer-generated \texttt{runix-arch.conf}, and a
+        \texttt{runix-arch-test.conf} copy with \texttt{runix.boot\_test=1};
+  \item builds a 5\,GiB ext4 root partition with UUID
+        \texttt{11111111-2222-3333-4444-555555555555} using
+        \texttt{fakeroot + mke2fs -d};
+  \item assembles a GPT disk image with the ESP and root partitions and boots
+        it through OVMF UEFI firmware (\texttt{/usr/share/edk2/ovmf/OVMF\_CODE.fd}
+        + \texttt{OVMF\_VARS.fd}) and systemd-boot --- no \texttt{<kernel>} or
+        \texttt{<initrd>} on the libvirt domain;
+  \item waits for the disk-booted runix VM to power off and asserts the full
+        in-guest test from \texttt{runix.boot\_test=1};
+  \item boots a second time with the generated normal entry
+        \texttt{runix-arch.conf} (no boot test), waits for
+        \texttt{getty-tty1.service}, and captures
+        \texttt{target/runix-arch-bootloader-login.png} with
+        \texttt{virsh screenshot}.
+\end{enumerate}
+
+\subsection{Result}
+The systemd-boot menu itself appeared on the serial console and loaded the
+runix entry; runix then booted from disk as PID~1. All assertions passed:
+\begin{lstlisting}[caption={Bootloader test result}]
+PASS: target /sbin/init still points to systemd
+== [3/5] UEFI boot with systemd-boot, default runix-arch-test.conf (runix.boot_test=1)
+domain runix-arch-bootloader-test powered off
+== [4/5] assertions from the disk-booted runix VM
+PASS: found 'runix: runix '
+PASS: found 'loaded 18 unit(s)'
+PASS: found 'started journald.service (pid '
+PASS: found 'started dbus-broker.service (pid '
+PASS: found 'started elogind.service (pid '
+PASS: found 'started polkit.service (pid '
+PASS: found 'started modules-load.service (pid '
+PASS: found 'started sysctl.service (pid '
+PASS: found 'started udev.service (pid '
+PASS: found 'started udev-trigger.service (pid '
+PASS: found 'started seatd.service (pid '
+PASS: found 'started network.service (pid '
+PASS: found 'started getty-tty1.service (pid '
+PASS: found 'started containerd.service (pid '
+PASS: found 'started docker.service (pid '
+PASS: found 'started sshdgenkeys.service (pid '
+PASS: found 'started sshd.service (pid '
+PASS: found 'sshd.service: readiness received (READY=1)'
+PASS: found 'INTERACTIVE_TEST: runtime dir ok'
+PASS: found 'INTERACTIVE_TEST: udev ok'
+PASS: found 'INTERACTIVE_TEST: sysctl ok'
+PASS: found 'INTERACTIVE_TEST: cgroup controllers ok'
+PASS: found 'INTERACTIVE_TEST: network ok'
+PASS: found 'INTERACTIVE_TEST: resolv ok'
+PASS: found 'INTERACTIVE_TEST: dns ok'
+PASS: found 'INTERACTIVE_TEST: pacman sync ok'
+PASS: found 'INTERACTIVE_TEST: package install ok (sl='
+PASS: found 'INTERACTIVE_TEST: docker daemon ok'
+PASS: found 'INTERACTIVE_TEST: docker run ok'
+PASS: found 'INTERACTIVE_TEST: docker: Hello from Docker!'
+PASS: found 'INTERACTIVE_TEST: PASSED'
+PASS: found 'control request POWEROFF -> OK'
+PASS: found 'control requested shutdown (PowerOff)'
+PASS: found 'calling reboot syscall (PowerOff)'
+PASS: niri.service did not crash-loop
+== BOOTLOADER TEST (runix.boot_test=1) PASSED
+== [5/5] second UEFI boot with generated normal entry runix-arch.conf + login screenshot
+PASS: login screenshot .../target/runix-arch-bootloader-login.png captured
+== BOOTLOADER TEST PASSED
+\end{lstlisting}
+The login screenshot shows:
+\begin{lstlisting}[caption={Screenshot of the normal systemd-boot entry boot}]
+Arch Linux 7.3.8-arch1-1 (tty1)
+runix-arch login:
+\end{lstlisting}
+
+\section{Your Host Disk Questions}
+
+\subsection{Shrinking the btrfs Void partition to make room}
+Yes, you can non-destructively make room by shrinking the btrfs filesystem on
+\texttt{nvme0n1p4} and the partition, then creating a new partition for Arch,
+without deleting Void. Requirements and cautions:
+\begin{enumerate}[nosep]
+  \item Back up anything important first. Partition edits are not undoable.
+  \item You cannot shrink a btrfs filesystem below its allocated data. Free
+        space must exist; \texttt{df} showed 133.4\,G free and 26\% used on
+        \texttt{/mnt} (\texttt{nvme0n1p4}).
+  \item Shrink the filesystem while it is mounted (e.g. from Fedora):
+        \texttt{sudo btrfs filesystem resize -50G /mnt}. Then unmount
+        \texttt{/mnt} and shrink the partition end (for example with
+        \texttt{parted /dev/nvme0n1 resizepart 4 <newend>} or GParted from a
+        live USB) and create a new partition in the freed space. Doing the
+        partition resize while the partition is unmounted is safer; many tools
+        refuse to resize a mounted partition.
+  \item Alternatively, if you only need a test, use a large qcow2/raw file or a
+        second disk instead of touching your Void installation.
+  \item Void can later grow back (\texttt{resize2fs}-equivalent is
+        \texttt{btrfs filesystem resize max /mnt} + grow partition), but only
+        if the new Arch partition is removed again.
+\end{enumerate}
+
+\subsection{Is GRUB tied to the init system?}
+No. GRUB is a bootloader: it reads its config, loads a kernel and initramfs,
+and passes the kernel command line. It does not care whether the kernel runs
+systemd, runix, runit or OpenRC. The Fedora GRUB that owns your boot menu can
+boot Arch with either:
+\begin{itemize}[nosep]
+  \item the normal Arch entry (no \texttt{init=} override) $\to$ stock systemd;
+  \item a separate \texttt{runix} entry with \texttt{init=/sbin/runix}
+        $\to$ runix as PID~1.
+\end{itemize}
+Because \texttt{/sbin/init} is preserved, switching between stock Arch and runix
+is just selecting the corresponding entry in the boot menu. Kernel updates on
+Arch are picked up as long as the GRUB/systemd-boot entry points to
+\texttt{/boot/vmlinuz-linux} and \texttt{/boot/initramfs-linux.img}; regenerating
+Fedora's GRUB is only needed when entries themselves change.
+
+\section{Direct Partition Write (No USB / No Arch ISO)}
+If you already have an empty ESP and root partition, you can skip the Arch ISO
+entirely and write the validated Arch interactive rootfs image directly:
+\begin{lstlisting}[language=bash, caption={Writing the prebuilt Arch image to existing partitions}]
+sudo ./scripts/write-arch-image-to-partitions.sh /dev/nvme0n1p6 /dev/nvme0n1p5
+\end{lstlisting}
+\texttt{scripts/write-arch-image-to-partitions.sh <root-part> <esp-part>
+[--yes]}:
+\begin{enumerate}[nosep]
+  \item checks that both devices exist, are different, are not mounted, and that
+        the root partition is at least as large as the 5\,GiB virtual image;
+        requires typing \texttt{YES} unless \texttt{--yes} or
+        \texttt{RUNIX\_YES=1} is given;
+  \item converts \texttt{target/arch/runix-desktop-interactive.qcow2} to raw and
+        writes it to the root partition with \texttt{dd
+        conv=fsync,notrunc}, then runs \texttt{e2fsck -f -y} and
+        \texttt{resize2fs} so the ext4 filesystem fills the whole partition;
+  \item formats the ESP as FAT32 (label \texttt{ARCHESP}) and writes
+        \texttt{EFI/BOOT/BOOTX64.EFI} (systemd-boot), the Arch kernel and
+        initramfs, plus two systemd-boot entries:
+        \begin{itemize}[nosep]
+          \item \texttt{runix-arch.conf}: \texttt{init=/sbin/runix}
+          \item \texttt{arch-stock.conf}: no \texttt{init=} override (stock systemd
+                via the untouched \texttt{/sbin/init})
+        \end{itemize}
+        Both use \texttt{root=UUID=<root> rw ... net.ifnames=0};
+  \item registers a UEFI NVRAM boot entry with \texttt{efibootmgr} when run as
+        root against real block devices (otherwise instructions to pick the
+        ARCHESP entry in the firmware boot menu);
+  \item prints the ESP layout and an optional Fedora GRUB \texttt{menuentry}
+        snippet.
+\end{enumerate}
+Tested with temporary regular files (6\,GiB root + 300\,MiB ESP): exit~0, the
+ESP contains \texttt{EFI/BOOT/BOOTX64.EFI}, \texttt{loader/loader.conf},
+\texttt{loader/entries/runix-arch.conf} and \texttt{arch-stock.conf}, and
+\texttt{resize2fs} grew the ext4 filesystem from 1310720 to 1572864 4K blocks.
+Writing to real block devices was not performed from this session.
+
+The script also keeps the firmware boot entries tidy: before calling
+\texttt{efibootmgr -c} it deletes every existing UEFI entry labelled
+\texttt{Arch Linux (runix)}, so re-running the script does not accumulate
+duplicate boot entries (efibootmgr creates a new entry on every \texttt{-c}).
+The current host already had two such entries from two runs; removing the stale
+one is \texttt{sudo efibootmgr -b 0001 -B} (keep the one that is in
+\texttt{BootOrder}).
+
+\section{Console Noise and Boot Time}
+\subsection{Timer tick spam fix}
+The event loop previously logged \texttt{runix: timer tick N} on every timerfd
+expiration (default every 1000\,ms, forever), which overwrote the tty1 login
+prompt on a real console. It is now opt-in via \texttt{RUNIX\_LOG\_TICKS=1}
+(\texttt{crates/runix/src/event\_loop.rs}); normal runix startup, warnings and
+errors are still printed. The man page documents the variable in an
+\texttt{ENVIRONMENT} section. Tier~2 tests pass \texttt{RUNIX\_LOG\_TICKS=1}
+on the kernel command line and still see \texttt{timer tick 1} (21/21 PASS).
+\subsection{Boot timing}
+The earlier ``1.5\,s'' figure was kernel time to \texttt{Run /init as init
+process} in the 1.4\,MB busybox initramfs direct-boot test, not a full cold boot.
+Timed measurements on the UEFI disk image:
+\begin{lstlisting}[caption={Measured boot times}]
+full UEFI disk boot with systemd-boot timeout 4s:
+  virsh create -> getty started: 13.06s
+  (with timeout 2s earlier: 11.02s, so the menu timeout is linear)
+post-menu only (same rootfs, direct kernel + Arch initramfs, no firmware/menu):
+  start -> first runix line:    4.23s
+  start -> entering event loop: 4.29s
+  start -> getty started:       4.39s
+timer tick lines in normal boot serial: 0
+\end{lstlisting}
+So after the boot menu, the guest takes about 4.4\,s to reach getty in this VM:
+Arch's 53\,MiB mkinitcpio initramfs (which runs systemd in early userspace
+before \texttt{switch\_root}) and starting 18 services (Docker/containerd, udev,
+elogind, polkit, journald, dbus-broker, sshd, getty) dominate.
+\texttt{runix} itself takes about 0.1\,s from its first log line to entering the
+event loop and spawning services. The generated entries use \texttt{timeout 4}
+and \texttt{quiet loglevel=0}: kernel printk is fully hidden, while runix's own
+log lines still go to \texttt{/dev/console} because runix writes directly to it.
+Lowering the menu timeout, not auto-starting Docker, or building a lean
+initramfs are the main ways to make this faster.
+
+\section{Remaining Gaps}
+\begin{itemize}[nosep]
+  \item The GRUB entry is generated and printed but the automated disk-boot
+        verification used systemd-boot (UEFI); GRUB boot from the generated
+        entry should be checked on the real partition.
+  \item The installer installs unit files and warns about missing packages,
+        but does not run \texttt{pacman} itself; install packages
+        (\texttt{elogind}, \texttt{polkit}, \texttt{seatd}, \texttt{dhcpcd},
+        \texttt{docker}, \texttt{niri}, \texttt{iwd}/\texttt{NetworkManager} if
+        wanted) before or after.
+  \item The interactive login/getty works with \texttt{pam\_elogind} configured;
+        starting a full desktop from a real PAM login session (instead of
+        runix's direct \texttt{User=} unit) is still an open verification item.
+  \item Real 50\,GB partition test and Fedora GRUB integration are the next
+        step and were not performed on the host from this session.
+\end{itemize}
+
+\section{Conclusion}
+\noindent The installer script is ready for a real Arch target and was tested on
+a fresh VM with a real UEFI systemd-boot bootloader and disk-only boot. Stock
+\texttt{/sbin/init} remains intact, a separate \texttt{init=/sbin/runix} entry
+is generated for both systemd-boot and GRUB, and the disk-booted runix system
+passes the complete 18-unit dev test including Docker, pacman and clean poweroff.
+
+\end{document}

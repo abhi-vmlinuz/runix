@@ -1,18 +1,17 @@
 # Auto state (machine-written; do not edit)
 - host: fedora
-- time: 2026-12-25T11:18:20Z
-- branch: main
-- head: 43f68a9 fix: set runix-arch hostname before starting getty
+- time: 2026-12-25T22:36:56Z
+- branch: feat/arch-dev-ready
+- head: 3a40a84 chore(continuity): prepare handoff and mark DMS+niri session verified
 ## Changed files (staged or unstaged)
 M  .continuity/ISSUES.md
 M  .continuity/PROGRESS.md
-M  .continuity/sessions/2026-12-25-1700-fedora.md
 ## Recent commits
-43f68a9 fix: set runix-arch hostname before starting getty
-8d00465 chore(continuity): record socket activation deferral and DMS next steps
-326a7f6 chore(continuity): record interactive Arch VM validation
-afe5161 feat: add interactive getty, DHCP and pacman test to Arch VM
-2fab1cc chore(continuity): record XFCE/elogind desktop validation
-a87b500 feat: add XFCE/X11 desktop with elogind and power actions on Arch
-896f7ce chore(continuity): record Arch desktop Wayland validation
-ad8e97b feat: run unprivileged Wayland sessions on Arch with runix
+3a40a84 chore(continuity): prepare handoff and mark DMS+niri session verified
+f4032a4 chore(continuity): record DMS doctor findings and working niri+DMS state
+f2bfa86 feat: redesign status overview and per-unit status with failure details
+42d6795 feat: add in-place patch script for existing Arch runix root
+e33b950 fix: reset service umask, use mtools for ESP sync, and report service failure causes
+a35b688 fix: preserve setuid bits in Arch image and load uinput for keyd
+4c97722 feat: on-demand unit loading, per-unit status, firmware and boot sync
+4c1956a fix: generic dhcpcd manager networking, bash-completion, and quiet READY wait

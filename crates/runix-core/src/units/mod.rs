@@ -132,6 +132,56 @@ impl fmt::Display for RestartPolicy {
     }
 }
 
+/// Supported `StandardInput=` values.
+///
+/// `tty`, `tty-force` and `tty-fail` all connect standard input to the
+/// terminal named by `TTYPath=` (default `/dev/console`) in a fresh session,
+/// making it the child's controlling terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StandardInput {
+    #[default]
+    Null,
+    Tty,
+    Inherit,
+}
+
+impl fmt::Display for StandardInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            StandardInput::Null => "null",
+            StandardInput::Tty => "tty",
+            StandardInput::Inherit => "inherit",
+        };
+        f.write_str(s)
+    }
+}
+
+/// Supported `StandardOutput=` / `StandardError=` values.
+///
+/// `Capture` is the runix default: the stream is read through a non-blocking
+/// pipe and forwarded to the console with the unit name as prefix (what
+/// systemd would call `journal`). `Null` discards the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StandardOutput {
+    #[default]
+    Capture,
+    Null,
+    Tty,
+    Inherit,
+}
+
+impl fmt::Display for StandardOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            StandardOutput::Capture => "capture",
+            StandardOutput::Null => "null",
+            StandardOutput::Tty => "tty",
+            StandardOutput::Inherit => "inherit",
+        };
+        f.write_str(s)
+    }
+}
+
 /// One `EnvironmentFile=` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvironmentFile {
@@ -161,6 +211,11 @@ pub struct ServiceSection {
     pub environment: BTreeMap<String, String>,
     pub environment_files: Vec<EnvironmentFile>,
     pub pid_file: Option<String>,
+    pub standard_input: StandardInput,
+    pub standard_output: StandardOutput,
+    pub standard_error: StandardOutput,
+    /// `TTYPath=` used for tty standard streams (default `/dev/console`).
+    pub tty_path: Option<String>,
 }
 
 impl Default for ServiceSection {
@@ -181,6 +236,10 @@ impl Default for ServiceSection {
             environment: BTreeMap::new(),
             environment_files: Vec::new(),
             pid_file: None,
+            standard_input: StandardInput::Null,
+            standard_output: StandardOutput::Capture,
+            standard_error: StandardOutput::Capture,
+            tty_path: None,
         }
     }
 }
@@ -467,6 +526,10 @@ struct RawUnit {
     group: Option<String>,
     working_directory: Option<String>,
     pid_file: Option<String>,
+    standard_input: StandardInput,
+    standard_output: StandardOutput,
+    standard_error: StandardOutput,
+    tty_path: Option<String>,
     raw_environment: Vec<(usize, Option<String>)>,
     raw_environment_files: Vec<(usize, String)>,
     wanted_by: Vec<String>,
@@ -497,6 +560,10 @@ impl RawUnit {
             group: None,
             working_directory: None,
             pid_file: None,
+            standard_input: StandardInput::Null,
+            standard_output: StandardOutput::Capture,
+            standard_error: StandardOutput::Capture,
+            tty_path: None,
             raw_environment: Vec::new(),
             raw_environment_files: Vec::new(),
             wanted_by: Vec::new(),
@@ -650,6 +717,27 @@ impl RawUnit {
             "Group" => self.group = non_empty(value),
             "WorkingDirectory" => self.working_directory = non_empty(value),
             "PIDFile" => self.pid_file = non_empty(value),
+            "StandardInput" => match value {
+                "" | "null" => self.standard_input = StandardInput::Null,
+                "tty" | "tty-force" | "tty-fail" => self.standard_input = StandardInput::Tty,
+                "inherit" => self.standard_input = StandardInput::Inherit,
+                other => self
+                    .warnings
+                    .push(format!("unsupported StandardInput={other} ignored")),
+            },
+            "StandardOutput" => match parse_output_target(value) {
+                Some(target) => self.standard_output = target,
+                None => self
+                    .warnings
+                    .push(format!("unsupported StandardOutput={value} ignored")),
+            },
+            "StandardError" => match parse_output_target(value) {
+                Some(target) => self.standard_error = target,
+                None => self
+                    .warnings
+                    .push(format!("unsupported StandardError={value} ignored")),
+            },
+            "TTYPath" => self.tty_path = non_empty(value),
             "Environment" => {
                 if value.is_empty() {
                     self.raw_environment.push((line, None));
@@ -818,6 +906,10 @@ impl RawUnit {
                 environment,
                 environment_files,
                 pid_file: self.pid_file.map(|v| specs.expand(&v)),
+                standard_input: self.standard_input,
+                standard_output: self.standard_output,
+                standard_error: self.standard_error,
+                tty_path: self.tty_path.map(|v| specs.expand(&v)),
             },
             install: InstallSection { wanted_by },
             warnings,
@@ -830,6 +922,20 @@ fn non_empty(value: &str) -> Option<String> {
         None
     } else {
         Some(value.to_string())
+    }
+}
+
+fn parse_output_target(value: &str) -> Option<StandardOutput> {
+    match value {
+        // runix has no binary journal; the captured console log is its
+        // equivalent sink, so systemd's journal/kmsg destinations map there.
+        "" | "journal" | "journal+console" | "kmsg" | "kmsg+console" => {
+            Some(StandardOutput::Capture)
+        }
+        "null" => Some(StandardOutput::Null),
+        "tty" => Some(StandardOutput::Tty),
+        "inherit" => Some(StandardOutput::Inherit),
+        _ => None,
     }
 }
 
@@ -1297,6 +1403,60 @@ TimeoutStopSec=2s
                 key: "TimeoutStopSec",
                 value: "later".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn standard_stream_directives() {
+        let text = r#"
+[Service]
+ExecStart=/bin/true
+StandardInput=tty
+StandardOutput=tty
+StandardError=null
+TTYPath=/dev/tty1
+"#;
+        let unit = parse_unit("getty.service", text).unwrap();
+        assert_eq!(unit.service.standard_input, StandardInput::Tty);
+        assert_eq!(unit.service.standard_output, StandardOutput::Tty);
+        assert_eq!(unit.service.standard_error, StandardOutput::Null);
+        assert_eq!(unit.service.tty_path.as_deref(), Some("/dev/tty1"));
+        assert!(unit.warnings.is_empty());
+
+        // systemd journal/kmsg destinations map to runix's captured console log
+        let unit = parse_unit(
+            "app.service",
+            "[Service]\nExecStart=/bin/true\nStandardOutput=journal\nStandardError=kmsg\n",
+        )
+        .unwrap();
+        assert_eq!(unit.service.standard_output, StandardOutput::Capture);
+        assert_eq!(unit.service.standard_error, StandardOutput::Capture);
+
+        let unit = parse_unit(
+            "getty.service",
+            "[Service]\nExecStart=/bin/true\nStandardInput=tty-force\nStandardOutput=inherit\n",
+        )
+        .unwrap();
+        assert_eq!(unit.service.standard_input, StandardInput::Tty);
+        assert_eq!(unit.service.standard_output, StandardOutput::Inherit);
+
+        // Unsupported values warn and leave the defaults intact
+        let unit = parse_unit(
+            "app.service",
+            "[Service]\nExecStart=/bin/true\nStandardInput=file:/tmp/in\nStandardOutput=file:/tmp/out\n",
+        )
+        .unwrap();
+        assert_eq!(unit.service.standard_input, StandardInput::Null);
+        assert_eq!(unit.service.standard_output, StandardOutput::Capture);
+        assert!(
+            unit.warnings
+                .iter()
+                .any(|w| w.contains("unsupported StandardInput=file:/tmp/in"))
+        );
+        assert!(
+            unit.warnings
+                .iter()
+                .any(|w| w.contains("unsupported StandardOutput=file:/tmp/out"))
         );
     }
 

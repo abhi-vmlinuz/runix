@@ -70,6 +70,8 @@ pub struct Service {
     pub state: ServiceState,
     pub pid: Option<u32>,
     pub cgroup_dir: Option<PathBuf>,
+    /// Exit status of the last tracked main process, reported by status.
+    last_exit: Option<ChildExit>,
     /// Remaining `ExecStart=` lines of a `Type=oneshot` unit.
     pending_exec: VecDeque<ExecCommand>,
     // Startup progress
@@ -104,6 +106,7 @@ impl Service {
             state: ServiceState::Stopped,
             pid: None,
             cgroup_dir: None,
+            last_exit: None,
             pending_exec: VecDeque::new(),
             pre_index: 0,
             pre_pid: None,
@@ -121,15 +124,6 @@ impl Service {
             stop_requested: false,
             started_once: false,
         }
-    }
-
-    /// State summary used by `runixctl status`.
-    pub fn status_line(&self) -> String {
-        let pid = self
-            .pid
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        format!("{} state={} pid={}", self.unit.name, self.state, pid)
     }
 
     fn start_timeout(&self) -> Duration {
@@ -217,6 +211,269 @@ impl Supervisor {
             loader,
             enabled_dir,
         })
+    }
+
+    /// Load a unit from the unit directories into the running supervisor if it
+    /// is not already loaded, recomputing the ordering graph. Required and
+    /// wanted dependencies that exist on disk are loaded too.
+    fn ensure_unit_loaded(&mut self, name: &str) -> Result<(), String> {
+        let mut visiting = BTreeSet::new();
+        self.ensure_unit_loaded_inner(name, &mut visiting)
+    }
+
+    fn ensure_unit_loaded_inner(
+        &mut self,
+        name: &str,
+        visiting: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        if self.services.contains_key(name) || !visiting.insert(name.to_string()) {
+            return Ok(());
+        }
+        let unit = self.loader.load(name).map_err(|err| err.to_string())?;
+        let deps: Vec<String> = unit
+            .unit
+            .requires
+            .iter()
+            .chain(unit.unit.wants.iter())
+            .cloned()
+            .collect();
+        self.add_loaded_unit(unit)?;
+        for dep in deps {
+            if !self.services.contains_key(&dep) && self.loader.find_unit_file(&dep).is_some() {
+                self.ensure_unit_loaded_inner(&dep, visiting)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Add one parsed unit to the supervisor, rebuild ordering/dependencies
+    /// and register it in the services map.
+    fn add_loaded_unit(&mut self, unit: Unit) -> Result<(), String> {
+        let name = unit.name.clone();
+        for warning in &unit.warnings {
+            log::warn(format_args!("{}: {warning}", unit.name));
+        }
+        let mut units: Vec<Unit> = self.services.values().map(|s| s.unit.clone()).collect();
+        units.push(unit);
+        let graph = UnitGraph::from_units(units);
+        let order = match graph.start_order() {
+            Ok(order) => order,
+            Err(GraphError::Cycle { path }) => {
+                return Err(format!("dependency cycle: {}", path.join(" -> ")));
+            }
+        };
+        let mut predecessors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (before, after) in graph.ordering_edges() {
+            predecessors
+                .entry(after.clone())
+                .or_default()
+                .push(before.clone());
+        }
+        for (unit_name, dep, kind) in graph.missing_requirements() {
+            let verb = match kind {
+                RequirementKind::Requires => "requires",
+                RequirementKind::Wants => "wants",
+            };
+            log::warn(format_args!("{unit_name} {verb} missing unit {dep}"));
+        }
+        let loaded = graph
+            .units()
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| format!("unit not found: {name}"))?;
+        self.services.insert(name, Service::new(loaded));
+        self.order = order;
+        self.predecessors = predecessors;
+        Ok(())
+    }
+
+    /// Overview table plus a state-count summary for `runixctl status`.
+    fn status_overview_lines(&self) -> Vec<String> {
+        let mut rows: Vec<(String, String, String, String)> = Vec::new();
+        for name in &self.order {
+            let Some(service) = self.services.get(name) else {
+                continue;
+            };
+            let pid = service
+                .pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let description = service.unit.unit.description.clone().unwrap_or_default();
+            rows.push((
+                service.unit.name.clone(),
+                service.state.to_string(),
+                pid,
+                description,
+            ));
+        }
+        let unit_w = rows
+            .iter()
+            .map(|(unit, _, _, _)| unit.len())
+            .chain(std::iter::once("UNIT".len()))
+            .max()
+            .unwrap_or(4);
+        let state_w = rows
+            .iter()
+            .map(|(_, state, _, _)| state.len())
+            .chain(std::iter::once("STATE".len()))
+            .max()
+            .unwrap_or(5);
+        let pid_w = rows
+            .iter()
+            .map(|(_, _, pid, _)| pid.len())
+            .chain(std::iter::once("PID".len()))
+            .max()
+            .unwrap_or(3);
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "{:<unit_w$}  {:<state_w$}  {:>pid_w$}  DESCRIPTION",
+            "UNIT", "STATE", "PID"
+        ));
+        for (unit, state, pid, description) in &rows {
+            lines.push(format!(
+                "{unit:<unit_w$}  {state:<state_w$}  {pid:>pid_w$}  {description}"
+            ));
+        }
+        let count = |target: ServiceState| {
+            self.order
+                .iter()
+                .filter_map(|name| self.services.get(name))
+                .filter(|service| service.state == target)
+                .count()
+        };
+        let running = count(ServiceState::Running);
+        let starting = count(ServiceState::Starting);
+        let stopping = count(ServiceState::Stopping);
+        let stopped = count(ServiceState::Stopped);
+        let failed = count(ServiceState::Failed);
+        let total = self.order.len();
+        let mut parts: Vec<String> = Vec::new();
+        for (n, label) in [
+            (running, "running"),
+            (starting, "starting"),
+            (stopping, "stopping"),
+            (stopped, "stopped"),
+            (failed, "failed"),
+        ] {
+            if n > 0 {
+                parts.push(format!("{n} {label}"));
+            }
+        }
+        let noun = if total == 1 { "unit" } else { "units" };
+        if parts.is_empty() {
+            lines.push(format!("Summary: {total} {noun}"));
+        } else {
+            lines.push(format!("Summary: {total} {noun} ({})", parts.join(", ")));
+        }
+        for name in &self.order {
+            if let Some(service) = self.services.get(name)
+                && service.state == ServiceState::Failed
+            {
+                let cause = service
+                    .last_exit
+                    .map(|exit| exit.describe())
+                    .unwrap_or_else(|| "no exit status (see boot log)".to_string());
+                lines.push(format!("Failed: {name}: {cause}"));
+            }
+        }
+        lines
+    }
+
+    /// Detailed, human-readable status lines for one unit.
+    fn unit_status_lines(&self, service: &Service, logs: &LogRegistry) -> Vec<String> {
+        let unit = &service.unit;
+        let mut lines = Vec::new();
+        lines.push(unit.name.clone());
+        lines.push(format!(
+            "  Description: {}",
+            unit.unit.description.as_deref().unwrap_or("-")
+        ));
+        lines.push(format!("  State:       {}", service.state));
+        lines.push(format!("  Type:        {}", unit.service.service_type));
+        lines.push(format!(
+            "  PID:         {}",
+            service
+                .pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+        lines.push(format!(
+            "  Enabled:     {}",
+            if self.enabled_dir.join(&unit.name).exists() {
+                "yes"
+            } else {
+                "no"
+            }
+        ));
+        if let Some(path) = self.loader.find_unit_file(&unit.name) {
+            lines.push(format!("  Unit file:   {}", path.display()));
+        }
+        let exec = unit
+            .service
+            .exec_start
+            .first()
+            .map(|cmd| cmd.argv.join(" "))
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(format!("  ExecStart:   {exec}"));
+        lines.push(format!(
+            "  User:        {}",
+            unit.service.user.as_deref().unwrap_or("root")
+        ));
+        lines.push(format!(
+            "  Group:       {}",
+            unit.service.group.as_deref().unwrap_or("root")
+        ));
+        if let Some(dir) = &unit.service.working_directory {
+            lines.push(format!("  Working dir: {dir}"));
+        }
+        lines.push(format!(
+            "  Standard:    stdin={} stdout={} stderr={}",
+            unit.service.standard_input, unit.service.standard_output, unit.service.standard_error
+        ));
+        if let Some(tty) = &unit.service.tty_path {
+            lines.push(format!("  TTY path:    {tty}"));
+        }
+        lines.push(format!(
+            "  Restart:     {} ({}), consecutive restarts: {}",
+            unit.service.restart,
+            format_interval(unit.service.restart_sec),
+            service.consecutive_restarts
+        ));
+        lines.push(format!(
+            "  Last exit:   {}",
+            service
+                .last_exit
+                .map(|exit| exit.describe())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+        if let Some(cg) = &service.cgroup_dir {
+            lines.push(format!("  Cgroup:      {}", cg.display()));
+        }
+        lines.push("  Dependencies:".to_string());
+        lines.push(format!(
+            "    Requires: {}",
+            format_unit_list(&unit.unit.requires)
+        ));
+        lines.push(format!(
+            "    Wants:    {}",
+            format_unit_list(&unit.unit.wants)
+        ));
+        lines.push(format!(
+            "    After:    {}",
+            format_unit_list(&unit.unit.after)
+        ));
+        lines.push(format!(
+            "    Before:   {}",
+            format_unit_list(&unit.unit.before)
+        ));
+        let recent = logs.recent_lines(&unit.name);
+        if !recent.is_empty() {
+            lines.push("  Recent output:".to_string());
+            for line in recent {
+                lines.push(format!("    {line}"));
+            }
+        }
+        lines
     }
 
     /// Take a pending power action requested via the control socket.
@@ -469,17 +726,22 @@ impl Supervisor {
     ) -> Response {
         let grace = rt.stop_grace;
         match request {
-            Request::Status => {
-                let lines: Vec<String> = self
-                    .order
-                    .iter()
-                    .filter_map(|name| self.services.get(name))
-                    .map(Service::status_line)
-                    .collect();
-                Response::Ok(lines)
+            Request::Status => Response::Ok(self.status_overview_lines()),
+            Request::StatusUnit(unit) => {
+                let name = runix_core::units::normalize_unit_name(unit);
+                if let Err(err) = self.ensure_unit_loaded(&name) {
+                    return Response::Err(err);
+                }
+                let Some(service) = self.services.get(&name) else {
+                    return Response::Err(format!("unit not found: {name}"));
+                };
+                Response::Ok(self.unit_status_lines(service, &rt.logs))
             }
             Request::Start(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);
+                if let Err(err) = self.ensure_unit_loaded(&name) {
+                    return Response::Err(err);
+                }
                 let Some(service) = self.services.get(&name) else {
                     return Response::Err(format!("unit not found: {name}"));
                 };
@@ -513,8 +775,8 @@ impl Supervisor {
             }
             Request::Stop(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);
-                if !self.services.contains_key(&name) {
-                    return Response::Err(format!("unit not found: {name}"));
+                if let Err(err) = self.ensure_unit_loaded(&name) {
+                    return Response::Err(err);
                 }
                 self.begin_stop(&name, rt, grace, now);
                 let state = self
@@ -530,8 +792,8 @@ impl Supervisor {
             }
             Request::Restart(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);
-                if !self.services.contains_key(&name) {
-                    return Response::Err(format!("unit not found: {name}"));
+                if let Err(err) = self.ensure_unit_loaded(&name) {
+                    return Response::Err(err);
                 }
                 if let Some(service) = self.services.get_mut(&name) {
                     service.restart_after_stop = true;
@@ -544,6 +806,9 @@ impl Supervisor {
                 let Some(path) = self.loader.find_unit_file(&name) else {
                     return Response::Err(format!("unit not found: {name}"));
                 };
+                if let Err(err) = self.ensure_unit_loaded(&name) {
+                    return Response::Err(err);
+                }
                 if let Err(err) = std::fs::create_dir_all(&self.enabled_dir) {
                     return Response::Err(format!(
                         "cannot create enabled dir {}: {err}",
@@ -777,6 +1042,7 @@ impl Supervisor {
                 {
                     let service = self.services.get_mut(&name).unwrap();
                     service.pid = None;
+                    service.last_exit = exit;
                 }
 
                 if self.services.get(&name).unwrap().stop_requested {
@@ -878,6 +1144,18 @@ impl Supervisor {
                     }
                 }
 
+                if !successful && !self.services.get(&name).unwrap().stop_requested {
+                    // Drain pending output first so the retained lines include
+                    // whatever the process wrote just before exiting.
+                    let _ = rt.logs.drain_all(&rt.epoll);
+                    let detail = exit
+                        .map(|e| e.describe())
+                        .unwrap_or_else(|| "without exit status".to_string());
+                    log::error(format_args!("{name}: main process {detail}"));
+                    for line in rt.logs.recent_lines(&name) {
+                        log::error(format_args!("{name}: last output: {line}"));
+                    }
+                }
                 {
                     let service = self.services.get_mut(&name).unwrap();
                     handle_service_exit(service, now, successful);
@@ -962,6 +1240,8 @@ impl Supervisor {
 
         service.start_limiter.record(now);
         service.stop_requested = false;
+        service.last_exit = None;
+        rt.logs.clear_recent(name);
         service.pending_exec.clear();
         service.pre_index = 0;
         service.pre_pid = None;
@@ -1081,7 +1361,7 @@ impl Supervisor {
                 match unit.service.service_type {
                     ServiceType::Notify => {
                         // Stay in Starting until READY=1.
-                        log::warn(format_args!("{name}: waiting for READY=1 on NOTIFY_SOCKET"));
+                        log::info(format_args!("{name}: waiting for READY=1 on NOTIFY_SOCKET"));
                     }
                     ServiceType::Forking => {
                         set_state(service, ServiceState::Running);
@@ -1481,7 +1761,10 @@ fn spawn_captured(
         argv: &cmd.argv,
         label,
         cgroup_procs: procs_path,
-        capture_output: true,
+        standard_input: unit.service.standard_input,
+        standard_output: unit.service.standard_output,
+        standard_error: unit.service.standard_error,
+        tty_path: unit.service.tty_path.as_deref().map(Path::new),
         env: Some(env),
         working_directory: unit.service.working_directory.as_deref().map(Path::new),
         identity: Some(identity),
@@ -1604,6 +1887,14 @@ fn format_interval(duration: Duration) -> String {
         format!("{}s", duration.as_secs())
     } else {
         format!("{}ms", duration.as_millis())
+    }
+}
+
+fn format_unit_list(list: &[String]) -> String {
+    if list.is_empty() {
+        "-".to_string()
+    } else {
+        list.join(" ")
     }
 }
 
@@ -1810,9 +2101,45 @@ mod tests {
     }
 
     #[test]
-    fn status_line_format() {
-        let service = Service::new(unit("a.service", "[Service]\nExecStart=/bin/true\n"));
-        assert_eq!(service.status_line(), "a.service state=stopped pid=-");
+    fn status_overview_and_unit_details_format() {
+        let units = vec![unit(
+            "a.service",
+            "[Unit]\nDescription=Alpha service\n[Service]\nExecStart=/bin/true\n",
+        )];
+        let sup = Supervisor::new(
+            units,
+            None,
+            loader(),
+            PathBuf::from("/nonexistent/runix-enabled"),
+        )
+        .unwrap();
+        let overview = sup.status_overview_lines();
+        assert!(overview[0].starts_with("UNIT"), "{overview:?}");
+        assert!(overview[0].contains("STATE"), "{overview:?}");
+        assert!(overview[0].contains("PID"), "{overview:?}");
+        assert!(overview[0].contains("DESCRIPTION"), "{overview:?}");
+        assert!(
+            overview.iter().any(|line| line.starts_with("a.service")
+                && line.contains("stopped")
+                && line.contains("Alpha service")),
+            "{overview:?}"
+        );
+        assert!(
+            overview.contains(&"Summary: 1 unit (1 stopped)".to_string()),
+            "{overview:?}"
+        );
+        let service = sup.services.get("a.service").unwrap();
+        let logs = LogRegistry::new();
+        let details = sup.unit_status_lines(service, &logs);
+        assert!(details.contains(&"a.service".to_string()), "{details:?}");
+        assert!(
+            details.contains(&"  State:       stopped".to_string()),
+            "{details:?}"
+        );
+        assert!(
+            details.iter().any(|line| line == "  Last exit:   -"),
+            "{details:?}"
+        );
     }
 
     #[test]

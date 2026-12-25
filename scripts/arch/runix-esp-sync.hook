@@ -1,0 +1,14 @@
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/modules/*/vmlinuz
+Target = usr/lib/firmware/*
+Target = usr/lib/initcpio/*
+Target = usr/lib/modules/*/extramodules/
+Target = usr/src/*/dkms.conf
+
+[Action]
+Description = Syncing kernel/initramfs to ARCHESP...
+When = PostTransaction
+Exec = /usr/local/bin/runix-sync-boot

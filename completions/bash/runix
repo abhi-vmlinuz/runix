@@ -1,0 +1,46 @@
+# bash completion for runix
+
+_runix_units() {
+    if command -v runixctl >/dev/null 2>&1; then
+        runixctl status 2>/dev/null | awk '{print $1}'
+    fi
+}
+
+_runix() {
+    local cur prev i opts
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    case "$prev" in
+        --unit-dir|--enabled-dir)
+            COMPREPLY=( $(compgen -d -- "$cur") )
+            return 0
+            ;;
+        --control-socket)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        --tick-ms|--stop-grace-ms)
+            return 0
+            ;;
+    esac
+
+    # Everything after "--" belongs to the spawned command, not to runix.
+    for ((i = 1; i < COMP_CWORD; i++)); do
+        if [[ "${COMP_WORDS[i]}" == "--" ]]; then
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+        fi
+    done
+
+    if [[ "$cur" == -* ]]; then
+        opts="--help -h --version -V --no-mounts --tick-ms --stop-grace-ms --unit-dir --enabled-dir --control-socket"
+        COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+        return 0
+    fi
+
+    COMPREPLY=( $(compgen -W "$(_runix_units)" -- "$cur") )
+}
+
+complete -F _runix runix

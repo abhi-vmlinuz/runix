@@ -21,7 +21,7 @@ ROOTFS_DIR="$WORK_DIR/rootfs"
 RAW_IMAGE="$WORK_DIR/arch-desktop.img"
 QCOW2_IMAGE="${1:-$WORK_DIR/rootfs-desktop.qcow2}"
 PACMAN_CACHE="$CACHE_DIR/pkgs"
-IMAGE_SIZE="${IMAGE_SIZE:-3072M}"
+IMAGE_SIZE="${IMAGE_SIZE:-5120M}"
 WM_COMPOSITOR="${WM_COMPOSITOR:-sway}"
 USER_NAME="arch"
 USER_UID=1000
@@ -52,7 +52,9 @@ if [ -d "$ROOTFS_DIR" ]; then
     rm -rf "$ROOTFS_DIR"
 fi
 mkdir -p "$ROOTFS_DIR"
-guestfish --ro -a "$ARCH_IMAGE" -i tar-out / - | tar -xf - -C "$ROOTFS_DIR"
+# Extract under fakeroot so setuid/setgid bits (sudo, su, passwd, mount, ...)
+# are preserved instead of being stripped by non-root tar extraction.
+guestfish --ro -a "$ARCH_IMAGE" -i tar-out / - | fakeroot -- tar -xf - -C "$ROOTFS_DIR"
 chmod u+w "$ROOTFS_DIR"
 rm -f "$ROOTFS_DIR/etc/resolv.conf"
 cp /etc/resolv.conf "$ROOTFS_DIR/etc/resolv.conf"
@@ -84,7 +86,8 @@ if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
         niri sway swaybg foot foot-terminfo ttf-dejavu mesa seatd grim \
         xorg-server xorg-xinit xf86-video-vesa xf86-input-libinput \
         xfce4-session xfwm4 xfce4-panel xfce4-settings xfce4-terminal \
-        xfdesktop thunar polkit polkit-gnome dbus kexec-tools dhcpcd
+        xfdesktop thunar polkit polkit-gnome dbus kexec-tools dhcpcd docker \
+        bash-completion linux-firmware mtools
 ' >"$WORK_DIR/pacman.log" 2>&1; then
     echo "error: pacman failed; log follows:" >&2
     tail -40 "$WORK_DIR/pacman.log" >&2
@@ -165,9 +168,14 @@ mkdir -p "$ROOTFS_DIR/etc/runix/system" "$ROOTFS_DIR/etc/runix/enabled"
 mkdir -p "$ROOTFS_DIR/usr/local/bin" "$ROOTFS_DIR/etc/niri" "$ROOTFS_DIR/etc/runix/sway"
 install -m 0755 "$RUNIX_BIN" "$ROOTFS_DIR/sbin/runix"
 install -m 0755 "$RUNIXCTL_BIN" "$ROOTFS_DIR/usr/bin/runixctl"
+"$ROOT_DIR/scripts/install-docs.sh" "$ROOTFS_DIR"
 install -m 0755 "$ROOT_DIR/scripts/runix-wm-demo.sh" "$ROOTFS_DIR/usr/local/bin/runix-wm-demo"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$ROOTFS_DIR/usr/local/bin/runix-dbus-broker"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$ROOTFS_DIR/usr/local/bin/runix-network"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$ROOTFS_DIR/usr/local/bin/runix-sync-boot"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-capture.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-capture"
+mkdir -p "$ROOTFS_DIR/etc/pacman.d/hooks"
+install -m 0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$ROOTFS_DIR/etc/pacman.d/hooks/95-runix-esp-sync.hook"
 install -m 0644 "$ROOT_DIR/scripts/niri-config.kdl" "$ROOTFS_DIR/etc/niri/config.kdl"
 install -m 0644 "$ROOT_DIR/scripts/sway-config" "$ROOTFS_DIR/etc/runix/sway/config"
 install -m 0644 "$ROOT_DIR/scripts/arch/user-runtime-dir.service" "$ROOTFS_DIR/etc/runix/system/user-runtime-dir.service"
@@ -183,6 +191,15 @@ install -m 0644 "$ROOT_DIR/scripts/arch/xfce.service" "$ROOTFS_DIR/etc/runix/sys
 install -m 0644 "$ROOT_DIR/scripts/arch/session-check.service" "$ROOTFS_DIR/etc/runix/system/session-check.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$ROOTFS_DIR/etc/runix/system/getty-tty1.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$ROOTFS_DIR/etc/runix/system/network.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/modules-load.service" "$ROOTFS_DIR/etc/runix/system/modules-load.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$ROOTFS_DIR/etc/runix/system/sysctl.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$ROOTFS_DIR/etc/runix/system/udev.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$ROOTFS_DIR/etc/runix/system/udev-trigger.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/containerd.service" "$ROOTFS_DIR/etc/runix/system/containerd.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/docker.service" "$ROOTFS_DIR/etc/runix/system/docker.service"
+mkdir -p "$ROOTFS_DIR/etc/modules-load.d" "$ROOTFS_DIR/etc/sysctl.d"
+install -m 0644 "$ROOT_DIR/scripts/arch/modules-dev.conf" "$ROOTFS_DIR/etc/modules-load.d/runix-dev.conf"
+install -m 0644 "$ROOT_DIR/scripts/arch/sysctl-dev.conf" "$ROOTFS_DIR/etc/sysctl.d/99-runix-dev.conf"
 install -m 0755 "$ROOT_DIR/scripts/arch/interactive-boot-test.sh" "$ROOTFS_DIR/etc/runix/boot-test.sh"
 mkdir -p "$ROOTFS_DIR/home/arch/.config/autostart"
 install -m 0644 "$ROOT_DIR/scripts/arch/runix-demo.desktop" "$ROOTFS_DIR/home/arch/.config/autostart/runix-demo.desktop"
@@ -198,7 +215,7 @@ if [ "$WM_COMPOSITOR" = "xfce" ]; then
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 elif [ "$WM_COMPOSITOR" = "interactive" ]; then
-    for unit in user-runtime-dir.service journald.service dbus-broker.service elogind.service polkit.service control-socket-perms.service network.service getty-tty1.service; do
+    for unit in user-runtime-dir.service journald.service dbus-broker.service elogind.service polkit.service control-socket-perms.service modules-load.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service containerd.service docker.service; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 else
@@ -214,14 +231,27 @@ ln -sfn "/usr/lib/systemd/system/sshd.service" "$ROOTFS_DIR/etc/runix/enabled/ss
 
 chmod 1777 "$ROOTFS_DIR/tmp" "$ROOTFS_DIR/var/tmp" 2>/dev/null || true
 
+mkdir -p "$WORK_DIR/boot"
+cp "$ROOTFS_DIR/boot/vmlinuz-linux" "$WORK_DIR/boot/vmlinuz-linux"
+cp "$ROOTFS_DIR/boot/initramfs-linux.img" "$WORK_DIR/boot/initramfs-linux.img"
+
 echo "== creating ext4 image ($IMAGE_SIZE)"
 rm -f "$RAW_IMAGE"
+JOURNAL_GID="$(awk -F: '$1 == "systemd-journal" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$JOURNAL_GID" ] || JOURNAL_GID=981
 fakeroot -- sh -c '
     chmod -R u+rX "$1"
     chown -R 0:0 "$1"
     chown -R 1000:1000 "$1/home/arch"
+    # systemd package expects /var/log/journal to be 2755 root:systemd-journal
+    # (tmpfiles.d/systemd.conf). Unprivileged tar extraction drops the setgid
+    # bit, which makes pacman warn on every systemd upgrade.
+    if [ -d "$1/var/log/journal" ]; then
+        chown 0:"$4" "$1/var/log/journal"
+        chmod 2755 "$1/var/log/journal"
+    fi
     mke2fs -q -t ext4 -F -L runix-arch -d "$1" "$2" "$3"
-' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE"
+' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE" "$JOURNAL_GID"
 
 echo "== converting to qcow2"
 rm -f "$QCOW2_IMAGE"

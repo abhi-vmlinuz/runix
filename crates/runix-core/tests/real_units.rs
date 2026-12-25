@@ -3,8 +3,8 @@
 //! directive or syntax pattern breaks parsing, we find out here.
 
 use runix_core::units::{
-    GraphError, RequirementKind, RestartPolicy, ServiceType, UnitGraph, UnitLoader, parse_unit,
-    parse_unit_with_env_file_reader,
+    GraphError, RequirementKind, RestartPolicy, ServiceType, StandardInput, StandardOutput,
+    UnitGraph, UnitLoader, parse_unit, parse_unit_with_env_file_reader,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -154,8 +154,10 @@ fn getty_template_instantiates_and_maps_type_idle() {
         vec!["/usr/sbin/agetty", "--noreset", "--noclear", "-"]
     );
     assert_eq!(unit.unit.before, vec!["getty.target", "rescue.service"]);
+    assert_eq!(unit.service.standard_input, StandardInput::Tty);
+    assert_eq!(unit.service.standard_output, StandardOutput::Tty);
+    assert_eq!(unit.service.tty_path.as_deref(), Some("/dev/ttyS0"));
     for expected in [
-        "TTYPath",
         "UtmpIdentifier",
         "UnsetEnvironment",
         "ImportCredential",

@@ -8,16 +8,24 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-KERNEL="${KERNEL:-/boot/vmlinuz-$(uname -r)}"
+# Prefer the Arch image's own kernel + initramfs (matching modules for Docker,
+# networking, GPU, ...). scripts/build-arch-desktop.sh copies them to
+# target/arch/boot/.
+KERNEL="${KERNEL:-$ROOT_DIR/target/arch/boot/vmlinuz-linux}"
+INITRD="${INITRD:-$ROOT_DIR/target/arch/boot/initramfs-linux.img}"
 ROOTFS_IMAGE="${ROOTFS_IMAGE:-$ROOT_DIR/target/arch/runix-desktop-interactive.qcow2}"
 OVERLAY="${OVERLAY:-$ROOT_DIR/target/arch/runix-desktop-interactive-overlay.qcow2}"
 DOMAIN="${DOMAIN:-runix-arch-interactive-test}"
 SERIAL_LOG="${SERIAL_LOG:-$ROOT_DIR/target/runix-arch-interactive-serial.log}"
 LOGIN_SHOT="${LOGIN_SHOT:-$ROOT_DIR/target/runix-arch-login.png}"
-TIMEOUT="${TIMEOUT:-90}"
+TIMEOUT="${TIMEOUT:-180}"
 
 if [ ! -r "$KERNEL" ]; then
     echo "error: kernel image not readable: $KERNEL" >&2
+    exit 1
+fi
+if [ ! -r "$INITRD" ]; then
+    echo "error: Arch initramfs not readable: $INITRD" >&2
     exit 1
 fi
 if [ ! -f "$ROOTFS_IMAGE" ]; then
@@ -52,7 +60,8 @@ cat > "$XML" <<EOF
   <os>
     <type arch='x86_64' machine='q35'>hvm</type>
     <kernel>$KERNEL</kernel>
-    <cmdline>root=/dev/vda rw init=/sbin/runix console=ttyS0 quiet loglevel=0 panic=1 runix.boot_test=1</cmdline>
+    <initrd>$INITRD</initrd>
+    <cmdline>root=/dev/vda rw init=/sbin/runix console=ttyS0 quiet loglevel=0 net.ifnames=0 panic=1 runix.boot_test=1</cmdline>
   </os>
   <features>
     <acpi/>
@@ -131,14 +140,26 @@ require() {
 
 echo "== assertions"
 require "mounted /proc (proc)"
-require "mounted /sys (sysfs)"
+# With Arch's own initramfs, /sys and /sys/fs/cgroup are already mounted by
+# initramfs, so runix logs "already mounted" instead of "mounted".
+if grep -qa "mounted /sys (sysfs)" "$SERIAL_LOG" || grep -qa "/sys already mounted" "$SERIAL_LOG"; then
+    echo "PASS: found /sys mount or already-mounted message"
+else
+    echo "FAIL: missing /sys mount message" >&2
+    missing=1
+fi
 require "mounted /run (tmpfs)"
-require "mounted /sys/fs/cgroup (cgroup2)"
+if grep -qa "mounted /sys/fs/cgroup (cgroup2)" "$SERIAL_LOG" || grep -qa "/sys/fs/cgroup already mounted" "$SERIAL_LOG"; then
+    echo "PASS: found /sys/fs/cgroup mount or already-mounted message"
+else
+    echo "FAIL: missing /sys/fs/cgroup mount message" >&2
+    missing=1
+fi
 require "mounted /dev/pts (devpts)"
 require "mounted /dev/shm (tmpfs)"
 require "cgroups active: /sys/fs/cgroup/runix"
 require "control socket listening: /run/runix/control.sock"
-require "loaded 10 unit(s)"
+require "loaded 16 unit(s)"
 require "started user-runtime-dir.service (pid "
 require "started journald.service (pid "
 require "started dbus-broker.service (pid "
@@ -146,15 +167,33 @@ require "started elogind.service (pid "
 require "elogind.service: readiness received (READY=1)"
 require "started polkit.service (pid "
 require "started control-socket-perms.service (pid "
+require "started modules-load.service (pid "
+require "started sysctl.service (pid "
+require "started udev.service (pid "
+require "started udev-trigger.service (pid "
 require "started network.service (pid "
 require "started getty-tty1.service (pid "
+require "started containerd.service (pid "
+require "started docker.service (pid "
 require "started sshdgenkeys.service (pid "
 require "started sshd.service (pid "
 require "sshd.service: readiness received (READY=1)"
 require "INTERACTIVE_TEST: runtime dir ok"
+require "INTERACTIVE_TEST: udev ok"
+require "INTERACTIVE_TEST: sysctl ok"
+require "INTERACTIVE_TEST: cgroup controllers ok"
 require "INTERACTIVE_TEST: network ok"
+require "INTERACTIVE_TEST: resolv ok"
+require "INTERACTIVE_TEST: docker daemon ok"
+require "INTERACTIVE_TEST: docker run ok"
 require "INTERACTIVE_TEST: pacman sync ok"
 require "INTERACTIVE_TEST: package install ok (sl="
+require "INTERACTIVE_TEST: sudo ok"
+require "INTERACTIVE_TEST: /dev/uinput ok"
+require "INTERACTIVE_TEST: dynamic unit start/status ok"
+require "INTERACTIVE_TEST: boot sync ok"
+require "INTERACTIVE_TEST: journal dir ok"
+require "INTERACTIVE_TEST: bash completion ok"
 require "INTERACTIVE_TEST: PASSED"
 require "INTERACTIVE_TEST: poweroff: poweroff requested"
 require "control request POWEROFF -> OK"

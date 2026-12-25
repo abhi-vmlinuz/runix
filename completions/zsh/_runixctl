@@ -1,0 +1,45 @@
+#compdef runixctl
+
+_runixctl_units() {
+    local -a units
+    if (( $+commands[runixctl] )); then
+        units=(${(f)"$(runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}')"})
+    fi
+    compadd -a units
+}
+
+_runixctl() {
+    local -a commands
+    commands=(
+        'status:Show all units or detailed status for one unit'
+        'start:Start a unit'
+        'stop:Stop a unit'
+        'restart:Stop then start a unit'
+        'enable:Enable a unit'
+        'disable:Disable a unit'
+        'cat:Print the resolved unit text (base + drop-ins)'
+        'override:Copy the resolved unit into the native override directory'
+        'poweroff:Power off the machine or exit the supervisor'
+        'reboot:Reboot the machine or exit the supervisor'
+    )
+    _arguments -C -s \
+        '(-h --help)'{-h,--help}'[Show help and exit]' \
+        '(-V --version)'{-V,--version}'[Show version and exit]' \
+        '--socket=[Control socket path]:socket:_files' \
+        '1:command:->cmd' \
+        '*::arg:->args'
+    case $state in
+        cmd)
+            _describe -t commands 'runixctl command' commands
+            ;;
+        args)
+            case $words[1] in
+                status|start|stop|restart|enable|disable|cat|override)
+                    _runixctl_units
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+_runixctl "$@"
