@@ -55,6 +55,16 @@ Conventions:
 
 - [ ] **I-039 (2026-12-25)**: XFCE/desktop environment on Arch is not tested yet. Arch official repos have `xorg-server`, `xorg-xinit`, `lightdm`, `lightdm-gtk-greeter`, `xfce4-session`, `xfwm4`, `xfce4-panel`, `xfce4-settings`, `thunar` in `extra`, and `hyprland`/`niri`/`sway`; `elogind` is not in official Arch repos, so an unprivileged Xorg session needs a workaround (root Xorg, AUR elogind, or display manager behavior to be tested). Evidence: Arch package API queries, not yet installed in the VM.
 
+- [ ] **I-042 (2026-12-25)**: Arch desktop image has no udev/eudev running; `drm-perms.service` chmods `/dev/dri/card0`, `/dev/dri/renderD128` and `/dev/input/event*` to 0666 as a test workaround. Evidence: `scripts/arch/drm-perms.service`. Fix idea: run `systemd-udevd` or an equivalent device manager with proper rules.
+
+- [ ] **I-043 (2026-12-25)**: Arch desktop image has no getty/login; the compositor is started directly by runix as `User=arch` and `/run/user/1000` is created by a oneshot unit rather than PAM/logind. Evidence: `scripts/arch/user-runtime-dir.service`, `scripts/arch/sway.service`, `scripts/arch/niri.service`. Fix idea: Phase 2 XFCE/login stack (getty + elogind/PAM + `pam_elogind.so`).
+
+- [ ] **I-044 (2026-12-25)**: `dbus-broker-launch` requires an inherited listening socket (systemd `.socket` activation); the desktop image wraps it in `systemd-socket-activate` because runix has no `.socket` support yet. Evidence: `scripts/arch/dbus-broker.service`, log `No listener socket inherited` without the wrapper. Fix idea: implement `.socket` units or start dbus-daemon instead.
+
+- [ ] **I-045 (2026-12-25)**: The Arch desktop build chroot disables pacman signature checking (`SigLevel = Never`) and download sandbox (`DownloadUser = alpm` commented) and `CheckSpace` because of user-namespace/chroot constraints. Evidence: `scripts/build-arch-desktop.sh` pacman.conf edits. Test image only; not signature-verified packages.
+
+- [ ] **I-046 (2026-12-25)**: `scripts/arch/runix-niri-capture.sh` assumes `WAYLAND_DISPLAY=wayland-1` and sleeps 5s before `grim`; a slower niri start or different socket name would break niri capture (same class as I-025 for Void).
+
 ## Fixed
 
 - [x] **I-013 (fixed 2026-12-25 in 99dfc63)**: Services inherited the runix process environment instead of a clean one. Evidence: M3 review; `ChildTable::spawn` used `cmd.envs(...)` without `env_clear()`. Fixed with `env_clear()` + `DEFAULT_SERVICE_PATH` + unit env.
@@ -90,3 +100,5 @@ Conventions:
 - [x] **I-033 (fixed 2026-12-25 in 57a6400)**: No systemd-native distro had been booted with runix. Fixed: official Arch Linux cloud image boots with `init=/sbin/runix`, running Arch's own `sshdgenkeys.service` then `sshd.service` (Type=notify-reload mapped to Notify), plus `systemd-notify` and oneshot demo units; `scripts/virsh-arch-test.sh` verifies 25/25 assertions and clean poweroff.
 
 - [x] **I-040 (fixed 2026-12-25 in this commit)**: Default unit search paths did not include systemd directories, so Arch package units had to be copied into `/etc/runix/units`. Fixed in this commit: native namespace `/etc/runix/system` (+ `/run/runix/system`, `/usr/lib/runix/system`) followed by read-only systemd dirs `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system`; added mask support and `runixctl cat/override`; Arch VM test now loads `sshd.service`/`sshdgenkeys.service` directly from `/usr/lib/systemd/system` via enabled symlinks and passes 25/25.
+
+- [x] **I-041 (fixed 2026-12-25 in ad8e97b)**: Arch desktop Phase 1 (Wayland + seatd as unprivileged user) not yet validated. Fixed: `scripts/build-arch-desktop.sh` + `scripts/virsh-arch-wm-test.sh`; sway with pixman on 2D virtio-gpu captured via `virsh screenshot` + OCR (`RUNIX_WM_OK`), and niri with virgl captured in-guest via `grim`; both 28/28 assertions, unprivileged `arch` (uid 1000) in `seatd` logs, `/run/user/1000` mode 0700, `dbus-broker` supervised, `runixctl status` works in the compositor terminal.
