@@ -116,6 +116,8 @@ install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$SYSTEM_DIR/network.se
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$(in_target /usr/local/bin/runix-dbus-broker)"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$(in_target /usr/local/bin/runix-network)"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$(in_target /usr/local/bin/runix-sync-boot)"
+mkdir -p "$(in_target /etc/modules-load.d)"
+printf 'uinput\n' > "$(in_target /etc/modules-load.d/runix-uinput.conf)"
 if [ -d "$(in_target /etc/pacman.d)" ]; then
     install -Dm0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$(in_target /etc/pacman.d/hooks/95-runix-esp-sync.hook)"
 fi

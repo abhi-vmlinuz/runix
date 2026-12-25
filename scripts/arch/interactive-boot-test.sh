@@ -154,6 +154,28 @@ else
     status=1
 fi
 
+# Setuid binaries from the Arch cloud image must keep their setuid bits
+# (sudo/su/passwd/mount/...), otherwise sudo fails with "must be owned by uid
+# 0 and have the setuid bit set".
+sudo_mode="$(stat -c '%a %U' /usr/bin/sudo 2>/dev/null || true)"
+echo "INTERACTIVE_TEST: sudo mode: $sudo_mode"
+if [ "$sudo_mode" = "4755 root" ] && su -s /bin/sh arch -c 'sudo -n true' >/tmp/sudo-test.log 2>&1; then
+    echo "INTERACTIVE_TEST: sudo ok"
+else
+    echo "INTERACTIVE_TEST: sudo FAILED"
+    cat /tmp/sudo-test.log 2>/dev/null | sed 's/^/INTERACTIVE_TEST: sudo: /'
+    status=1
+fi
+
+# keyd (and other input remappers) need /dev/uinput; the uinput module is in
+# modules-load.d/runix-dev.conf.
+if [ -c /dev/uinput ]; then
+    echo "INTERACTIVE_TEST: /dev/uinput ok"
+else
+    echo "INTERACTIVE_TEST: /dev/uinput FAILED"
+    status=1
+fi
+
 # Dynamically load a unit that was not enabled at boot: create it in the
 # native unit directory, then START and inspect it with per-unit STATUS.
 cat > /etc/runix/system/console-probe.service <<'EOF'

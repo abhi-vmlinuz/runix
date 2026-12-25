@@ -52,7 +52,9 @@ if [ -d "$ROOTFS_DIR" ]; then
     rm -rf "$ROOTFS_DIR"
 fi
 mkdir -p "$ROOTFS_DIR"
-guestfish --ro -a "$ARCH_IMAGE" -i tar-out / - | tar -xf - -C "$ROOTFS_DIR"
+# Extract under fakeroot so setuid/setgid bits (sudo, su, passwd, mount, ...)
+# are preserved instead of being stripped by non-root tar extraction.
+guestfish --ro -a "$ARCH_IMAGE" -i tar-out / - | fakeroot -- tar -xf - -C "$ROOTFS_DIR"
 chmod u+w "$ROOTFS_DIR"
 rm -f "$ROOTFS_DIR/etc/resolv.conf"
 cp /etc/resolv.conf "$ROOTFS_DIR/etc/resolv.conf"
