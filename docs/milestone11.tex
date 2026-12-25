@@ -252,9 +252,9 @@ SeaBIOS (version 1.17.0-17.fc45)
 Booting from ROM...
 Arch Linux 7.3.10-300\_tkg\_alderlake\_preempt.fc45.x86\_64 (tty1)
 
-(none) login:
+runix-arch login:
 \end{lstlisting}
-The test image has no hostname set, hence \texttt{(none)}.
+The hostname \texttt{runix-arch} is written to \texttt{/etc/hostname} and set at boot by \texttt{getty-tty1.service}'s \texttt{ExecStartPre} writing to \texttt{/proc/sys/kernel/hostname}.
 
 \section{Using the Interactive VM in virt-manager}
 A persistent domain \texttt{runix-arch-live} is running:
@@ -295,8 +295,7 @@ Arch interactive getty/DHCP/pacman VM: 31/31 PASS
         image now provides the login path for testing).
   \item \texttt{.socket} units for full systemd socket activation
         (\texttt{I-003}/\texttt{I-044}).
-  \item A hostname in the Arch image (currently \texttt{(none)}), and udev
-        instead of the chmod workaround for device permissions.
+  \item Udev instead of the chmod workaround for device permissions.
 \end{itemize}
 
 \section{Conclusion}

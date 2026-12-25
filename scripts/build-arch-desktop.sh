@@ -132,6 +132,7 @@ unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     usermod -aG wheel,video,input,render,seat arch
     echo "0123456789abcdef0123456789abcdef" > /etc/machine-id
+    echo "runix-arch" > /etc/hostname
     rmdir /home/runix 2>/dev/null || true
     printf "root:%s\narch:%s\n" "$TEST_PASSWORD" "$TEST_PASSWORD" | chpasswd
 '
