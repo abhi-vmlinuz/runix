@@ -53,7 +53,7 @@ Conventions:
 
 - [ ] **I-038 (2026-12-25)**: `runixctl override <unit>` copies only the resolved base unit file into `/etc/runix/system/<unit>.service`; drop-in files (`<unit>.d/*.conf`) stay in their original directories. Evidence: `Supervisor::handle_request` `Request::Override` uses `std::fs::copy(&source, &dest)`. Fix idea: document this clearly or offer copying merged text.
 
-- [ ] **I-039 (2026-12-25)**: XFCE/desktop environment on Arch is not tested yet. Arch official repos have `xorg-server`, `xorg-xinit`, `lightdm`, `lightdm-gtk-greeter`, `xfce4-session`, `xfwm4`, `xfce4-panel`, `xfce4-settings`, `thunar` in `extra`, and `hyprland`/`niri`/`sway`; `elogind` is not in official Arch repos, so an unprivileged Xorg session needs a workaround (root Xorg, AUR elogind, or display manager behavior to be tested). Evidence: Arch package API queries, not yet installed in the VM.
+- [x] **I-039 (fixed 2026-12-25 in a87b500)**: XFCE/desktop environment on Arch is not tested yet. Fixed: XFCE 4.20 desktop runs on Arch with runix as PID 1 (Xorg modesetting + software glamor, XFCE as unprivileged `arch`), Artix elogind + libelogind installed, `pam_elogind.so` wired into `/etc/pam.d`, `dbus-broker`, `journald`, `elogind`, `polkit` supervised; `runixctl poweroff`/`reboot` added. `COMPOSITOR=xfce ./scripts/virsh-arch-wm-test.sh` passes 29/29 with a `virsh screenshot` showing the XFCE desktop and terminal with `RUNIX_WM_OK` + `runixctl status`.
 
 - [ ] **I-042 (2026-12-25)**: Arch desktop image has no udev/eudev running; `drm-perms.service` chmods `/dev/dri/card0`, `/dev/dri/renderD128` and `/dev/input/event*` to 0666 as a test workaround. Evidence: `scripts/arch/drm-perms.service`. Fix idea: run `systemd-udevd` or an equivalent device manager with proper rules.
 
@@ -64,6 +64,12 @@ Conventions:
 - [ ] **I-045 (2026-12-25)**: The Arch desktop build chroot disables pacman signature checking (`SigLevel = Never`) and download sandbox (`DownloadUser = alpm` commented) and `CheckSpace` because of user-namespace/chroot constraints. Evidence: `scripts/build-arch-desktop.sh` pacman.conf edits. Test image only; not signature-verified packages.
 
 - [ ] **I-046 (2026-12-25)**: `scripts/arch/runix-niri-capture.sh` assumes `WAYLAND_DISPLAY=wayland-1` and sleeps 5s before `grim`; a slower niri start or different socket name would break niri capture (same class as I-025 for Void).
+
+- [ ] **I-047 (2026-12-25)**: XFCE runs as unprivileged `arch`, but Xorg itself is started as root by `xorg.service`, and there is no getty/login session through PAM yet; `polkit-gnome` logs `Unable to determine the session we are in: No session for pid ...`. `pam_elogind.so` is installed and configured in `/etc/pam.d`, and `org.freedesktop.login1` is owned by elogind on the system bus (`loginctl list-seats` shows seat0). Evidence: `scripts/arch/xorg.service`, `scripts/arch/xfce.service`, `scripts/arch/session-check.service`. Fix idea: add getty/agetty autologin (or lightdm) and let pam_elogind register a real session, then run `startx`/`Xorg` as the archived user.
+
+- [ ] **I-048 (2026-12-25)**: `xfce4-session` logs `Failed to execute child process "/usr/bin/pm-is-supported"` because `pm-utils` is gone from Arch. Harmless warning; could be silenced by providing a compatible script or a newer package if one exists.
+
+- [ ] **I-049 (2026-12-25)**: `dbus-broker` in the Arch images is run via a wrapper around `systemd-socket-activate` (because runix has no `.socket` units) plus `systemd-journald` as a supervised service; both are workarounds until `.socket` activation exists.
 
 ## Fixed
 
