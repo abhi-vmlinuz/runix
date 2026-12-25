@@ -140,6 +140,7 @@ Environment overrides:
         (kernel/initrd are copied into the ESP if the ESP is not
         \texttt{/boot}); existing entries remain untouched so the stock Arch
         entry is still available.
+  \item When \texttt{/boot} is a separate filesystem (for example the ESP mounted at \texttt{/boot} with systemd-boot), the GRUB snippet searches the UUID of the filesystem mounted at \texttt{<target>/boot} for the kernel/initramfs while still passing \texttt{root=UUID=<root>} for the root filesystem; the systemd-boot entry uses ESP-relative paths.
   \item \textbf{GRUB:} writes \texttt{<target>/etc/grub.d/41\_runix}
         (executable, contains a menuentry with \texttt{search --fs-uuid},
         \texttt{linux /boot/vmlinuz-linux ... init=/sbin/runix} and
