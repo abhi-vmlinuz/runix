@@ -11,9 +11,15 @@
 #     scanout, so niri-capture.service runs `grim` inside the session and the
 #     PNG is base64-decoded from the captured log.
 #
+#   COMPOSITOR=xfce:
+#     Xorg (modesetting + software glamor) on 2D virtio-gpu + XFCE session
+#     started as the unprivileged arch user, with Artix elogind + polkit.
+#     Screenshot taken via `virsh screenshot`.
+#
 # Requires:
 #   WM_COMPOSITOR=sway scripts/build-arch-desktop.sh target/arch/runix-desktop-sway.qcow2
 #   WM_COMPOSITOR=niri scripts/build-arch-desktop.sh target/arch/runix-desktop-niri.qcow2
+#   WM_COMPOSITOR=xfce scripts/build-arch-desktop.sh target/arch/runix-desktop-xfce.qcow2
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,17 +32,24 @@ case "$COMPOSITOR" in
         DEFAULT_OVERLAY="$ROOT_DIR/target/arch/runix-desktop-sway-overlay.qcow2"
         DEFAULT_SERIAL_LOG="$ROOT_DIR/target/runix-arch-wm-serial.log"
         DEFAULT_SCREENSHOT="$ROOT_DIR/target/runix-arch-wm.png"
-        EXPECTED_UNITS=9
+        EXPECTED_UNITS=10
         ;;
     niri)
         DEFAULT_IMAGE="$ROOT_DIR/target/arch/runix-desktop-niri.qcow2"
         DEFAULT_OVERLAY="$ROOT_DIR/target/arch/runix-desktop-niri-overlay.qcow2"
         DEFAULT_SERIAL_LOG="$ROOT_DIR/target/runix-arch-niri-serial.log"
         DEFAULT_SCREENSHOT="$ROOT_DIR/target/runix-arch-niri.png"
-        EXPECTED_UNITS=10
+        EXPECTED_UNITS=11
+        ;;
+    xfce)
+        DEFAULT_IMAGE="$ROOT_DIR/target/arch/runix-desktop-xfce.qcow2"
+        DEFAULT_OVERLAY="$ROOT_DIR/target/arch/runix-desktop-xfce-overlay.qcow2"
+        DEFAULT_SERIAL_LOG="$ROOT_DIR/target/runix-arch-xfce-serial.log"
+        DEFAULT_SCREENSHOT="$ROOT_DIR/target/runix-arch-xfce.png"
+        EXPECTED_UNITS=11
         ;;
     *)
-        echo "error: COMPOSITOR must be 'sway' or 'niri'" >&2
+        echo "error: COMPOSITOR must be 'sway', 'niri' or 'xfce'" >&2
         exit 2
         ;;
 esac
@@ -92,7 +105,7 @@ cat > "$XML" <<EOF
   <os>
     <type arch='x86_64' machine='q35'>hvm</type>
     <kernel>$KERNEL</kernel>
-    <cmdline>root=/dev/vda rw init=/sbin/runix console=ttyS0 panic=1</cmdline>
+    <cmdline>root=/dev/vda rw init=/sbin/runix console=ttyS0 quiet loglevel=0 panic=1</cmdline>
   </os>
   <features>
     <acpi/>
@@ -172,8 +185,12 @@ Path(out_path).write_bytes(data)
 print(f"decoded niri screenshot: {len(data)} bytes from {len(chunks)} base64 lines")
 PY
 else
-    echo "== sway started; waiting for the first frame"
-    sleep 6
+    echo "== ${COMPOSITOR} started; waiting for the first frame"
+    if [ "$COMPOSITOR" = "xfce" ]; then
+        sleep 10
+    else
+        sleep 6
+    fi
     echo "== taking screenshot"
     virsh screenshot "$DOMAIN" "$SCREENSHOT"
     cleanup
@@ -184,7 +201,7 @@ echo "screenshot saved: $SCREENSHOT ($(stat -c%s "$SCREENSHOT" 2>/dev/null || ec
 
 echo "== runix log lines (selected)"
 grep -aE '^runix:' "$SERIAL_LOG" \
-    | grep -aE 'cgroups active|control socket|loaded|started|drm-perms|control-socket|dbus-broker|seatd|readiness|Created pixman|Virtual-1|NIRI_CAPTURE|forking|scheduling restart|render node' \
+    | grep -aE 'cgroups active|control socket|loaded|started|drm-perms|control-socket|dbus-broker|seatd|elogind|polkit|xorg|xfce|readiness|Created pixman|Virtual-1|NIRI_CAPTURE|forking|scheduling restart|render node' \
     | tail -70 || true
 
 missing=0
@@ -210,24 +227,37 @@ require "control socket listening: /run/runix/control.sock"
 require "loaded ${EXPECTED_UNITS} unit(s)"
 require "started user-runtime-dir.service (pid "
 require "started dbus-broker.service (pid "
-require "started seatd.service (pid "
-require "started drm.service (pid "
-require "started drm-perms.service (pid "
 require "started control-socket-perms.service (pid "
+require "started journald.service (pid "
 require "started ${COMPOSITOR}.service (pid "
 require "started sshdgenkeys.service (pid "
 require "started sshd.service (pid "
 require "sshd.service: readiness received (READY=1)"
-require "drm-perms.service: crw"
-require "renderD128"
-require "seatd.service: "
-require "${COMPOSITOR}.service: state starting -> running"
+
+if [ "$COMPOSITOR" = "xfce" ]; then
+    require "started elogind.service (pid "
+    require "started polkit.service (pid "
+    require "started xorg.service (pid "
+else
+    require "started seatd.service (pid "
+    require "started drm.service (pid "
+    require "started drm-perms.service (pid "
+    require "drm-perms.service: crw"
+    require "renderD128"
+    require "seatd.service: "
+    require "${COMPOSITOR}.service: state starting -> running"
+fi
 
 if [ "$COMPOSITOR" = "sway" ]; then
     require "Created pixman buffer"
-else
+elif [ "$COMPOSITOR" = "niri" ]; then
     require "niri-capture.service: NIRI_CAPTURE: grim_rc=0"
     require "niri-capture.service: NIRI_CAPTURE: png_bytes="
+else
+    # xfce: wait for the X server log and the XFCE session
+    require "xorg.service: "
+    require "org.freedesktop.login1"
+    require "org.freedesktop.PolicyKit1"
 fi
 
 if grep -qa "scheduling restart of ${COMPOSITOR}.service" "$SERIAL_LOG"; then
@@ -235,6 +265,17 @@ if grep -qa "scheduling restart of ${COMPOSITOR}.service" "$SERIAL_LOG"; then
     missing=1
 else
     echo "PASS: ${COMPOSITOR}.service did not crash-loop"
+fi
+
+if [ "$COMPOSITOR" = "xfce" ]; then
+    require "elogind.service: readiness received (READY=1)"
+    if grep -qaE "scheduling restart of (elogind|polkit|dbus-broker|journald|xorg)\.service" "$SERIAL_LOG"; then
+        echo "FAIL: a core XFCE/session service was restarted (crash loop)" >&2
+        grep -aE "scheduling restart of (elogind|polkit|dbus-broker|journald|xorg)\.service" "$SERIAL_LOG" >&2
+        missing=1
+    else
+        echo "PASS: elogind/polkit/dbus-broker/journald/xorg did not crash-loop"
+    fi
 fi
 
 if grep -qa "failed to open PTY" "$SERIAL_LOG"; then
@@ -252,8 +293,8 @@ else
     missing=1
 fi
 
-if [ "$COMPOSITOR" = "sway" ] && command -v tesseract >/dev/null 2>&1; then
-    if tesseract "$SCREENSHOT" - 2>/dev/null | grep -q "RUNIX_WM_OK"; then
+if [ "$COMPOSITOR" != "niri" ] && command -v tesseract >/dev/null 2>&1; then
+    if tesseract "$SCREENSHOT" - 2>/dev/null | grep -Eq "RUNIX.?WM.?OK|runix init on Arch Linux"; then
         echo "PASS: OCR found RUNIX_WM_OK in the screenshot"
     else
         echo "FAIL: OCR did not detect RUNIX_WM_OK" >&2

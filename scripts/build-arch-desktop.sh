@@ -27,9 +27,9 @@ USER_NAME="arch"
 USER_UID=1000
 
 case "$WM_COMPOSITOR" in
-    sway | niri) ;;
+    sway | niri | xfce) ;;
     *)
-        echo "error: WM_COMPOSITOR must be 'sway' or 'niri'" >&2
+        echo "error: WM_COMPOSITOR must be 'sway', 'niri' or 'xfce'" >&2
         exit 2
         ;;
 esac
@@ -81,7 +81,10 @@ echo "== installing niri, sway, foot, seatd, mesa, fonts with pacman"
 if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     pacman -Sy --noconfirm --needed \
-        niri sway swaybg foot foot-terminfo ttf-dejavu mesa seatd grim
+        niri sway swaybg foot foot-terminfo ttf-dejavu mesa seatd grim \
+        xorg-server xorg-xinit xf86-video-vesa xf86-input-libinput \
+        xfce4-session xfwm4 xfce4-panel xfce4-settings xfce4-terminal \
+        xfdesktop thunar polkit polkit-gnome dbus kexec-tools
 ' >"$WORK_DIR/pacman.log" 2>&1; then
     echo "error: pacman failed; log follows:" >&2
     tail -40 "$WORK_DIR/pacman.log" >&2
@@ -89,6 +92,38 @@ if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
 fi
 tail -3 "$WORK_DIR/pacman.log"
 cp -a "$ROOTFS_DIR/var/cache/pacman/pkg/." "$PACMAN_CACHE/" 2>/dev/null || true
+
+echo "== installing Artix elogind + libelogind (binary compatible glibc packages)"
+ELOGIND_CACHE="$CACHE_DIR/elogind"
+mkdir -p "$ELOGIND_CACHE"
+for f in libelogind-257.16-1-x86_64.pkg.tar.zst elogind-257.16-1-x86_64.pkg.tar.zst; do
+    if [ ! -f "$ELOGIND_CACHE/$f" ]; then
+        curl -fsSL "https://mirror1.artixlinux.org/repos/system/os/x86_64/$f" -o "$ELOGIND_CACHE/$f"
+    fi
+done
+tar --zstd -xpf "$ELOGIND_CACHE/libelogind-257.16-1-x86_64.pkg.tar.zst" -C "$ROOTFS_DIR"
+tar --zstd -xpf "$ELOGIND_CACHE/elogind-257.16-1-x86_64.pkg.tar.zst" -C "$ROOTFS_DIR"
+
+echo "== wiring pam_elogind into PAM"
+python3 - "$ROOTFS_DIR/etc/pam.d" <<'PY'
+import sys
+from pathlib import Path
+pam_dir = Path(sys.argv[1])
+for path in sorted(pam_dir.glob("*")):
+    if not path.is_file():
+        continue
+    text = path.read_text()
+    new_lines = []
+    for line in text.splitlines():
+        if "pam_systemd_home.so" in line:
+            continue
+        if "pam_systemd.so" in line:
+            line = line.replace("pam_systemd.so", "pam_elogind.so")
+        new_lines.append(line)
+    new_text = "\n".join(new_lines) + ("\n" if new_lines else "")
+    if new_text != text:
+        path.write_text(new_text)
+PY
 
 echo "== configuring unprivileged user, groups, machine-id"
 unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
@@ -104,10 +139,12 @@ MOD_DST="$ROOTFS_DIR/lib/modules/$KVER"
 mkdir -p "$MOD_DST/kernel/drivers/gpu/drm/virtio" "$MOD_DST/kernel/drivers/virtio"
 for rel in \
     kernel/drivers/gpu/drm/virtio/virtio-gpu.ko.xz \
-    kernel/drivers/virtio/virtio_dma_buf.ko.xz; do
+    kernel/drivers/virtio/virtio_dma_buf.ko.xz \
+    kernel/drivers/gpu/drm/tiny/bochs.ko.xz; do
     src="/lib/modules/$KVER/$rel"
     if [ -f "$src" ]; then
         out="$MOD_DST/${rel%.xz}"
+        mkdir -p "$(dirname "$out")"
         xz -dc "$src" >"$out"
     fi
 done
@@ -122,6 +159,7 @@ mkdir -p "$ROOTFS_DIR/usr/local/bin" "$ROOTFS_DIR/etc/niri" "$ROOTFS_DIR/etc/run
 install -m 0755 "$RUNIX_BIN" "$ROOTFS_DIR/sbin/runix"
 install -m 0755 "$RUNIXCTL_BIN" "$ROOTFS_DIR/usr/bin/runixctl"
 install -m 0755 "$ROOT_DIR/scripts/runix-wm-demo.sh" "$ROOTFS_DIR/usr/local/bin/runix-wm-demo"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$ROOTFS_DIR/usr/local/bin/runix-dbus-broker"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-capture.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-capture"
 install -m 0644 "$ROOT_DIR/scripts/niri-config.kdl" "$ROOTFS_DIR/etc/niri/config.kdl"
 install -m 0644 "$ROOT_DIR/scripts/sway-config" "$ROOTFS_DIR/etc/runix/sway/config"
@@ -130,20 +168,37 @@ install -m 0644 "$ROOT_DIR/scripts/arch/dbus-broker.service" "$ROOTFS_DIR/etc/ru
 install -m 0644 "$ROOT_DIR/scripts/arch/drm-perms.service" "$ROOTFS_DIR/etc/runix/system/drm-perms.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$ROOTFS_DIR/etc/runix/system/control-socket-perms.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/niri-capture.service" "$ROOTFS_DIR/etc/runix/system/niri-capture.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/journald.service" "$ROOTFS_DIR/etc/runix/system/journald.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$ROOTFS_DIR/etc/runix/system/elogind.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/polkit.service" "$ROOTFS_DIR/etc/runix/system/polkit.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/xorg.service" "$ROOTFS_DIR/etc/runix/system/xorg.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/xfce.service" "$ROOTFS_DIR/etc/runix/system/xfce.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/session-check.service" "$ROOTFS_DIR/etc/runix/system/session-check.service"
+mkdir -p "$ROOTFS_DIR/home/arch/.config/autostart"
+install -m 0644 "$ROOT_DIR/scripts/arch/runix-demo.desktop" "$ROOTFS_DIR/home/arch/.config/autostart/runix-demo.desktop"
+install -m 0644 "$ROOT_DIR/scripts/arch/polkit-agent.desktop" "$ROOTFS_DIR/home/arch/.config/autostart/polkit-agent.desktop"
 install -m 0644 "$ROOT_DIR/scripts/arch/sway.service" "$ROOTFS_DIR/etc/runix/system/sway.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/niri.service" "$ROOTFS_DIR/etc/runix/system/niri.service"
 install -m 0644 "$ROOT_DIR/units/seatd.service" "$ROOTFS_DIR/etc/runix/system/seatd.service"
 install -m 0644 "$ROOT_DIR/units/drm.service" "$ROOTFS_DIR/etc/runix/system/drm.service"
 
 # Enabled units: native runix units plus real Arch systemd units (sshd).
-for unit in user-runtime-dir.service dbus-broker.service seatd.service drm.service drm-perms.service control-socket-perms.service "${WM_COMPOSITOR}.service"; do
-    ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
-done
-if [ "$WM_COMPOSITOR" = "niri" ]; then
-    ln -sfn "/etc/runix/system/niri-capture.service" "$ROOTFS_DIR/etc/runix/enabled/niri-capture.service"
+if [ "$WM_COMPOSITOR" = "xfce" ]; then
+    for unit in user-runtime-dir.service journald.service dbus-broker.service elogind.service polkit.service control-socket-perms.service xorg.service xfce.service session-check.service; do
+        ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
+    done
+else
+    for unit in user-runtime-dir.service journald.service dbus-broker.service seatd.service drm.service drm-perms.service control-socket-perms.service "${WM_COMPOSITOR}.service"; do
+        ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
+    done
+    if [ "$WM_COMPOSITOR" = "niri" ]; then
+        ln -sfn "/etc/runix/system/niri-capture.service" "$ROOTFS_DIR/etc/runix/enabled/niri-capture.service"
+    fi
 fi
 ln -sfn "/usr/lib/systemd/system/sshdgenkeys.service" "$ROOTFS_DIR/etc/runix/enabled/sshdgenkeys.service"
 ln -sfn "/usr/lib/systemd/system/sshd.service" "$ROOTFS_DIR/etc/runix/enabled/sshd.service"
+
+chmod 1777 "$ROOTFS_DIR/tmp" "$ROOTFS_DIR/var/tmp" 2>/dev/null || true
 
 echo "== creating ext4 image ($IMAGE_SIZE)"
 rm -f "$RAW_IMAGE"

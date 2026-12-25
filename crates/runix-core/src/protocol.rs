@@ -25,6 +25,8 @@ pub enum Request {
     Disable(String),
     Cat(String),
     Override(String),
+    PowerOff,
+    Reboot,
 }
 
 impl Request {
@@ -52,6 +54,20 @@ impl Request {
                     Err("STATUS takes no arguments".to_string())
                 }
             }
+            "POWEROFF" => {
+                if rest.is_empty() {
+                    Ok(Request::PowerOff)
+                } else {
+                    Err("POWEROFF takes no arguments".to_string())
+                }
+            }
+            "REBOOT" => {
+                if rest.is_empty() {
+                    Ok(Request::Reboot)
+                } else {
+                    Err("REBOOT takes no arguments".to_string())
+                }
+            }
             "START" => Ok(Request::Start(single_unit(&rest)?)),
             "STOP" => Ok(Request::Stop(single_unit(&rest)?)),
             "RESTART" => Ok(Request::Restart(single_unit(&rest)?)),
@@ -74,6 +90,8 @@ impl Request {
             Request::Disable(unit) => format!("DISABLE {unit}"),
             Request::Cat(unit) => format!("CAT {unit}"),
             Request::Override(unit) => format!("OVERRIDE {unit}"),
+            Request::PowerOff => "POWEROFF".to_string(),
+            Request::Reboot => "REBOOT".to_string(),
         }
     }
 }
@@ -161,6 +179,8 @@ mod tests {
             Request::Disable("ssh.service".into()),
             Request::Cat("sshd.service".into()),
             Request::Override("sshd.service".into()),
+            Request::PowerOff,
+            Request::Reboot,
         ] {
             let wire = request.to_wire();
             assert_eq!(Request::parse(&wire).unwrap(), request);
@@ -201,6 +221,14 @@ mod tests {
         assert_eq!(
             Request::parse("FROB a").unwrap_err(),
             "unknown command: FROB"
+        );
+        assert_eq!(
+            Request::parse("POWEROFF extra").unwrap_err(),
+            "POWEROFF takes no arguments"
+        );
+        assert_eq!(
+            Request::parse("REBOOT extra").unwrap_err(),
+            "REBOOT takes no arguments"
         );
     }
 

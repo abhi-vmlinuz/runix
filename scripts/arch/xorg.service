@@ -1,0 +1,13 @@
+[Unit]
+Description=Xorg display :0 (modesetting / software glamor)
+After=dbus-broker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+Environment=HOME=/root
+Environment=LIBGL_ALWAYS_SOFTWARE=1
+ExecStartPre=/bin/sh -c 'modprobe virtio_gpu 2>/dev/null || true; modprobe bochs 2>/dev/null || true'
+ExecStartPre=/bin/sh -c 'mkdir -p /tmp/.X11-unix /tmp/.ICE-unix && chmod 1777 /tmp/.X11-unix /tmp/.ICE-unix'
+ExecStart=/usr/bin/Xorg :0 -ac -nolisten tcp -keeptty vt1 -logfile /dev/stderr

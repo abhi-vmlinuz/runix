@@ -30,7 +30,7 @@ use crate::logs::LogRegistry;
 use crate::mounts;
 use crate::notify::{self, NotifyRegistry};
 use crate::signals;
-use crate::supervisor::{self, Runtime, Supervisor};
+use crate::supervisor::{self, RequestedAction, Runtime, Supervisor};
 
 const TOKEN_SIGNAL: u64 = 1;
 const TOKEN_TIMER: u64 = 2;
@@ -344,10 +344,20 @@ fn run_loop(
     'outer: loop {
         // Fire restart/start/stop timers that are already due before sleeping.
         let now = Instant::now();
+        let mut requested_shutdown = None;
         if let Some(sup) = supervisor.as_mut() {
             sup.process_restarts(&mut rt, now);
             sup.advance_starts(&mut rt, now);
             sup.check_timers(&mut rt, now);
+            requested_shutdown = sup.take_requested_action();
+        }
+        if let Some(requested) = requested_shutdown {
+            action = match requested {
+                RequestedAction::PowerOff => Action::PowerOff,
+                RequestedAction::Reboot => Action::Reboot,
+            };
+            log::info(format_args!("control requested shutdown ({action:?})"));
+            break 'outer;
         }
         control_conns.expire(&rt.epoll, now);
 

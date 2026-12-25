@@ -1,0 +1,9 @@
+[Unit]
+Description=Verify elogind org.freedesktop.login1 and polkit on the system bus
+After=elogind.service polkit.service dbus-broker.service
+Requires=elogind.service dbus-broker.service
+
+[Service]
+Type=oneshot
+Restart=no
+ExecStart=/bin/sh -c 'loginctl list-seats; busctl --system list | grep -E "org.freedesktop.login1|org.freedesktop.PolicyKit1"'

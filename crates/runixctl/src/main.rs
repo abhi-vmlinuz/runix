@@ -28,6 +28,8 @@ COMMANDS:
     disable <UNIT>     Disable a unit (remove the enabled symlink)
     cat <UNIT>         Print the resolved unit text (base + drop-ins)
     override <UNIT>    Copy the resolved unit into the native override directory
+    poweroff            Power off the machine (PID 1) or exit the supervisor (subreaper)
+    reboot              Reboot the machine (PID 1) or exit the supervisor (subreaper)
     -h, --help          Show this help and exit
     -V, --version       Show version and exit
 
@@ -89,6 +91,12 @@ impl Cli {
                     return Err("STATUS takes no arguments".to_string());
                 }
                 Request::Status
+            }
+            "POWEROFF" | "REBOOT" => {
+                if !positionals.is_empty() {
+                    return Err(format!("{command} takes no arguments"));
+                }
+                Request::parse(&command)?
             }
             "START" | "STOP" | "RESTART" | "ENABLE" | "DISABLE" | "CAT" | "OVERRIDE" => {
                 if positionals.len() != 1 {
@@ -207,6 +215,12 @@ mod tests {
 
         let cli = Cli::parse(args(&["override", "demo.service"])).unwrap();
         assert_eq!(cli.request, Some(Request::Override("demo.service".into())));
+
+        let cli = Cli::parse(args(&["poweroff"])).unwrap();
+        assert_eq!(cli.request, Some(Request::PowerOff));
+
+        let cli = Cli::parse(args(&["reboot"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Reboot));
     }
 
     #[test]
@@ -243,6 +257,10 @@ mod tests {
         assert_eq!(
             Cli::parse(args(&["status", "extra"])).unwrap_err(),
             "STATUS takes no arguments"
+        );
+        assert_eq!(
+            Cli::parse(args(&["poweroff", "extra"])).unwrap_err(),
+            "POWEROFF takes no arguments"
         );
     }
 

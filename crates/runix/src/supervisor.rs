@@ -144,6 +144,13 @@ impl Service {
     }
 }
 
+/// System power action requested through the control socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedAction {
+    PowerOff,
+    Reboot,
+}
+
 /// The supervisor owns one `Service` per loaded unit.
 pub struct Supervisor {
     services: BTreeMap<String, Service>,
@@ -153,6 +160,8 @@ pub struct Supervisor {
     predecessors: BTreeMap<String, Vec<String>>,
     /// Units queued to start, awaiting dependencies.
     pending_starts: BTreeSet<String>,
+    /// Power action requested via `runixctl`, consumed by the event loop.
+    requested_action: Option<RequestedAction>,
     cgroups: Option<CgroupManager>,
     loader: UnitLoader,
     enabled_dir: PathBuf,
@@ -203,10 +212,16 @@ impl Supervisor {
             order,
             predecessors,
             pending_starts: BTreeSet::new(),
+            requested_action: None,
             cgroups,
             loader,
             enabled_dir,
         })
+    }
+
+    /// Take a pending power action requested via the control socket.
+    pub fn take_requested_action(&mut self) -> Option<RequestedAction> {
+        self.requested_action.take()
     }
 
     /// Earliest pending deadline (restart, start timeout, stop timeout).
@@ -564,6 +579,14 @@ impl Supervisor {
                     }
                     Err(err) => Response::Err(format!("cannot read {name}: {err}")),
                 }
+            }
+            Request::PowerOff => {
+                self.requested_action = Some(RequestedAction::PowerOff);
+                Response::Ok(vec!["poweroff requested".to_string()])
+            }
+            Request::Reboot => {
+                self.requested_action = Some(RequestedAction::Reboot);
+                Response::Ok(vec!["reboot requested".to_string()])
             }
             Request::Override(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);

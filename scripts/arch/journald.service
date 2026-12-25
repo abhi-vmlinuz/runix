@@ -1,0 +1,8 @@
+[Unit]
+Description=System journal (systemd-journald) for dbus-broker logging
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=200ms
+ExecStart=/usr/lib/systemd/systemd-journald

@@ -507,6 +507,80 @@ fn cat_and_override_control_commands() {
     assert!(status.success(), "stderr:\n{stderr}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn poweroff_and_reboot_requests_shut_down_runix() {
+    for (command, expected_action) in [("POWEROFF", "PowerOff"), ("REBOOT", "Reboot")] {
+        let root = temp_dir(&format!("power-{command}"));
+        let units = root.join("units");
+        let enabled = root.join("enabled");
+        let socket = root.join("control.sock");
+        fs::create_dir_all(&units).unwrap();
+        fs::write(
+            units.join("demo.service"),
+            "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'exec sleep 30'\n",
+        )
+        .unwrap();
+
+        let bin = env!("CARGO_BIN_EXE_runix");
+        let mut child = Command::new(bin)
+            .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+            .arg(&units)
+            .arg("--enabled-dir")
+            .arg(&enabled)
+            .arg("--control-socket")
+            .arg(&socket)
+            .arg("demo.service")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn runix");
+        wait_for_file(&socket, "control socket");
+        sleep(Duration::from_millis(100));
+
+        assert_eq!(
+            send(&socket, command).unwrap(),
+            Response::Ok(vec![format!("{} requested", command.to_ascii_lowercase())])
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait().unwrap() {
+                Some(_) => break,
+                None if Instant::now() < deadline => sleep(Duration::from_millis(20)),
+                None => {
+                    unsafe {
+                        libc::kill(child.id() as i32, libc::SIGKILL);
+                    }
+                    panic!("runix did not shut down after {command}");
+                }
+            }
+        }
+        let status = child.wait().unwrap();
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(status.success(), "stderr:\n{stderr}");
+        assert!(
+            stderr.contains(&format!("control requested shutdown ({expected_action})")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("runix: stopping demo.service: sending SIGTERM"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("subreaper mode: exiting cleanly"),
+            "{stderr}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
 #[test]
 fn enabled_dir_selects_units_at_boot() {
     let root = temp_dir("enabled");
