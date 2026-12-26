@@ -115,6 +115,7 @@ install -m 0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$SYSTEM_DIR/getty-tty1.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$SYSTEM_DIR/network.service"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$(in_target /usr/local/bin/runix-dbus-broker)"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-modules-load.sh" "$(in_target /usr/local/bin/runix-modules-load)"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$(in_target /usr/local/bin/runix-network)"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$(in_target /usr/local/bin/runix-sync-boot)"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$(in_target /usr/local/bin/runix-niri-session)"
@@ -219,7 +220,7 @@ enable_unit() {
     ln -sfn "/etc/runix/system/$unit" "$ENABLED_DIR/$unit"
 }
 
-CORE_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service getty-tty1.service"
+CORE_UNITS="user-runtime-dir.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service getty-tty1.service"
 for unit in $CORE_UNITS; do
     enable_unit "$unit"
 done

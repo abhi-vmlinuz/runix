@@ -157,11 +157,13 @@ fn getty_template_instantiates_and_maps_type_idle() {
     assert_eq!(unit.service.standard_input, StandardInput::Tty);
     assert_eq!(unit.service.standard_output, StandardOutput::Tty);
     assert_eq!(unit.service.tty_path.as_deref(), Some("/dev/ttyS0"));
+    assert_eq!(unit.unit.condition_path_exists.len(), 1);
+    assert_eq!(unit.unit.condition_path_exists[0].path, "/dev/tty0");
+    assert!(!unit.unit.condition_path_exists[0].negated);
     for expected in [
         "UtmpIdentifier",
         "UnsetEnvironment",
         "ImportCredential",
-        "ConditionPathExists",
         "[Install] Alias",
         "[Install] DefaultInstance",
     ] {

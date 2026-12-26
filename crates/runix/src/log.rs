@@ -9,9 +9,20 @@
 //! The console log level is controlled by `RUNIX_LOG_LEVEL` or the kernel
 //! command line option `runix.log_level=` (values: `debug`, `info`, `warn`,
 //! `error`, `quiet`). The default is `info`.
+//!
+//! Persistent log sink: in PID 1 mode (after `/run` is mounted), all lines at
+//! `info` and above (including service output) are also appended to
+//! `/run/runix/runix.log` regardless of the console log level, rotating to
+//! `<path>.1` at [`MAX_LOG_FILE_BYTES`]. Override with `RUNIX_LOG_FILE` or
+//! `runix.log_file=` (set to `none`/`off`/empty to disable). In subreaper mode
+//! the file sink is disabled unless `RUNIX_LOG_FILE` is explicitly set.
 
+use runix_core::RunMode;
 use std::fmt::Arguments;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const LEVEL_DEBUG: u8 = 0;
@@ -20,7 +31,58 @@ const LEVEL_WARN: u8 = 2;
 const LEVEL_ERROR: u8 = 3;
 const LEVEL_QUIET: u8 = 4;
 
+/// Default persistent log file in PID 1 mode.
+pub const DEFAULT_LOG_FILE: &str = "/run/runix/runix.log";
+/// Maximum size of the active log file before rotating to `<path>.1`.
+pub const MAX_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 static LOG_LEVEL: AtomicU8 = AtomicU8::new(LEVEL_INFO);
+static LOG_FILE: Mutex<Option<LogSink>> = Mutex::new(None);
+
+struct LogSink {
+    path: PathBuf,
+    file: File,
+    bytes: u64,
+    max_bytes: u64,
+}
+
+impl LogSink {
+    fn open(path: PathBuf, max_bytes: u64) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            file,
+            bytes,
+            max_bytes,
+        })
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let len = line.len() as u64;
+        if self.bytes > 0 && self.bytes.saturating_add(len) > self.max_bytes {
+            let rotated = PathBuf::from(format!("{}.1", self.path.display()));
+            let _ = std::fs::rename(&self.path, &rotated);
+            if let Ok(fresh) = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&self.path)
+            {
+                self.file = fresh;
+                self.bytes = 0;
+            }
+        }
+        if self.file.write_all(line.as_bytes()).is_ok() {
+            self.bytes = self.bytes.saturating_add(len);
+        }
+    }
+}
 
 fn parse_level(value: &str) -> Option<u8> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -30,6 +92,15 @@ fn parse_level(value: &str) -> Option<u8> {
         "error" | "err" | "3" => Some(LEVEL_ERROR),
         "quiet" | "off" | "none" | "4" => Some(LEVEL_QUIET),
         _ => None,
+    }
+}
+
+fn parse_log_file_value(value: &str) -> Option<PathBuf> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || matches!(trimmed.to_ascii_lowercase().as_str(), "none" | "off") {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
     }
 }
 
@@ -55,9 +126,36 @@ pub fn init() {
     LOG_LEVEL.store(level, Ordering::Relaxed);
 }
 
-/// True if a message at `level` should be written.
+/// Open the persistent log file (call after `/run` is mounted in PID 1 mode).
+/// Errors are ignored so logging can never prevent boot.
+pub fn init_file(mode: RunMode) {
+    let mut target: Option<PathBuf> = match mode {
+        RunMode::Pid1 => Some(PathBuf::from(DEFAULT_LOG_FILE)),
+        RunMode::Subreaper => None,
+    };
+    if let Ok(value) = std::env::var("RUNIX_LOG_FILE") {
+        target = parse_log_file_value(&value);
+    }
+    if let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline") {
+        for arg in cmdline.split_whitespace() {
+            if let Some(value) = arg.strip_prefix("runix.log_file=") {
+                target = parse_log_file_value(value);
+            }
+        }
+    }
+    let sink = target.and_then(|path| LogSink::open(path, MAX_LOG_FILE_BYTES).ok());
+    if let Ok(mut guard) = LOG_FILE.lock() {
+        *guard = sink;
+    }
+}
+
+/// True if a message at `level` should be written to the console.
 fn enabled(level: u8) -> bool {
     level >= LOG_LEVEL.load(Ordering::Relaxed)
+}
+
+fn has_file_sink() -> bool {
+    LOG_FILE.lock().map(|g| g.is_some()).unwrap_or(false)
 }
 
 /// Write one line: `runix: <message>`.
@@ -65,28 +163,32 @@ fn enabled(level: u8) -> bool {
 /// Write errors are ignored on purpose: an init system must keep running
 /// even if the console disappears.
 pub fn info(args: Arguments<'_>) {
-    if enabled(LEVEL_INFO) {
-        write_line("", args);
+    let to_console = enabled(LEVEL_INFO);
+    if to_console || has_file_sink() {
+        write_line("", args, to_console);
     }
 }
 
 /// Write one warning line: `runix: warning: <message>`.
 pub fn warn(args: Arguments<'_>) {
-    if enabled(LEVEL_WARN) {
-        write_line("warning: ", args);
+    let to_console = enabled(LEVEL_WARN);
+    if to_console || has_file_sink() {
+        write_line("warning: ", args, to_console);
     }
 }
 
 /// Write one error line: `runix: error: <message>`.
 pub fn error(args: Arguments<'_>) {
-    if enabled(LEVEL_ERROR) {
-        write_line("error: ", args);
+    let to_console = enabled(LEVEL_ERROR);
+    if to_console || has_file_sink() {
+        write_line("error: ", args, to_console);
     }
 }
 
 /// Write one service log line: `runix: <unit>: <message>`.
 pub fn service(unit: &str, message: &str) {
-    if !enabled(LEVEL_INFO) {
+    let to_console = enabled(LEVEL_INFO);
+    if !to_console && !has_file_sink() {
         return;
     }
     let mut line = String::with_capacity(unit.len() + message.len() + 16);
@@ -95,23 +197,30 @@ pub fn service(unit: &str, message: &str) {
     line.push_str(": ");
     line.push_str(message);
     line.push('\n');
-    write_atomic(&line);
+    write_atomic(&line, to_console);
 }
 
-fn write_line(prefix: &str, args: Arguments<'_>) {
+fn write_line(prefix: &str, args: Arguments<'_>, to_console: bool) {
     let mut line = String::with_capacity(128);
     line.push_str("runix: ");
     line.push_str(prefix);
     let _ = std::fmt::write(&mut line, args);
     line.push('\n');
-    write_atomic(&line);
+    write_atomic(&line, to_console);
 }
 
-/// Single write syscall to stderr; errors are ignored.
-fn write_atomic(line: &str) {
-    let mut out = std::io::stderr().lock();
-    let _ = out.write_all(line.as_bytes());
-    let _ = out.flush();
+/// Single write syscall to stderr (if enabled) plus append to persistent log file.
+fn write_atomic(line: &str, to_console: bool) {
+    if to_console {
+        let mut out = std::io::stderr().lock();
+        let _ = out.write_all(line.as_bytes());
+        let _ = out.flush();
+    }
+    if let Ok(mut guard) = LOG_FILE.lock()
+        && let Some(sink) = guard.as_mut()
+    {
+        sink.write_line(line);
+    }
 }
 
 #[cfg(test)]
@@ -129,5 +238,43 @@ mod tests {
         assert_eq!(parse_level("off"), Some(LEVEL_QUIET));
         assert_eq!(parse_level("3"), Some(LEVEL_ERROR));
         assert_eq!(parse_level("nope"), None);
+    }
+
+    #[test]
+    fn parses_log_file_values() {
+        assert_eq!(parse_log_file_value(""), None);
+        assert_eq!(parse_log_file_value("none"), None);
+        assert_eq!(parse_log_file_value("OFF"), None);
+        assert_eq!(
+            parse_log_file_value("/var/log/runix.log"),
+            Some(PathBuf::from("/var/log/runix.log"))
+        );
+    }
+
+    #[test]
+    fn log_sink_rotates_when_limit_exceeded() {
+        let dir = std::env::temp_dir().join(format!(
+            "runix-log-rot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("runix.log");
+        let rotated = dir.join("runix.log.1");
+        let mut sink = LogSink::open(path.clone(), 20).unwrap();
+        sink.write_line("first line 1234\n");
+        sink.write_line("second line 5678\n");
+        assert!(rotated.exists(), "expected rotated log file");
+        assert_eq!(
+            std::fs::read_to_string(&rotated).unwrap(),
+            "first line 1234\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "second line 5678\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

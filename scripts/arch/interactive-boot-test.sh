@@ -302,6 +302,123 @@ else
     status=1
 fi
 
+# Verify systemd-free guest shims: no systemd-journald, no systemd-modules-load,
+# and persistent log file is populated in /run/runix/runix.log.
+if pgrep -x systemd-journald >/dev/null 2>&1; then
+    echo "INTERACTIVE_TEST: no journald FAILED (systemd-journald is running)"
+    status=1
+else
+    echo "INTERACTIVE_TEST: no journald ok"
+fi
+if pgrep -x systemd-modules-load >/dev/null 2>&1; then
+    echo "INTERACTIVE_TEST: modules-load shim FAILED (systemd-modules-load is running)"
+    status=1
+else
+    echo "INTERACTIVE_TEST: modules-load shim ok"
+fi
+if [ -s /run/runix/runix.log ] \
+    && grep -q 'loaded ' /run/runix/runix.log \
+    && grep -q 'started dbus-broker.service' /run/runix/runix.log; then
+    echo "INTERACTIVE_TEST: persistent log ok (/run/runix/runix.log)"
+else
+    echo "INTERACTIVE_TEST: persistent log FAILED"
+    ls -la /run/runix 2>&1 | sed 's/^/INTERACTIVE_TEST: logdir: /'
+    status=1
+fi
+
+# Verify native StateDirectory= + UMask= directive without ExecStartPre mkdir.
+rm -rf /var/lib/runix-dirprobe
+cat > /etc/runix/system/runix-dirprobe.service <<'EOF'
+[Unit]
+Description=StateDirectory probe
+[Service]
+Type=oneshot
+StateDirectory=runix-dirprobe
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/bin/sh -c 'test "$(stat -c %%a "$(printenv STATE_DIRECTORY)")" = "700" && test "$(umask)" = "0077" && touch "$(printenv STATE_DIRECTORY)/ok"'
+EOF
+if /bin/runixctl start runix-dirprobe >/dev/null 2>&1; then
+    i=0
+    while [ "$i" -lt 50 ] && [ ! -f /var/lib/runix-dirprobe/ok ]; do
+        i=$((i + 1))
+        sleep 0.1
+    done
+    if [ -f /var/lib/runix-dirprobe/ok ] && [ "$(stat -c %a /var/lib/runix-dirprobe 2>/dev/null)" = "700" ]; then
+        echo "INTERACTIVE_TEST: state directory ok"
+    else
+        echo "INTERACTIVE_TEST: state directory FAILED"
+        status=1
+    fi
+else
+    echo "INTERACTIVE_TEST: state directory FAILED (start)"
+    status=1
+fi
+rm -rf /var/lib/runix-dirprobe /etc/runix/system/runix-dirprobe.service
+
+# Verify live .socket activation inside PID 1: create echo socket + service,
+# confirm the service is NOT running before traffic, connect over Unix stream
+# socket, accept on inherited fd 3, verify LISTEN_FDS/LISTEN_PID/LISTEN_FDNAMES.
+cat > /tmp/runix-socktest-srv.py <<'PYEOF'
+import os, socket
+s = socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM)
+conn, _ = s.accept()
+msg = f"RUNIX_SOCK_OK|{os.environ.get('LISTEN_FDS')}|{os.environ.get('LISTEN_PID')}|{os.getpid()}|{os.environ.get('LISTEN_FDNAMES')}\n"
+conn.sendall(msg.encode())
+conn.close()
+s.close()
+PYEOF
+cat > /etc/runix/system/runix-socktest.socket <<'EOF'
+[Unit]
+Description=Runix socket activation test
+[Socket]
+ListenStream=/run/runix-socktest.sock
+SocketMode=0660
+EOF
+cat > /etc/runix/system/runix-socktest.service <<'EOF'
+[Unit]
+Description=Runix socket activation echo server
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /tmp/runix-socktest-srv.py
+EOF
+if command -v python3 >/dev/null 2>&1 && /bin/runixctl start runix-socktest.socket >/tmp/socktest-start.log 2>&1; then
+    i=0
+    while [ "$i" -lt 50 ] && [ ! -S /run/runix-socktest.sock ]; do
+        i=$((i + 1))
+        sleep 0.1
+    done
+    sock_reply=""
+    if [ -S /run/runix-socktest.sock ]; then
+        sock_reply="$(python3 -c 'import socket; c = socket.socket(socket.AF_UNIX); c.settimeout(5); c.connect("/run/runix-socktest.sock"); print(c.recv(256).decode().strip()); c.close()' 2>/tmp/socktest-client.log || true)"
+    fi
+    echo "INTERACTIVE_TEST: socktest reply: $sock_reply"
+    sock_ok=0
+    case "$sock_reply" in
+        RUNIX_SOCK_OK\|1\|*\|*\|runix-socktest.socket)
+            lpid="$(printf '%s' "$sock_reply" | cut -d'|' -f3)"
+            cpid="$(printf '%s' "$sock_reply" | cut -d'|' -f4)"
+            if [ -n "$lpid" ] && [ "$lpid" = "$cpid" ]; then
+                sock_ok=1
+            fi
+            ;;
+    esac
+    if [ "$sock_ok" -eq 1 ]; then
+        echo "INTERACTIVE_TEST: socket activation ok"
+    else
+        echo "INTERACTIVE_TEST: socket activation FAILED"
+        cat /tmp/socktest-start.log /tmp/socktest-client.log 2>/dev/null | sed 's/^/INTERACTIVE_TEST: socktest: /'
+        /bin/runixctl status runix-socktest.service 2>&1 | sed 's/^/INTERACTIVE_TEST: socktest: /'
+        status=1
+    fi
+    /bin/runixctl stop runix-socktest.socket >/dev/null 2>&1 || true
+else
+    echo "INTERACTIVE_TEST: socket activation FAILED (start or no python3)"
+    cat /tmp/socktest-start.log 2>/dev/null | sed 's/^/INTERACTIVE_TEST: socktest: /'
+    status=1
+fi
+rm -f /etc/runix/system/runix-socktest.socket /etc/runix/system/runix-socktest.service /run/runix-socktest.sock /tmp/runix-socktest-srv.py
+
 if [ "$status" -eq 0 ]; then
     echo "INTERACTIVE_TEST: PASSED"
 else

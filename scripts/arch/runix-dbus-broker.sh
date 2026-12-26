@@ -21,5 +21,5 @@ while [ ! -S /run/dbus/system_bus_socket ] && [ "$i" -lt 100 ]; do
     i=$((i + 1))
 done
 chmod 0666 /run/dbus/system_bus_socket 2>/dev/null || true
-/usr/bin/systemd-notify --ready --status="system bus socket ready" || true
+/usr/bin/runixctl notify --ready --status="system bus socket ready" || true
 wait "$pid"

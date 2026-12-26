@@ -30,6 +30,7 @@ use crate::logs::LogRegistry;
 use crate::mounts;
 use crate::notify::{self, NotifyRegistry};
 use crate::signals;
+use crate::sockets::SocketRegistry;
 use crate::supervisor::{self, RequestedAction, Runtime, Supervisor};
 
 const TOKEN_SIGNAL: u64 = 1;
@@ -144,6 +145,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
     )?;
 
     let mut notify = NotifyRegistry::new(mode);
+    let sockets = SocketRegistry::new();
 
     let mut children = ChildTable::new();
     let logs = LogRegistry::new();
@@ -166,6 +168,9 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
             env: None,
             working_directory: None,
             identity: None,
+            umask: None,
+            listen_fds: &[],
+            listen_fd_names: None,
         })?;
         log::info(format_args!(
             "spawned child {} ({label}) cmd={}",
@@ -208,7 +213,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
 
         let loader = UnitLoader::new(supervisor::resolve_unit_dirs(cfg));
         let enabled_dir = supervisor::resolve_enabled_dir(cfg, mode);
-        let mut sup = match Supervisor::new(units, cgroups, loader, enabled_dir) {
+        let mut sup = match Supervisor::new_with_mode(units, cgroups, loader, enabled_dir, mode) {
             Ok(sup) => sup,
             Err(err) => {
                 log::error(format_args!("{err}"));
@@ -260,6 +265,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
             logs,
             epoll: epoll_fd,
             notify,
+            sockets,
             stop_grace: Duration::from_millis(cfg.stop_grace_ms),
         };
 
@@ -284,6 +290,9 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
                 env: None,
                 working_directory: None,
                 identity: None,
+                umask: None,
+                listen_fds: &[],
+                listen_fd_names: None,
             })?;
             log::info(format_args!(
                 "spawned child {} (boot-test) cmd={}",
@@ -311,6 +320,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
         logs,
         epoll: epoll_fd,
         notify,
+        sockets,
         stop_grace: Duration::from_millis(cfg.stop_grace_ms),
     };
     run_loop(
@@ -446,6 +456,11 @@ fn run_loop(
                         log::warn(format_args!("control socket accept failed: {err}"));
                     }
                 }
+                token if SocketRegistry::is_socket_token(token) => {
+                    if let Some(sup) = supervisor.as_mut() {
+                        sup.on_socket_event(token, &mut rt, Instant::now());
+                    }
+                }
                 token if token >= FIRST_CONTROL_CONN_TOKEN => {
                     if let Some(sup) = supervisor.as_mut()
                         && let Err(err) =
@@ -488,10 +503,11 @@ fn run_loop(
     }
     let _ = rt.logs.drain_all(&rt.epoll);
 
-    // Remove the (now empty) cgroup base directory and notify sockets.
+    // Remove the (now empty) cgroup base directory, sockets and notify sockets.
     if let Some(cg) = &cgroup_cleanup {
         let _ = cg.remove_base();
     }
+    rt.sockets.cleanup(&rt.epoll);
     rt.notify.cleanup();
     if let Some(server) = &control_server {
         server.cleanup();

@@ -5,4 +5,4 @@ Before=udev.service sysctl.service keyd.service network.service seatd.service ac
 [Service]
 Type=oneshot
 Restart=no
-ExecStart=/usr/lib/systemd/systemd-modules-load
+ExecStart=/usr/local/bin/runix-modules-load

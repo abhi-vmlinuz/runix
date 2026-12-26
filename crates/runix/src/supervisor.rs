@@ -43,7 +43,42 @@ use crate::children::{ChildTable, SpawnRequest};
 use crate::log;
 use crate::logs::LogRegistry;
 use crate::notify::NotifyRegistry;
+use crate::sockets::SocketRegistry;
 use crate::users::{self, Identity};
+use runix_core::RunMode;
+use std::os::fd::RawFd;
+
+/// Base directories for `RuntimeDirectory=`, `StateDirectory=`,
+/// `CacheDirectory=`, and `LogsDirectory=`.
+#[derive(Debug, Clone)]
+pub struct DirRoots {
+    pub runtime: PathBuf,
+    pub state: PathBuf,
+    pub cache: PathBuf,
+    pub logs: PathBuf,
+}
+
+impl DirRoots {
+    pub fn for_mode(mode: RunMode) -> Self {
+        match mode {
+            RunMode::Pid1 => Self {
+                runtime: PathBuf::from("/run"),
+                state: PathBuf::from("/var/lib"),
+                cache: PathBuf::from("/var/cache"),
+                logs: PathBuf::from("/var/log"),
+            },
+            RunMode::Subreaper => {
+                let base = std::env::temp_dir().join(format!("runix-dirs-{}", std::process::id()));
+                Self {
+                    runtime: base.join("run"),
+                    state: base.join("lib"),
+                    cache: base.join("cache"),
+                    logs: base.join("log"),
+                }
+            }
+        }
+    }
+}
 
 /// Runtime resources owned by the event loop.
 pub struct Runtime {
@@ -51,6 +86,7 @@ pub struct Runtime {
     pub logs: LogRegistry,
     pub epoll: OwnedFd,
     pub notify: NotifyRegistry,
+    pub sockets: SocketRegistry,
     pub stop_grace: Duration,
 }
 
@@ -94,6 +130,9 @@ pub struct Service {
     started_at: Option<Instant>,
     stop_requested: bool,
     started_once: bool,
+    /// True after a `ConditionPathExists=` check skipped starting this unit
+    /// (prevents `Wants=` auto-queuing from retrying in an infinite loop).
+    condition_skipped: bool,
 }
 
 impl Service {
@@ -126,6 +165,7 @@ impl Service {
             started_at: None,
             stop_requested: false,
             started_once: false,
+            condition_skipped: false,
         }
     }
 
@@ -162,17 +202,30 @@ pub struct Supervisor {
     cgroups: Option<CgroupManager>,
     loader: UnitLoader,
     enabled_dir: PathBuf,
+    dir_roots: DirRoots,
 }
 
 impl Supervisor {
     /// Build the supervisor from parsed units and compute the start order.
     ///
     /// Returns an error string if the ordering graph has a cycle.
+    #[cfg(test)]
     pub fn new(
         units: Vec<Unit>,
         cgroups: Option<CgroupManager>,
         loader: UnitLoader,
         enabled_dir: PathBuf,
+    ) -> Result<Self, String> {
+        Self::new_with_mode(units, cgroups, loader, enabled_dir, RunMode::Subreaper)
+    }
+
+    /// Build the supervisor configured for `mode` (PID 1 or subreaper).
+    pub fn new_with_mode(
+        units: Vec<Unit>,
+        cgroups: Option<CgroupManager>,
+        loader: UnitLoader,
+        enabled_dir: PathBuf,
+        mode: RunMode,
     ) -> Result<Self, String> {
         for unit in &units {
             for warning in &unit.warnings {
@@ -213,7 +266,15 @@ impl Supervisor {
             cgroups,
             loader,
             enabled_dir,
+            dir_roots: DirRoots::for_mode(mode),
         })
+    }
+
+    /// Override the root paths used for `RuntimeDirectory=` / `StateDirectory=` /
+    /// `CacheDirectory=` / `LogsDirectory=` (primarily for tests).
+    #[allow(dead_code)]
+    pub fn set_dir_roots(&mut self, roots: DirRoots) {
+        self.dir_roots = roots;
     }
 
     /// Load a unit from the unit directories into the running supervisor if it
@@ -412,19 +473,35 @@ impl Supervisor {
         lines.push(format!("Unit: {unit_path} ({enabled})"));
 
         lines.push("  Process".to_string());
-        let exec = unit
-            .service
-            .exec_start
-            .first()
-            .map(|cmd| cmd.argv.join(" "))
-            .unwrap_or_else(|| "-".to_string());
-        lines.push(format!(
-            "    Type: {} · User: {}:{}",
-            unit.service.service_type,
-            unit.service.user.as_deref().unwrap_or("root"),
-            unit.service.group.as_deref().unwrap_or("root")
-        ));
-        lines.push(format!("    Exec: {exec}"));
+        if let Some(sock) = &unit.socket {
+            lines.push(format!(
+                "    Type: socket · Triggers: {}",
+                sock.target_service(&unit.name)
+            ));
+            for addr in &sock.listen_stream {
+                lines.push(format!("    ListenStream: {addr}"));
+            }
+            for addr in &sock.listen_datagram {
+                lines.push(format!("    ListenDatagram: {addr}"));
+            }
+            if let Some(mode) = sock.socket_mode {
+                lines.push(format!("    SocketMode: {mode:04o}"));
+            }
+        } else {
+            let exec = unit
+                .service
+                .exec_start
+                .first()
+                .map(|cmd| cmd.argv.join(" "))
+                .unwrap_or_else(|| "-".to_string());
+            lines.push(format!(
+                "    Type: {} · User: {}:{}",
+                unit.service.service_type,
+                unit.service.user.as_deref().unwrap_or("root"),
+                unit.service.group.as_deref().unwrap_or("root")
+            ));
+            lines.push(format!("    Exec: {exec}"));
+        }
         if let Some(dir) = &unit.service.working_directory {
             lines.push(format!("    WorkingDirectory: {dir}"));
         }
@@ -573,14 +650,40 @@ impl Supervisor {
                     continue;
                 }
 
-                // Wait for required units and ordering predecessors that are
-                // still activating.
+                // Wait for required units, wanted units that are activating,
+                // and ordering predecessors that are still activating.
                 let mut waiting = false;
+                let mut auto_queued_want = false;
                 for dep in &service.unit.unit.requires {
                     if self.activation_blocks(dep) {
                         waiting = true;
                         break;
                     }
+                }
+                if !waiting {
+                    let wants = service.unit.unit.wants.clone();
+                    for dep in wants {
+                        if let Some(dep_svc) = self.services.get(&dep)
+                            && dep_svc.state == ServiceState::Stopped
+                            && !dep_svc.started_once
+                            && !dep_svc.condition_skipped
+                            && !dep_svc.stop_requested
+                            && dep_svc.restart_deadline.is_none()
+                            && !self.pending_starts.contains(&dep)
+                        {
+                            self.pending_starts.insert(dep);
+                            auto_queued_want = true;
+                            continue;
+                        }
+                        if self.activation_blocks(&dep) {
+                            waiting = true;
+                            break;
+                        }
+                    }
+                }
+                if auto_queued_want {
+                    progressed = true;
+                    continue;
                 }
                 if !waiting && let Some(preds) = self.predecessors.get(&name) {
                     for pred in preds {
@@ -674,6 +777,83 @@ impl Supervisor {
             }
             let _ = rt.logs.drain_all(&rt.epoll);
         }
+    }
+
+    /// Collect `root` and all loaded transitive `Requires=` / `Wants=`
+    /// dependencies that are not already active (skipping already-completed
+    /// `Type=oneshot` units).
+    fn collect_start_closure(&self, root: &str) -> Vec<String> {
+        let mut queue = VecDeque::new();
+        let mut visited = BTreeSet::new();
+        let mut to_start = Vec::new();
+        queue.push_back(root.to_string());
+        visited.insert(root.to_string());
+
+        while let Some(name) = queue.pop_front() {
+            let Some(service) = self.services.get(&name) else {
+                continue;
+            };
+            let is_active = service.pid.is_some()
+                || service.pre_pid.is_some()
+                || matches!(
+                    service.state,
+                    ServiceState::Running | ServiceState::Starting
+                );
+            let completed_oneshot = service.unit.service.service_type == ServiceType::Oneshot
+                && service.started_once
+                && service.state == ServiceState::Stopped;
+            if name == root || (!is_active && !completed_oneshot && !service.condition_skipped) {
+                to_start.push(name.clone());
+            }
+            for dep in service
+                .unit
+                .unit
+                .requires
+                .iter()
+                .chain(service.unit.unit.wants.iter())
+            {
+                if self.services.contains_key(dep) && visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+        to_start
+    }
+
+    /// Handle an incoming event on a `.socket` listener: load and start its
+    /// target service (passing listening fds via `LISTEN_FDS`/`LISTEN_PID`).
+    pub fn on_socket_event(&mut self, token: u64, rt: &mut Runtime, now: Instant) {
+        let Some((socket_unit, target_service)) = rt.sockets.on_event(&rt.epoll, token) else {
+            return;
+        };
+        log::info(format_args!(
+            "{socket_unit}: incoming traffic; activating {target_service}"
+        ));
+        if let Err(err) = self.ensure_unit_loaded(&target_service) {
+            log::error(format_args!(
+                "{socket_unit}: cannot load target {target_service}: {err}"
+            ));
+            return;
+        }
+        if let Some(service) = self.services.get(&target_service)
+            && (service.pid.is_some()
+                || service.pre_pid.is_some()
+                || matches!(
+                    service.state,
+                    ServiceState::Running | ServiceState::Starting
+                ))
+        {
+            return;
+        }
+        let closure = self.collect_start_closure(&target_service);
+        for dep in closure {
+            if let Some(svc) = self.services.get_mut(&dep) {
+                svc.stop_requested = false;
+                svc.restart_deadline = None;
+            }
+            self.pending_starts.insert(dep);
+        }
+        self.advance_starts(rt, now);
     }
 
     /// Handle a notification datagram for `name`.
@@ -772,11 +952,14 @@ impl Supervisor {
                         missing.join(", ")
                     ));
                 }
-                if let Some(service) = self.services.get_mut(&name) {
-                    service.stop_requested = false;
-                    service.restart_deadline = None;
+                let closure = self.collect_start_closure(&name);
+                for dep in closure {
+                    if let Some(service) = self.services.get_mut(&dep) {
+                        service.stop_requested = false;
+                        service.restart_deadline = None;
+                    }
+                    self.pending_starts.insert(dep);
                 }
-                self.pending_starts.insert(name.clone());
                 self.advance_starts(rt, now);
                 Response::Ok(vec![format!("{name}: start requested")])
             }
@@ -1169,6 +1352,7 @@ impl Supervisor {
                     handle_service_exit(service, now, successful);
                 }
                 let _ = rt.notify.unregister(&rt.epoll, &name);
+                rt.sockets.rearm_for_service(&rt.epoll, &name);
 
                 // Clean up the cgroup after the main process exited.
                 if let Some(cg) = &cgroups {
@@ -1195,12 +1379,50 @@ impl Supervisor {
 
     fn start_service(&mut self, name: &str, rt: &mut Runtime, now: Instant) {
         let cgroups = self.cgroups.clone();
+        let dir_roots = self.dir_roots.clone();
         let Some(service) = self.services.get_mut(name) else {
             return;
         };
         if service.pid.is_some() || service.pre_pid.is_some() {
             return;
         }
+
+        // Socket units bind listening descriptors directly instead of spawning
+        // a process.
+        if service.unit.is_socket() {
+            if rt.sockets.is_listening(name) {
+                return;
+            }
+            let unit = service.unit.clone();
+            service.start_limiter.record(now);
+            service.stop_requested = false;
+            service.last_exit = None;
+            service.last_exit_at = None;
+            service.start_deadline = None;
+            set_state(service, ServiceState::Starting);
+            match rt.sockets.activate(&rt.epoll, &unit) {
+                Ok(()) => {
+                    service.started_at = Some(now);
+                    service.started_once = true;
+                    set_state(service, ServiceState::Running);
+                }
+                Err(err) => {
+                    log::error(format_args!("{name}: cannot bind socket: {err}"));
+                    fail_start(service, &cgroups, name, now);
+                }
+            }
+            return;
+        }
+
+        // Evaluate ConditionPathExists= preconditions before starting.
+        if let Some(reason) = failed_path_condition(&service.unit) {
+            log::info(format_args!("{name}: skipped ({reason})"));
+            service.condition_skipped = true;
+            service.start_deadline = None;
+            service.restart_deadline = None;
+            return;
+        }
+        service.condition_skipped = false;
 
         if !service.start_limiter.can_start(now) {
             let count = service.start_limiter.recent_count(now);
@@ -1262,6 +1484,14 @@ impl Supervisor {
         service.identity = identity.clone();
         service.env = unit.service.environment.clone();
         set_state(service, ServiceState::Starting);
+
+        // Prepare RuntimeDirectory= / StateDirectory= / CacheDirectory= / LogsDirectory=.
+        if let Err(err) = prepare_unit_directories(&unit, &dir_roots, &identity, &mut service.env) {
+            log::error(format_args!("{name}: {err}"));
+            service.start_limiter.record(now);
+            fail_start(service, &cgroups, name, now);
+            return;
+        }
 
         // Type=notify gets a per-unit Unix datagram socket exported as
         // NOTIFY_SOCKET.
@@ -1334,8 +1564,14 @@ impl Supervisor {
             .and_then(|s| s.cgroup_dir.as_ref().map(|d| d.join("cgroup.procs")));
         let env = self.services.get(name).unwrap().env.clone();
         let identity = self.services.get(name).unwrap().identity.clone();
+        let (listen_fds, listen_fd_names) = rt.sockets.fds_for_service(&rt.epoll, name);
+        let fd_names_opt = if listen_fd_names.is_empty() {
+            None
+        } else {
+            Some(listen_fd_names.as_str())
+        };
 
-        match spawn_captured(
+        match spawn_captured_with_fds(
             name,
             name,
             &main_cmd,
@@ -1343,6 +1579,8 @@ impl Supervisor {
             procs_path.as_deref(),
             &env,
             &identity,
+            &listen_fds,
+            fd_names_opt,
             rt,
         ) {
             Ok(pid) => {
@@ -1399,6 +1637,7 @@ impl Supervisor {
     fn fail_start(&mut self, name: &str, rt: &mut Runtime, now: Instant) {
         let cgroups = self.cgroups.clone();
         let _ = rt.notify.unregister(&rt.epoll, name);
+        rt.sockets.rearm_for_service(&rt.epoll, name);
         if let Some(cg) = &cgroups {
             let _ = cg.remove_unit(name);
         }
@@ -1426,6 +1665,19 @@ impl Supervisor {
         service.restart_deadline = None;
         service.pending_exec.clear();
         service.start_deadline = None;
+
+        // Socket units simply close/unlink their listening sockets.
+        if service.unit.is_socket() {
+            rt.sockets.deactivate(&rt.epoll, name);
+            if matches!(
+                service.state,
+                ServiceState::Running | ServiceState::Starting
+            ) {
+                set_state(service, ServiceState::Stopping);
+            }
+            self.finalize_stop(name, rt, now);
+            return;
+        }
 
         // Cancel any in-flight ExecStartPre hook; it will be killed below via cgroup.
         let had_pre_pid = service.pre_pid.is_some();
@@ -1639,6 +1891,7 @@ impl Supervisor {
             let _ = cg.remove_unit(name);
         }
         let _ = rt.notify.unregister(&rt.epoll, name);
+        rt.sockets.rearm_for_service(&rt.epoll, name);
         let restart = {
             let service = self.services.get_mut(name).unwrap();
             service.cgroup_dir = None;
@@ -1656,9 +1909,15 @@ impl Supervisor {
             restart
         };
         if restart {
-            let service = self.services.get_mut(name).unwrap();
-            service.stop_requested = false;
-            self.start_service(name, rt, now);
+            let closure = self.collect_start_closure(name);
+            for dep in closure {
+                if let Some(service) = self.services.get_mut(&dep) {
+                    service.stop_requested = false;
+                    service.restart_deadline = None;
+                }
+                self.pending_starts.insert(dep);
+            }
+            self.advance_starts(rt, now);
         }
     }
 
@@ -1704,6 +1963,7 @@ impl Supervisor {
                 }
             }
             let _ = rt.notify.unregister(&rt.epoll, &name);
+            rt.sockets.rearm_for_service(&rt.epoll, &name);
             if let Some(cg) = &self.cgroups {
                 let _ = cg.remove_unit(&name);
             }
@@ -1768,6 +2028,34 @@ fn spawn_captured(
     identity: &Identity,
     rt: &mut Runtime,
 ) -> io::Result<u32> {
+    spawn_captured_with_fds(
+        name,
+        label,
+        cmd,
+        unit,
+        procs_path,
+        env,
+        identity,
+        &[],
+        None,
+        rt,
+    )
+}
+
+/// Spawn a child with captured stdout/stderr and optional socket-activation fds.
+#[allow(clippy::too_many_arguments)]
+fn spawn_captured_with_fds(
+    name: &str,
+    label: &str,
+    cmd: &ExecCommand,
+    unit: &Unit,
+    procs_path: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    identity: &Identity,
+    listen_fds: &[RawFd],
+    listen_fd_names: Option<&str>,
+    rt: &mut Runtime,
+) -> io::Result<u32> {
     let req = SpawnRequest {
         argv: &cmd.argv,
         label,
@@ -1779,6 +2067,9 @@ fn spawn_captured(
         env: Some(env),
         working_directory: unit.service.working_directory.as_deref().map(Path::new),
         identity: Some(identity),
+        umask: unit.service.umask,
+        listen_fds,
+        listen_fd_names,
     };
     let spawned = rt.children.spawn(&req)?;
     if let Some(stdout) = spawned.stdout
@@ -2113,8 +2404,24 @@ pub fn load_units(
     let enabled = enabled_unit_names(enabled_dir);
     if !enabled.is_empty() {
         let mut units = Vec::new();
-        for name in enabled {
-            let unit = loader.load(&name).map_err(|err| format!("{name}: {err}"))?;
+        let mut seen = BTreeSet::new();
+        let mut queue: VecDeque<String> = enabled.into_iter().collect();
+        while let Some(name) = queue.pop_front() {
+            let canonical = runix_core::units::normalize_unit_name(&name);
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            let unit = loader
+                .load(&canonical)
+                .map_err(|err| format!("{canonical}: {err}"))?;
+            for dep in unit.unit.requires.iter().chain(unit.unit.wants.iter()) {
+                if (dep.ends_with(".service") || dep.ends_with(".socket"))
+                    && !seen.contains(dep)
+                    && loader.find_unit_file(dep).is_some()
+                {
+                    queue.push_back(dep.clone());
+                }
+            }
             units.push(unit);
         }
         return Ok(units);
@@ -2122,6 +2429,124 @@ pub fn load_units(
     loader
         .load_all()
         .map_err(|err| format!("cannot load units: {err}"))
+}
+
+/// Evaluate `[Unit] ConditionPathExists=` entries using systemd semantics:
+/// all non-triggering conditions must pass (AND), and if any `|` triggering
+/// conditions exist, at least one of them must pass (OR). Returns a short
+/// reason if the unit should be skipped, or `None` when it should start.
+fn failed_path_condition(unit: &Unit) -> Option<String> {
+    let mut saw_trigger = false;
+    let mut trigger_passed = false;
+    let mut first_trigger_fail: Option<String> = None;
+
+    for cond in &unit.unit.condition_path_exists {
+        let exists = Path::new(&cond.path).exists();
+        let passed = if cond.negated { !exists } else { exists };
+        let desc = format!(
+            "condition failed: ConditionPathExists={}{}{}",
+            if cond.trigger { "|" } else { "" },
+            if cond.negated { "!" } else { "" },
+            cond.path
+        );
+        if cond.trigger {
+            saw_trigger = true;
+            if passed {
+                trigger_passed = true;
+            } else if first_trigger_fail.is_none() {
+                first_trigger_fail = Some(desc);
+            }
+        } else if !passed {
+            return Some(desc);
+        }
+    }
+    if saw_trigger && !trigger_passed {
+        return first_trigger_fail;
+    }
+    None
+}
+
+/// Create `RuntimeDirectory=`, `StateDirectory=`, `CacheDirectory=`, and
+/// `LogsDirectory=` entries under `roots`, chown before chmod, and export
+/// their paths in `env` as systemd does.
+fn prepare_unit_directories(
+    unit: &Unit,
+    roots: &DirRoots,
+    identity: &Identity,
+    env: &mut BTreeMap<String, String>,
+) -> io::Result<()> {
+    let groups: &[(&[String], &Path, Option<u32>, &str)] = &[
+        (
+            &unit.service.runtime_directory,
+            &roots.runtime,
+            unit.service.runtime_directory_mode,
+            "RUNTIME_DIRECTORY",
+        ),
+        (
+            &unit.service.state_directory,
+            &roots.state,
+            unit.service.state_directory_mode,
+            "STATE_DIRECTORY",
+        ),
+        (
+            &unit.service.cache_directory,
+            &roots.cache,
+            unit.service.cache_directory_mode,
+            "CACHE_DIRECTORY",
+        ),
+        (
+            &unit.service.logs_directory,
+            &roots.logs,
+            unit.service.logs_directory_mode,
+            "LOGS_DIRECTORY",
+        ),
+    ];
+    for &(names, root, mode, env_key) in groups {
+        if names.is_empty() {
+            continue;
+        }
+        let target_mode = mode.unwrap_or(0o755);
+        let mut created = Vec::with_capacity(names.len());
+        for rel in names {
+            if !is_safe_relative_dir(rel) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe {env_key} entry '{rel}'"),
+                ));
+            }
+            let path = root.join(rel);
+            std::fs::create_dir_all(&path)?;
+            chown_path(&path, identity.uid, identity.gid);
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(target_mode))?;
+            created.push(path.display().to_string());
+        }
+        env.insert(env_key.to_string(), created.join(":"));
+    }
+    Ok(())
+}
+
+fn is_safe_relative_dir(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.contains('\0') {
+        return false;
+    }
+    !Path::new(name)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn chown_path(path: &Path, uid: Option<u32>, gid: Option<u32>) {
+    if uid.is_none() && gid.is_none() {
+        return;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        let raw_uid = uid.unwrap_or(u32::MAX);
+        let raw_gid = gid.unwrap_or(u32::MAX);
+        unsafe {
+            let _ = libc::chown(cpath.as_ptr(), raw_uid, raw_gid);
+        }
+    }
 }
 
 #[cfg(test)]

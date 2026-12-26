@@ -886,6 +886,7 @@ fn standard_input_tty_connects_service_to_tty_and_reads_input() {
 #[test]
 fn log_level_warn_suppresses_info_and_service_output() {
     let units = TempUnits::new("loglevel");
+    let log_file = units.dir.join("runix.log");
     units.write(
         "chatty.service",
         "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'echo chatty-output; exec sleep 30'\n",
@@ -896,6 +897,7 @@ fn log_level_warn_suppresses_info_and_service_output() {
         .arg(&units.dir)
         .arg("chatty.service")
         .env("RUNIX_LOG_LEVEL", "warn")
+        .env("RUNIX_LOG_FILE", &log_file)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -918,6 +920,11 @@ fn log_level_warn_suppresses_info_and_service_output() {
     assert!(!stderr.contains("loaded 1 unit(s)"), "{stderr}");
     assert!(!stderr.contains("started chatty.service"), "{stderr}");
     assert!(!stderr.contains("chatty-output"), "{stderr}");
+    // Persistent log file still retains info and service lines even at warn level.
+    let saved = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(saved.contains("loaded 1 unit(s)"), "saved:\n{saved}");
+    assert!(saved.contains("started chatty.service"), "saved:\n{saved}");
+    assert!(saved.contains("chatty-output"), "saved:\n{saved}");
 }
 
 #[test]
@@ -985,6 +992,250 @@ fn dependency_cycle_is_fatal() {
         stderr.contains("a.service") && stderr.contains("b.service"),
         "{stderr}"
     );
+}
+
+fn wait_for_file(path: &Path, label: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !path.exists() && std::time::Instant::now() < deadline {
+        sleep(Duration::from_millis(20));
+    }
+    assert!(
+        path.exists(),
+        "timed out waiting for {label}: {}",
+        path.display()
+    );
+}
+
+#[test]
+fn wants_dependency_is_auto_started_and_failure_is_soft() {
+    let units = TempUnits::new("wants");
+    let flag_app = units.dir.join("app-ran");
+    let flag_want = units.dir.join("want-ran");
+    units.write(
+        "soft.service",
+        &format!(
+            "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo ok > {}; exit 1'\n",
+            flag_want.display()
+        ),
+    );
+    units.write(
+        "app.service",
+        &format!(
+            "[Unit]\nWants=soft.service\nAfter=soft.service\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo ok > {}'\n",
+            flag_app.display()
+        ),
+    );
+    let enabled = units.dir.join("enabled");
+    fs::create_dir_all(&enabled).unwrap();
+    // Enable ONLY app.service; soft.service must be pulled in automatically
+    // via Wants=, and its failure must NOT block app.service.
+    std::os::unix::fs::symlink(units.dir.join("app.service"), enabled.join("app.service")).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&flag_app, "app-ran");
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().expect("wait runix");
+    assert!(status.success());
+    assert!(flag_want.exists(), "Wants= unit was not auto-started");
+    assert!(
+        flag_app.exists(),
+        "app.service should run even when Wants= failed"
+    );
+}
+
+#[test]
+fn condition_path_exists_skips_service_cleanly() {
+    let units = TempUnits::new("cond");
+    let missing = units.dir.join("does-not-exist");
+    let skipped = units.dir.join("skipped-ran");
+    let ran = units.dir.join("ran");
+    let parent_ran = units.dir.join("parent-ran");
+    let present = units.dir.join("present");
+    fs::write(&present, "hi").unwrap();
+    units.write(
+        "skipme.service",
+        &format!(
+            "[Unit]\nConditionPathExists={}\nConditionPathExists=|!{}\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo bad > {}'\n",
+            missing.display(),
+            present.display(),
+            skipped.display()
+        ),
+    );
+    units.write(
+        "parent.service",
+        &format!(
+            "[Unit]\nWants=skipme.service\nAfter=skipme.service\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo ok > {}'\n",
+            parent_ran.display()
+        ),
+    );
+    units.write(
+        "runme.service",
+        &format!(
+            "[Unit]\nConditionPathExists=!/does/not/exist\nConditionPathExists=|{}\nConditionPathExists=|{}\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo ok > {}'\n",
+            missing.display(),
+            present.display(),
+            ran.display()
+        ),
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units.dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&ran, "ran");
+    wait_for_file(&parent_ran, "parent-ran");
+    sleep(Duration::from_millis(150));
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().expect("wait runix");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(!skipped.exists(), "skipme.service should have been skipped");
+    let skip_count = stderr
+        .matches("skipme.service: skipped (condition failed")
+        .count();
+    assert_eq!(
+        skip_count, 1,
+        "skipme.service must be skipped exactly once (no Wants loop):\n{stderr}"
+    );
+}
+
+#[test]
+fn unit_directories_and_umask_are_applied() {
+    let units = TempUnits::new("dirs");
+    let out_file = units.dir.join("out.txt");
+    let dir_name = format!("runix-test-{}", std::process::id());
+    units.write(
+        "dirs.service",
+        &format!(
+            "[Service]\nType=oneshot\nRuntimeDirectory={dir_name}\nRuntimeDirectoryMode=0750\nStateDirectory={dir_name}\nStateDirectoryMode=0700\nUMask=0077\nExecStart=/bin/sh -c 'printf \"%%s|%%s|%%s\" \"$(printenv RUNTIME_DIRECTORY)\" \"$(printenv STATE_DIRECTORY)\" \"$(umask)\" > {}'\n",
+            out_file.display()
+        ),
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units.dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&out_file, "out.txt");
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().expect("wait runix");
+    assert!(status.success());
+    let text = fs::read_to_string(&out_file).unwrap();
+    let parts: Vec<&str> = text.split('|').collect();
+    assert_eq!(parts.len(), 3, "{text:?}");
+    assert!(parts[0].ends_with(&dir_name), "{text:?}");
+    assert!(parts[1].ends_with(&dir_name), "{text:?}");
+    assert_eq!(parts[2], "0077", "{text:?}");
+    use std::os::unix::fs::PermissionsExt;
+    let rmode = fs::metadata(parts[0]).unwrap().permissions().mode() & 0o777;
+    let smode = fs::metadata(parts[1]).unwrap().permissions().mode() & 0o777;
+    assert_eq!(rmode, 0o750);
+    assert_eq!(smode, 0o700);
+    let _ = fs::remove_dir_all(parts[0]);
+    let _ = fs::remove_dir_all(parts[1]);
+}
+
+#[test]
+fn socket_activation_passes_listen_fds_and_pid() {
+    let units = TempUnits::new("sockact");
+    let sock_path = units.dir.join("echo.sock");
+    let report = units.dir.join("report.txt");
+    units.write(
+        "echo.socket",
+        &format!(
+            "[Unit]\nDescription=Echo socket\n[Socket]\nListenStream={}\nSocketMode=0660\n",
+            sock_path.display()
+        ),
+    );
+    units.write(
+        "echo.service",
+        &format!(
+            "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'printf \"%%s|%%s|%%s|%%s\" \"$(printenv LISTEN_FDS)\" \"$(printenv LISTEN_PID)\" \"$(readlink /proc/self/fd/3)\" \"$(printenv LISTEN_FDNAMES)\" > {}'\n",
+            report.display()
+        ),
+    );
+    let enabled = units.dir.join("enabled");
+    fs::create_dir_all(&enabled).unwrap();
+    // Enable ONLY the socket unit: echo.service must wait until a client connects.
+    std::os::unix::fs::symlink(units.dir.join("echo.socket"), enabled.join("echo.socket")).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&sock_path, "echo.sock");
+    assert!(
+        !report.exists(),
+        "service should not start before socket traffic"
+    );
+
+    // Trigger socket activation.
+    let _client = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+    wait_for_file(&report, "report.txt");
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().expect("wait runix");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    let text = fs::read_to_string(&report).unwrap();
+    let parts: Vec<&str> = text.split('|').collect();
+    assert_eq!(parts.len(), 4, "{text:?}");
+    assert_eq!(parts[0], "1", "LISTEN_FDS mismatch: {text:?}");
+    assert!(
+        stderr.contains(&format!("started echo.service (pid {}", parts[1])),
+        "LISTEN_PID={} did not match spawned pid in stderr:\n{stderr}",
+        parts[1]
+    );
+    assert!(
+        parts[2].starts_with("socket:["),
+        "fd 3 should be the inherited socket, got {:?} ({text:?})",
+        parts[2]
+    );
+    assert_eq!(parts[3], "echo.socket", "LISTEN_FDNAMES mismatch: {text:?}");
 }
 
 #[test]

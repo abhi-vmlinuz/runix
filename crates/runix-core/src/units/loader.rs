@@ -211,9 +211,10 @@ impl UnitLoader {
         .map_err(|source| LoadError::Parse { path, source })
     }
 
-    /// Load every concrete `*.service` file (template files containing `@`
-    /// with an empty instance are skipped; instantiate them by name instead).
-    /// Earlier directories shadow later ones; the result is sorted by name.
+    /// Load every concrete `*.service` and `*.socket` file (template files
+    /// containing `@` with an empty instance are skipped; instantiate them by
+    /// name instead). Earlier directories shadow later ones; the result is
+    /// sorted by name.
     pub fn load_all(&self) -> Result<Vec<Unit>, LoadError> {
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut names: Vec<String> = Vec::new();
@@ -237,7 +238,8 @@ impl UnitLoader {
                 let Some(name) = file_name.to_str() else {
                     continue;
                 };
-                if !name.ends_with(".service") || name.contains('@') {
+                if (!name.ends_with(".service") && !name.ends_with(".socket")) || name.contains('@')
+                {
                     continue;
                 }
                 if seen.insert(name.to_string()) {

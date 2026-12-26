@@ -611,6 +611,73 @@ fn enabled_dir_selects_units_at_boot() {
 }
 
 #[test]
+fn control_start_pulls_in_requires_and_wants_closure() {
+    let root = temp_dir("closure");
+    let units = root.join("units");
+    let enabled = root.join("enabled");
+    let socket = root.join("control.sock");
+    let marker_req = root.join("req-ran");
+    let marker_want = root.join("want-ran");
+    let marker_app = root.join("app-ran");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(
+        units.join("base.service"),
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'exec sleep 30'\n",
+    )
+    .unwrap();
+    fs::write(
+        units.join("req.service"),
+        format!(
+            "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo ok > {}'\n",
+            marker_req.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        units.join("want.service"),
+        format!(
+            "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo ok > {}'\n",
+            marker_want.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        units.join("app.service"),
+        format!(
+            "[Unit]\nRequires=req.service\nWants=want.service\nAfter=req.service want.service\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo ok > {}'\n",
+            marker_app.display()
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("base.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&socket, "control socket");
+    let resp = send(&socket, "START app").unwrap();
+    assert!(matches!(resp, Response::Ok(_)), "{resp:?}");
+    wait_for_file(&marker_app, "app-ran");
+    assert!(marker_req.exists(), "Requires= dependency was not started");
+    assert!(marker_want.exists(), "Wants= dependency was not started");
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn enable_loads_unit_and_status_reports_per_unit_details() {
     let root = temp_dir("dynamic");
     let units = root.join("units");

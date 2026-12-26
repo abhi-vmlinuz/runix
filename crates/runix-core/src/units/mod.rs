@@ -51,19 +51,26 @@ pub fn normalize_unit_name(name: &str) -> String {
     }
 }
 
-/// A parsed `.service` unit.
+/// A parsed `.service` or `.socket` unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
-    /// Canonical unit name, e.g. `sshd.service` or `getty@ttyS0.service`.
+    /// Canonical unit name, e.g. `sshd.service`, `getty@ttyS0.service`, or `dbus.socket`.
     pub name: String,
     pub unit: UnitSection,
     pub service: ServiceSection,
+    /// Present for `.socket` units (or units containing a `[Socket]` section).
+    pub socket: Option<SocketSection>,
     pub install: InstallSection,
     /// Directives/specifiers that were ignored instead of failing the parse.
     pub warnings: Vec<String>,
 }
 
 impl Unit {
+    /// True when this unit is a `.socket` activation unit.
+    pub fn is_socket(&self) -> bool {
+        self.name.ends_with(".socket")
+    }
+
     /// True when `[Install] WantedBy=` contains `target`.
     pub fn is_wanted_by(&self, target: &str) -> bool {
         let target = normalize_unit_name(target);
@@ -71,6 +78,46 @@ impl Unit {
             .wanted_by
             .iter()
             .any(|wanted| wanted == &target)
+    }
+}
+
+/// One `ConditionPathExists=` entry (supports leading `|` trigger and `!` negation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathCondition {
+    pub path: String,
+    pub negated: bool,
+    /// True when prefixed with `|` (OR-ed together with other triggering conditions).
+    pub trigger: bool,
+}
+
+/// `[Socket]` section for minimal socket activation (`Accept=no`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SocketSection {
+    pub listen_stream: Vec<String>,
+    pub listen_datagram: Vec<String>,
+    pub accept: bool,
+    /// Target service unit to activate (defaults to `<stem>.service`).
+    pub service: Option<String>,
+    /// Octal mode applied to created Unix sockets (e.g. `0o660`, `0o666`).
+    pub socket_mode: Option<u32>,
+    /// Octal mode applied to created parent directories (default `0o755`).
+    pub directory_mode: Option<u32>,
+    /// Listen backlog for stream sockets (default `128`).
+    pub backlog: Option<i32>,
+    /// Value exported in `LISTEN_FDNAMES` (defaults to the socket unit name).
+    pub file_descriptor_name: Option<String>,
+}
+
+impl SocketSection {
+    /// Resolve the service unit name activated by this socket unit.
+    pub fn target_service(&self, socket_unit_name: &str) -> String {
+        if let Some(service) = &self.service {
+            return normalize_unit_name(service);
+        }
+        let stem = socket_unit_name
+            .strip_suffix(".socket")
+            .unwrap_or(socket_unit_name);
+        format!("{stem}.service")
     }
 }
 
@@ -82,6 +129,8 @@ pub struct UnitSection {
     pub before: Vec<String>,
     pub requires: Vec<String>,
     pub wants: Vec<String>,
+    /// `ConditionPathExists=` preconditions (all must pass to start the unit).
+    pub condition_path_exists: Vec<PathCondition>,
     /// `StartLimitBurst=` override (defaults to `runix_core::state::START_LIMIT_BURST`).
     pub start_limit_burst: Option<usize>,
     /// `StartLimitIntervalSec=` override (defaults to
@@ -207,6 +256,20 @@ pub struct ServiceSection {
     pub user: Option<String>,
     pub group: Option<String>,
     pub working_directory: Option<String>,
+    /// `RuntimeDirectory=` names created under `/run` (or temp root in subreaper mode).
+    pub runtime_directory: Vec<String>,
+    pub runtime_directory_mode: Option<u32>,
+    /// `StateDirectory=` names created under `/var/lib`.
+    pub state_directory: Vec<String>,
+    pub state_directory_mode: Option<u32>,
+    /// `CacheDirectory=` names created under `/var/cache`.
+    pub cache_directory: Vec<String>,
+    pub cache_directory_mode: Option<u32>,
+    /// `LogsDirectory=` names created under `/var/log`.
+    pub logs_directory: Vec<String>,
+    pub logs_directory_mode: Option<u32>,
+    /// `UMask=` octal file-creation mask (default `0o022` when None).
+    pub umask: Option<u32>,
     /// Fully resolved environment (Environment= then EnvironmentFile=).
     pub environment: BTreeMap<String, String>,
     pub environment_files: Vec<EnvironmentFile>,
@@ -233,6 +296,15 @@ impl Default for ServiceSection {
             user: None,
             group: None,
             working_directory: None,
+            runtime_directory: Vec::new(),
+            runtime_directory_mode: None,
+            state_directory: Vec::new(),
+            state_directory_mode: None,
+            cache_directory: Vec::new(),
+            cache_directory_mode: None,
+            logs_directory: Vec::new(),
+            logs_directory_mode: None,
+            umask: None,
             environment: BTreeMap::new(),
             environment_files: Vec::new(),
             pid_file: None,
@@ -364,6 +436,10 @@ pub fn parse_unit_with_env_file_reader(
             section = Some(match header {
                 "Unit" => Section::Unit,
                 "Service" => Section::Service,
+                "Socket" => {
+                    raw.saw_socket_section = true;
+                    Section::Socket
+                }
                 "Install" => Section::Install,
                 other => {
                     raw.warnings.push(format!("ignored section [{other}]"));
@@ -390,6 +466,7 @@ pub fn parse_unit_with_env_file_reader(
             }
             Some(Section::Unit) => raw.parse_unit_key(key, value, line_no)?,
             Some(Section::Service) => raw.parse_service_key(key, value, line_no)?,
+            Some(Section::Socket) => raw.parse_socket_key(key, value, line_no)?,
             Some(Section::Install) => raw.parse_install_key(key, value, line_no)?,
             Some(Section::Other) => {
                 // Already warned about the section header; ignore its keys.
@@ -404,6 +481,7 @@ pub fn parse_unit_with_env_file_reader(
 enum Section {
     Unit,
     Service,
+    Socket,
     Install,
     Other,
 }
@@ -511,6 +589,7 @@ struct RawUnit {
     before: Vec<String>,
     requires: Vec<String>,
     wants: Vec<String>,
+    condition_path_exists: Vec<String>,
     start_limit_burst: Option<usize>,
     start_limit_interval: Option<Duration>,
     service_type: ServiceType,
@@ -525,6 +604,15 @@ struct RawUnit {
     user: Option<String>,
     group: Option<String>,
     working_directory: Option<String>,
+    runtime_directory: Vec<String>,
+    runtime_directory_mode: Option<u32>,
+    state_directory: Vec<String>,
+    state_directory_mode: Option<u32>,
+    cache_directory: Vec<String>,
+    cache_directory_mode: Option<u32>,
+    logs_directory: Vec<String>,
+    logs_directory_mode: Option<u32>,
+    umask: Option<u32>,
     pid_file: Option<String>,
     standard_input: StandardInput,
     standard_output: StandardOutput,
@@ -532,6 +620,8 @@ struct RawUnit {
     tty_path: Option<String>,
     raw_environment: Vec<(usize, Option<String>)>,
     raw_environment_files: Vec<(usize, String)>,
+    saw_socket_section: bool,
+    socket: SocketSection,
     wanted_by: Vec<String>,
     warnings: Vec<String>,
 }
@@ -545,6 +635,7 @@ impl RawUnit {
             before: Vec::new(),
             requires: Vec::new(),
             wants: Vec::new(),
+            condition_path_exists: Vec::new(),
             start_limit_burst: None,
             start_limit_interval: None,
             service_type: ServiceType::Simple,
@@ -559,6 +650,15 @@ impl RawUnit {
             user: None,
             group: None,
             working_directory: None,
+            runtime_directory: Vec::new(),
+            runtime_directory_mode: None,
+            state_directory: Vec::new(),
+            state_directory_mode: None,
+            cache_directory: Vec::new(),
+            cache_directory_mode: None,
+            logs_directory: Vec::new(),
+            logs_directory_mode: None,
+            umask: None,
             pid_file: None,
             standard_input: StandardInput::Null,
             standard_output: StandardOutput::Capture,
@@ -566,6 +666,8 @@ impl RawUnit {
             tty_path: None,
             raw_environment: Vec::new(),
             raw_environment_files: Vec::new(),
+            saw_socket_section: false,
+            socket: SocketSection::default(),
             wanted_by: Vec::new(),
             warnings: Vec::new(),
         }
@@ -584,6 +686,13 @@ impl RawUnit {
             "Before" => apply_list(&mut self.before, value),
             "Requires" => apply_list(&mut self.requires, value),
             "Wants" => apply_list(&mut self.wants, value),
+            "ConditionPathExists" => {
+                if value.is_empty() {
+                    self.condition_path_exists.clear();
+                } else {
+                    self.condition_path_exists.push(value.to_string());
+                }
+            }
             "StartLimitBurst" => {
                 if value.is_empty() {
                     self.start_limit_burst = None;
@@ -720,6 +829,25 @@ impl RawUnit {
             "User" => self.user = non_empty(value),
             "Group" => self.group = non_empty(value),
             "WorkingDirectory" => self.working_directory = non_empty(value),
+            "RuntimeDirectory" => apply_list(&mut self.runtime_directory, value),
+            "StateDirectory" => apply_list(&mut self.state_directory, value),
+            "CacheDirectory" => apply_list(&mut self.cache_directory, value),
+            "LogsDirectory" => apply_list(&mut self.logs_directory, value),
+            "RuntimeDirectoryMode" => {
+                self.runtime_directory_mode = parse_optional_mode(key, value, &mut self.warnings);
+            }
+            "StateDirectoryMode" => {
+                self.state_directory_mode = parse_optional_mode(key, value, &mut self.warnings);
+            }
+            "CacheDirectoryMode" => {
+                self.cache_directory_mode = parse_optional_mode(key, value, &mut self.warnings);
+            }
+            "LogsDirectoryMode" => {
+                self.logs_directory_mode = parse_optional_mode(key, value, &mut self.warnings);
+            }
+            "UMask" => {
+                self.umask = parse_optional_mode(key, value, &mut self.warnings);
+            }
             "PIDFile" => self.pid_file = non_empty(value),
             "StandardInput" => match value {
                 "" | "null" => self.standard_input = StandardInput::Null,
@@ -759,6 +887,60 @@ impl RawUnit {
             other => self
                 .warnings
                 .push(format!("ignored directive [Service] {other}")),
+        }
+        Ok(())
+    }
+
+    fn parse_socket_key(&mut self, key: &str, value: &str, _line: usize) -> Result<(), ParseError> {
+        match key {
+            "ListenStream" => {
+                if value.is_empty() {
+                    self.socket.listen_stream.clear();
+                } else {
+                    self.socket.listen_stream.push(value.to_string());
+                }
+            }
+            "ListenDatagram" => {
+                if value.is_empty() {
+                    self.socket.listen_datagram.clear();
+                } else {
+                    self.socket.listen_datagram.push(value.to_string());
+                }
+            }
+            "Accept" => match value.to_ascii_lowercase().as_str() {
+                "" | "no" | "false" | "0" | "off" => self.socket.accept = false,
+                "yes" | "true" | "1" | "on" => {
+                    self.socket.accept = false;
+                    self.warnings
+                        .push("Accept=yes is not supported; treating as Accept=no".to_string());
+                }
+                other => self
+                    .warnings
+                    .push(format!("unsupported Accept={other} ignored")),
+            },
+            "Service" => self.socket.service = non_empty(value),
+            "SocketMode" => {
+                self.socket.socket_mode = parse_optional_mode(key, value, &mut self.warnings);
+            }
+            "DirectoryMode" => {
+                self.socket.directory_mode = parse_optional_mode(key, value, &mut self.warnings);
+            }
+            "Backlog" => {
+                if value.is_empty() {
+                    self.socket.backlog = None;
+                } else {
+                    match value.parse::<i32>() {
+                        Ok(n) if n > 0 => self.socket.backlog = Some(n),
+                        _ => self
+                            .warnings
+                            .push(format!("invalid Backlog={value} ignored")),
+                    }
+                }
+            }
+            "FileDescriptorName" => self.socket.file_descriptor_name = non_empty(value),
+            other => self
+                .warnings
+                .push(format!("ignored directive [Socket] {other}")),
         }
         Ok(())
     }
@@ -875,6 +1057,49 @@ impl RawUnit {
         let requires = compile_unit_list(&self.requires, &specs);
         let wants = compile_unit_list(&self.wants, &specs);
         let wanted_by = compile_unit_list(&self.wanted_by, &specs);
+        let condition_path_exists = self
+            .condition_path_exists
+            .iter()
+            .filter_map(|raw| {
+                let expanded = specs.expand(raw);
+                let trimmed = expanded.trim();
+                let (trigger, rest) = match trimmed.strip_prefix('|') {
+                    Some(rest) => (true, rest.trim()),
+                    None => (false, trimmed),
+                };
+                let (negated, path) = match rest.strip_prefix('!') {
+                    Some(rest) => (true, rest.trim()),
+                    None => (false, rest),
+                };
+                if path.is_empty() {
+                    None
+                } else {
+                    Some(PathCondition {
+                        path: path.to_string(),
+                        negated,
+                        trigger,
+                    })
+                }
+            })
+            .collect();
+        let socket = if self.saw_socket_section || self.name.ends_with(".socket") {
+            let mut s = self.socket;
+            s.listen_stream = s
+                .listen_stream
+                .into_iter()
+                .map(|v| specs.expand(&v))
+                .collect();
+            s.listen_datagram = s
+                .listen_datagram
+                .into_iter()
+                .map(|v| specs.expand(&v))
+                .collect();
+            s.service = s.service.map(|v| specs.expand(&v));
+            s.file_descriptor_name = s.file_descriptor_name.map(|v| specs.expand(&v));
+            Some(s)
+        } else {
+            None
+        };
 
         if specs.instance().is_some_and(str::is_empty) {
             warnings.push(format!(
@@ -891,6 +1116,7 @@ impl RawUnit {
                 before,
                 requires,
                 wants,
+                condition_path_exists,
                 start_limit_burst: self.start_limit_burst,
                 start_limit_interval: self.start_limit_interval,
             },
@@ -907,6 +1133,15 @@ impl RawUnit {
                 user: self.user.map(|v| specs.expand(&v)),
                 group: self.group.map(|v| specs.expand(&v)),
                 working_directory: self.working_directory.map(|v| specs.expand(&v)),
+                runtime_directory: expand_string_list(&self.runtime_directory, &specs),
+                runtime_directory_mode: self.runtime_directory_mode,
+                state_directory: expand_string_list(&self.state_directory, &specs),
+                state_directory_mode: self.state_directory_mode,
+                cache_directory: expand_string_list(&self.cache_directory, &specs),
+                cache_directory_mode: self.cache_directory_mode,
+                logs_directory: expand_string_list(&self.logs_directory, &specs),
+                logs_directory_mode: self.logs_directory_mode,
+                umask: self.umask,
                 environment,
                 environment_files,
                 pid_file: self.pid_file.map(|v| specs.expand(&v)),
@@ -915,9 +1150,27 @@ impl RawUnit {
                 standard_error: self.standard_error,
                 tty_path: self.tty_path.map(|v| specs.expand(&v)),
             },
+            socket,
             install: InstallSection { wanted_by },
             warnings,
         })
+    }
+}
+
+fn expand_string_list(items: &[String], specs: &Specifiers) -> Vec<String> {
+    items.iter().map(|item| specs.expand(item)).collect()
+}
+
+fn parse_optional_mode(key: &str, value: &str, warnings: &mut Vec<String>) -> Option<u32> {
+    if value.is_empty() {
+        return None;
+    }
+    match u32::from_str_radix(value, 8) {
+        Ok(mode) if mode <= 0o7777 => Some(mode),
+        _ => {
+            warnings.push(format!("invalid octal {key}={value} ignored"));
+            None
+        }
     }
 }
 
@@ -1488,5 +1741,86 @@ TTYPath=/dev/tty1
         assert!(parse_timespan("").is_err());
         assert!(parse_timespan("abc").is_err());
         assert!(parse_timespan("5lightyears").is_err());
+    }
+
+    #[test]
+    fn condition_directories_umask_and_socket_directives() {
+        let svc = parse_unit(
+            "svc.service",
+            r#"
+[Unit]
+ConditionPathExists=/etc/present
+ConditionPathExists=!/etc/absent
+ConditionPathExists=|!/etc/key1
+ConditionPathExists=|!/etc/key2
+
+[Service]
+RuntimeDirectory=svc run-sub
+RuntimeDirectoryMode=0750
+StateDirectory=svc-state
+StateDirectoryMode=0700
+CacheDirectory=svc-cache
+LogsDirectory=svc-logs
+UMask=0077
+ExecStart=/bin/true
+"#,
+        )
+        .unwrap();
+        assert_eq!(svc.unit.condition_path_exists.len(), 4);
+        assert_eq!(svc.unit.condition_path_exists[0].path, "/etc/present");
+        assert!(!svc.unit.condition_path_exists[0].negated);
+        assert!(!svc.unit.condition_path_exists[0].trigger);
+        assert_eq!(svc.unit.condition_path_exists[1].path, "/etc/absent");
+        assert!(svc.unit.condition_path_exists[1].negated);
+        assert!(!svc.unit.condition_path_exists[1].trigger);
+        assert_eq!(svc.unit.condition_path_exists[2].path, "/etc/key1");
+        assert!(svc.unit.condition_path_exists[2].negated);
+        assert!(svc.unit.condition_path_exists[2].trigger);
+        assert_eq!(svc.unit.condition_path_exists[3].path, "/etc/key2");
+        assert!(svc.unit.condition_path_exists[3].negated);
+        assert!(svc.unit.condition_path_exists[3].trigger);
+        assert_eq!(svc.service.runtime_directory, vec!["svc", "run-sub"]);
+        assert_eq!(svc.service.runtime_directory_mode, Some(0o750));
+        assert_eq!(svc.service.state_directory, vec!["svc-state"]);
+        assert_eq!(svc.service.state_directory_mode, Some(0o700));
+        assert_eq!(svc.service.cache_directory, vec!["svc-cache"]);
+        assert_eq!(svc.service.logs_directory, vec!["svc-logs"]);
+        assert_eq!(svc.service.umask, Some(0o077));
+        assert!(svc.socket.is_none());
+        assert!(!svc.is_socket());
+        assert!(svc.warnings.is_empty(), "{:?}", svc.warnings);
+
+        let sock = parse_unit(
+            "demo.socket",
+            r#"
+[Unit]
+Description=Demo socket
+
+[Socket]
+ListenStream=/run/demo.sock
+ListenDatagram=127.0.0.1:9999
+SocketMode=0660
+DirectoryMode=0750
+Backlog=64
+FileDescriptorName=demo-fd
+Accept=yes
+"#,
+        )
+        .unwrap();
+        assert!(sock.is_socket());
+        let s = sock.socket.as_ref().unwrap();
+        assert_eq!(s.listen_stream, vec!["/run/demo.sock"]);
+        assert_eq!(s.listen_datagram, vec!["127.0.0.1:9999"]);
+        assert_eq!(s.socket_mode, Some(0o660));
+        assert_eq!(s.directory_mode, Some(0o750));
+        assert_eq!(s.backlog, Some(64));
+        assert_eq!(s.file_descriptor_name.as_deref(), Some("demo-fd"));
+        assert!(!s.accept);
+        assert_eq!(s.target_service("demo.socket"), "demo.service");
+        assert!(
+            sock.warnings
+                .iter()
+                .any(|w| w.contains("Accept=yes is not supported"))
+        );
     }
 }

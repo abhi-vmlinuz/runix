@@ -117,6 +117,18 @@ to shut down and power off (in subreaper mode, exit cleanly).
 Ask
 .B runix
 to shut down and reboot (in subreaper mode, exit cleanly).
+.TP
+.B notify " [--ready] [--reloading] [--stopping] [--status=TEXT] [--mainpid=PID] [KEY=VALUE ...]"
+Send an
+.B sd_notify
+datagram directly to
+.B NOTIFY_SOCKET
+(supports filesystem paths and
+.B @abstract
+Unix sockets).
+Replaces
+.B /usr/bin/systemd-notify
+in helper scripts without depending on systemd.
 .SH EXIT STATUS
 .TP
 .B 0

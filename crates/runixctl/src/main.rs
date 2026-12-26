@@ -30,8 +30,16 @@ COMMANDS:
     override <UNIT>    Copy the resolved unit into the native override directory
     poweroff            Power off the machine (PID 1) or exit the supervisor (subreaper)
     reboot              Reboot the machine (PID 1) or exit the supervisor (subreaper)
+    notify [OPTS] [K=V] Send sd_notify datagram to $NOTIFY_SOCKET
     -h, --help          Show this help and exit
     -V, --version       Show version and exit
+
+NOTIFY OPTIONS:
+    --ready             Send READY=1
+    --reloading         Send RELOADING=1
+    --stopping          Send STOPPING=1
+    --status=<TEXT>     Send STATUS=<TEXT>
+    --mainpid=<PID>     Send MAINPID=<PID>
 
 OPTIONS:
     --all               Show empty dependency keys in 'status <UNIT>'
@@ -43,6 +51,7 @@ OPTIONS:
 pub struct Cli {
     pub socket: PathBuf,
     pub request: Option<Request>,
+    pub notify: Option<Vec<String>>,
     pub help: bool,
     pub version: bool,
     /// Show empty dependency fields in `status <UNIT>`.
@@ -59,8 +68,50 @@ impl Cli {
         let mut version = false;
         let mut all = false;
         let mut positionals: Vec<String> = Vec::new();
-        let mut it = args.into_iter();
+        let mut it = args.into_iter().peekable();
         while let Some(arg) = it.next() {
+            if positionals.is_empty() && arg.eq_ignore_ascii_case("notify") {
+                let mut pairs = Vec::new();
+                for narg in it {
+                    match narg.as_str() {
+                        "-h" | "--help" => {
+                            return Ok(Cli {
+                                socket,
+                                request: None,
+                                notify: None,
+                                help: true,
+                                version: false,
+                                all: false,
+                            });
+                        }
+                        "--ready" => pairs.push("READY=1".to_string()),
+                        "--reloading" => pairs.push("RELOADING=1".to_string()),
+                        "--stopping" => pairs.push("STOPPING=1".to_string()),
+                        other => {
+                            if let Some(val) = other.strip_prefix("--status=") {
+                                pairs.push(format!("STATUS={val}"));
+                            } else if let Some(val) = other.strip_prefix("--mainpid=") {
+                                pairs.push(format!("MAINPID={val}"));
+                            } else if other.contains('=') && !other.starts_with('-') {
+                                pairs.push(other.to_string());
+                            } else {
+                                return Err(format!("unknown notify argument: {other}"));
+                            }
+                        }
+                    }
+                }
+                if pairs.is_empty() {
+                    return Err("notify requires at least one flag or KEY=VALUE pair".to_string());
+                }
+                return Ok(Cli {
+                    socket,
+                    request: None,
+                    notify: Some(pairs),
+                    help: false,
+                    version: false,
+                    all: false,
+                });
+            }
             match arg.as_str() {
                 "-h" | "--help" => help = true,
                 "-V" | "--version" => version = true,
@@ -82,6 +133,7 @@ impl Cli {
             return Ok(Cli {
                 socket,
                 request: None,
+                notify: None,
                 help,
                 version,
                 all,
@@ -117,11 +169,36 @@ impl Cli {
         Ok(Cli {
             socket,
             request: Some(request),
+            notify: None,
             help: false,
             version: false,
             all,
         })
     }
+}
+
+/// Send an `sd_notify` datagram to `socket_addr` (filesystem path or
+/// `@abstract` Unix socket name).
+pub fn send_notify(socket_addr: &str, pairs: &[String]) -> Result<(), String> {
+    use std::os::unix::net::UnixDatagram;
+    if socket_addr.is_empty() {
+        return Err("NOTIFY_SOCKET is empty".to_string());
+    }
+    let payload = format!("{}\n", pairs.join("\n"));
+    let sock =
+        UnixDatagram::unbound().map_err(|e| format!("cannot create datagram socket: {e}"))?;
+    if let Some(abstract_name) = socket_addr.strip_prefix('@') {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+        let addr = SocketAddr::from_abstract_name(abstract_name.as_bytes())
+            .map_err(|e| format!("invalid abstract NOTIFY_SOCKET {socket_addr}: {e}"))?;
+        sock.send_to_addr(payload.as_bytes(), &addr)
+            .map_err(|e| format!("send to {socket_addr} failed: {e}"))?;
+        return Ok(());
+    }
+    sock.send_to(payload.as_bytes(), socket_addr)
+        .map_err(|e| format!("send to {socket_addr} failed: {e}"))?;
+    Ok(())
 }
 
 /// Send one request to `runix` and parse the response.
@@ -332,6 +409,22 @@ fn main() -> ExitCode {
     if cli.version {
         println!("runixctl {}", runix_core::VERSION);
         return ExitCode::SUCCESS;
+    }
+    if let Some(pairs) = &cli.notify {
+        let addr = match std::env::var("NOTIFY_SOCKET") {
+            Ok(v) if !v.is_empty() => v,
+            _ => {
+                eprintln!("runixctl: NOTIFY_SOCKET is not set");
+                return ExitCode::from(1);
+            }
+        };
+        return match send_notify(&addr, pairs) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("runixctl: {err}");
+                ExitCode::from(1)
+            }
+        };
     }
     let Some(request) = &cli.request else {
         eprintln!("runixctl: missing command");
@@ -574,5 +667,49 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("cannot connect to"), "{err}");
+    }
+
+    #[test]
+    fn parses_notify_and_sends_datagram() {
+        let cli = Cli::parse(args(&[
+            "notify",
+            "--ready",
+            "--status=up and running",
+            "--mainpid=42",
+            "CUSTOM=yes",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cli.notify,
+            Some(vec![
+                "READY=1".to_string(),
+                "STATUS=up and running".to_string(),
+                "MAINPID=42".to_string(),
+                "CUSTOM=yes".to_string(),
+            ])
+        );
+        assert!(Cli::parse(args(&["notify"])).is_err());
+
+        let path = std::env::temp_dir().join(format!(
+            "runixctl-notify-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let server = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        send_notify(path.to_str().unwrap(), cli.notify.as_ref().unwrap()).unwrap();
+        let mut buf = [0u8; 256];
+        let n = server.recv(&mut buf).unwrap();
+        let msg = String::from_utf8_lossy(&buf[..n]);
+        assert_eq!(
+            msg,
+            "READY=1\nSTATUS=up and running\nMAINPID=42\nCUSTOM=yes\n"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

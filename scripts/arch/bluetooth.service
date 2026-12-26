@@ -7,5 +7,6 @@ Requires=dbus-broker.service
 Type=simple
 Restart=always
 RestartSec=200ms
-ExecStartPre=/bin/sh -c 'mkdir -p /var/lib/bluetooth /etc/bluetooth && chmod 0700 /var/lib/bluetooth && chmod 0755 /etc/bluetooth'
+StateDirectory=bluetooth
+StateDirectoryMode=0700
 ExecStart=/usr/lib/bluetooth/bluetoothd
