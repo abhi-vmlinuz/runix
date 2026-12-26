@@ -647,6 +647,10 @@ impl RawUnit {
                             ServiceType::Notify,
                             Some("Type=notify-reload mapped to notify".to_string()),
                         ),
+                        "dbus" => (
+                            ServiceType::Simple,
+                            Some("Type=dbus mapped to simple".to_string()),
+                        ),
                         other => {
                             return Err(ParseError::InvalidServiceType {
                                 line,
@@ -1149,6 +1153,7 @@ Whatever=yes
             ("idle", ServiceType::Simple),
             ("exec", ServiceType::Simple),
             ("notify-reload", ServiceType::Notify),
+            ("dbus", ServiceType::Simple),
         ] {
             let text = format!("[Service]\nType={raw}\nExecStart=/bin/true\n");
             let unit = parse_unit("t.service", &text).unwrap();
@@ -1158,6 +1163,13 @@ Whatever=yes
                     unit.warnings
                         .iter()
                         .any(|w| w.contains("Type=idle mapped to simple"))
+                );
+            }
+            if raw == "dbus" {
+                assert!(
+                    unit.warnings
+                        .iter()
+                        .any(|w| w.contains("Type=dbus mapped to simple"))
                 );
             }
         }

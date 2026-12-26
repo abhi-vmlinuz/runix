@@ -1,6 +1,6 @@
 [Unit]
 Description=Load kernel modules from /etc/modules-load.d
-Before=udev.service sysctl.service
+Before=udev.service sysctl.service keyd.service network.service seatd.service accounts-daemon.service docker.service containerd.service
 
 [Service]
 Type=oneshot

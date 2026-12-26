@@ -2,11 +2,11 @@
 # Start a niri session for runix without systemd --user.
 #
 # Creates a session D-Bus with dbus-run-session, starts common session services
-# used by DMS and desktop apps, then execs niri.
+# used by DMS and desktop apps in the background, then execs niri immediately.
 #
 # Started services (when installed):
 #   pipewire, pipewire-pulse, wireplumber
-#   xdg-desktop-portal-gtk + xdg-desktop-portal (wait for the Wayland socket)
+#   xdg-desktop-portal-gtk + xdg-desktop-portal (after the Wayland socket exists)
 #   /usr/lib/oo7-daemon (Secret Service, instead of gnome-keyring)
 #   optional polkit-gnome agent when RUNIX_NIRI_POLKIT=1
 #
@@ -14,8 +14,8 @@
 #   runix-niri-session [niri-config.kdl]
 #   RUNIX_NIRI_POLKIT=1 runix-niri-session
 #
-# Typically wired as the tty1 auto-start in ~/.bash_profile or ~/.config/fish/config.fish,
-# or as ExecStart= in niri.service.
+# Typically wired as the tty1 auto-start in ~/.bash_profile or
+# ~/.config/fish/config.fish, or as ExecStart= in niri.service.
 set -u
 
 config="${1:-$HOME/.config/niri/config.kdl}"
@@ -49,39 +49,51 @@ exec /usr/bin/dbus-run-session -- /bin/sh -c '
         fi
     }
 
-    start_bg pipewire /usr/bin/pipewire
-    start_bg pipewire-pulse /usr/bin/pipewire-pulse
-
-    # Give PipeWire a moment to create its socket before starting the session manager.
-    i=0
-    while [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] && [ "$i" -lt 50 ]; do
-        i=$((i + 1))
-        sleep 0.05
-    done
-    start_bg wireplumber /usr/bin/wireplumber
-    start_bg oo7-daemon /usr/lib/oo7-daemon
-
-    if [ "${RUNIX_NIRI_POLKIT:-0}" = "1" ]; then
-        start_bg polkit-gnome /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1
-    fi
-
-    # Start portals once niri has created the Wayland socket, so screenshot and
-    # screencast backends can connect. xdg-desktop-portal-gtk provides Settings.
+    # Start session services in the background. None of this delays niri.
     (
+        start_bg pipewire /usr/bin/pipewire
+        start_bg pipewire-pulse /usr/bin/pipewire-pulse
+
+        # Give PipeWire a moment to create its socket before the session manager.
         i=0
-        while [ "$i" -lt 100 ]; do
-            if ls "$XDG_RUNTIME_DIR"/wayland-* >/dev/null 2>&1; then
+        while [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] && [ "$i" -lt 100 ]; do
+            i=$((i + 1))
+            sleep 0.05
+        done
+        start_bg wireplumber /usr/bin/wireplumber
+        start_bg oo7-daemon /usr/lib/oo7-daemon
+
+        if [ "${RUNIX_NIRI_POLKIT:-0}" = "1" ]; then
+            start_bg polkit-gnome /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1
+        fi
+
+        # Wait for niri to create its Wayland socket, then export it for the
+        # portal processes. (niri sets WAYLAND_DISPLAY for its own
+        # spawn-at-startup children, not for processes started here.)
+        i=0
+        while [ "$i" -lt 200 ]; do
+            wayland_sock="$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | head -1)"
+            if [ -n "$wayland_sock" ]; then
+                export WAYLAND_DISPLAY="$(basename "$wayland_sock")"
                 break
             fi
             i=$((i + 1))
-            sleep 0.1
+            sleep 0.05
         done
+        if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+            echo "runix-niri-session: WAYLAND_DISPLAY=$WAYLAND_DISPLAY" >&2
+            if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+                dbus-update-activation-environment \
+                    WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR XDG_SESSION_TYPE \
+                    >/dev/null 2>&1 || true
+            fi
+        fi
+
         if [ -x /usr/lib/xdg-desktop-portal-gtk ]; then
             /usr/lib/xdg-desktop-portal-gtk >/dev/null 2>&1 &
             echo "runix-niri-session: started xdg-desktop-portal-gtk (pid $!)" >&2
         fi
         if [ -x /usr/lib/xdg-desktop-portal ]; then
-            sleep 0.2
             /usr/lib/xdg-desktop-portal >/dev/null 2>&1 &
             echo "runix-niri-session: started xdg-desktop-portal (pid $!)" >&2
         fi

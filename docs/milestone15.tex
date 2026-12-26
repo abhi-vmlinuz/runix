@@ -1004,6 +1004,75 @@ The helper, the optional accounts-daemon unit, an offline
 \texttt{README.txt} were copied into \texttt{/home/arch/runix/} on p6 so the
 user can inspect and run them from Arch.
 
+\section{Follow-up: Type=dbus, modules-load ordering and faster niri session}
+The user reported three follow-up problems: \texttt{keyd} still failed once even though
+\texttt{uinput} was in \texttt{/etc/modules-load.d}, \texttt{runixctl enable power-profiles-daemon}
+failed with \texttt{unsupported Type=dbus}, and the runix niri session was much slower
+than launching niri directly.
+
+\subsection{keyd race: modules-load started after keyd}
+runix starts units in graph order with alphabetical tie-breaking. With no
+ordering edges, \texttt{keyd.service} sorts before \texttt{modules-load.service}, so keyd
+could run before \texttt{systemd-modules-load} had modprobed \texttt{uinput}; keyd opened
+\texttt{/dev/uinput} too early and failed once, then later \texttt{modules-load.service}
+inserted \texttt{uinput} (visible in its \texttt{Recent Output}). \texttt{scripts/arch/modules-load.service}
+now declares:
+\begin{lstlisting}
+Before=udev.service sysctl.service keyd.service network.service seatd.service accounts-daemon.service docker.service containerd.service
+\end{lstlisting}
+so module-dependent services wait for the oneshot module load to finish. getty
+is intentionally not ordered after modules-load so the login prompt stays
+first.
+
+\subsection{Type=dbus}
+\texttt{Type=dbus} is a systemd readiness type that waits for a service to acquire a
+D-Bus name. runix has no D-Bus dependency in PID~1 (see VISION), so
+\texttt{crates/runix-core/src/units/mod.rs} now maps it to \texttt{ServiceType::Simple} with a
+warning (\texttt{Type=dbus mapped to simple}), just like \texttt{Type=idle} and \texttt{Type=exec}.
+\texttt{BusName=} is still parsed as an ignored directive warning. This allows units
+like Arch's \texttt{power-profiles-daemon.service} (which uses \texttt{Type=dbus} and
+\texttt{BusName=org.freedesktop.UPower.PowerProfiles}) to load and start instead of
+failing to parse. The parser test \texttt{type\_mapping\_and\_errors} now covers
+\texttt{Type=dbus}.
+
+\subsection{Why the niri session was slow and the new helper behavior}
+The initial \texttt{runix-niri-session.sh} waited up to 2.5~s for the PipeWire socket
+before execing niri, and started \texttt{xdg-desktop-portal}/\texttt{-gtk} without exporting
+\texttt{WAYLAND\_DISPLAY}. That made the GTK backend fail with \texttt{cannot open display} and
+caused repeated D-Bus activation attempts while DMS was starting. The helper now:
+\begin{itemize}[nosep]
+  \item starts all auxiliary services (PipeWire, PipeWire-Pulse, WirePlumber,
+        oo7-daemon, portals) in a background subshell and execs niri
+        immediately, with no blocking wait in the niri launch path;
+  \item waits for niri's \texttt{wayland-*} socket before starting the portals,
+        exports \texttt{WAYLAND\_DISPLAY}, and publishes it through
+        \texttt{dbus-update-activation-environment};
+  \item starts the optional polkit-gnome agent only with
+        \texttt{RUNIX\_NIRI\_POLKIT=1}.
+\end{itemize}
+In the KVM test, niri's own timestamps show 0.28~s from \texttt{starting version 26.04}
+to \texttt{listening on Wayland socket: wayland-1} (for example
+\texttt{08:08:51.116859Z} to \texttt{08:08:51.400913Z}), and the startup log no
+longer contains \texttt{xdg-desktop-portal-gtk: cannot open display}. The helper's job
+is only to prepare the session D-Bus and user-session daemons; PID~1 runix still
+starts only the system units.
+
+\subsection{Verification}
+\begin{lstlisting}
+cargo test / ./scripts/ci.sh             -> 166 Rust tests, LOCAL CI PASSED
+COMPOSITOR=niri ./scripts/virsh-arch-wm-test.sh -> ARCH WM TEST PASSED (niri)
+\end{lstlisting}
+The niri test result after the helper rewrite still includes:
+\begin{lstlisting}
+NIRI_CAPTURE: wayland_display=wayland-1
+NIRI_CAPTURE: process pipewire=yes
+NIRI_CAPTURE: process wireplumber=yes
+NIRI_CAPTURE: process oo7-daemon=yes
+NIRI_CAPTURE: process xdg-desktop-portal=yes
+NIRI_CAPTURE: process xdg-desktop-portal-gtk=yes
+NIRI_CAPTURE: grim_rc=0
+\end{lstlisting}
+
 \section{Remaining gaps}
 \begin{itemize}[nosep]
   \item \texttt{.socket} activation is still not implemented (D-027), so
