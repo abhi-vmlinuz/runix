@@ -1073,6 +1073,95 @@ NIRI_CAPTURE: process xdg-desktop-portal-gtk=yes
 NIRI_CAPTURE: grim_rc=0
 \end{lstlisting}
 
+\section{Follow-up: working D-Bus activation, NetworkManager and Bluetooth units, completion listing}
+\subsection{System bus switched to dbus-daemon for activation}
+The system bus was running \texttt{dbus-broker-launch}. Its manual page states
+that it activates all services as systemd units through
+\texttt{org.freedesktop.systemd1}; runix has no systemd. As a result:
+\begin{itemize}[nosep]
+  \item \texttt{org.freedesktop.hostname1} activation failed and
+        \texttt{NetworkManager} hung after
+        \texttt{monitoring kernel firmware directory '/lib/firmware'};
+  \item \texttt{accounts-daemon} could never be D-Bus activated (the DMS doctor
+        \texttt{accountsservice · Not available} warning);
+  \item other \texttt{/usr/share/dbus-1/system-services/*.service} services
+        could not be started on demand.
+\end{itemize}
+\texttt{scripts/arch/runix-dbus-broker.sh} now starts the classic
+\texttt{dbus-daemon} instead:
+\begin{lstlisting}
+/usr/bin/dbus-daemon --system --nofork --nopidfile &
+# wait for /run/dbus/system_bus_socket, chmod 0666, systemd-notify --ready
+\end{lstlisting}
+The unit name \texttt{dbus-broker.service} and script path are kept for
+compatibility with existing installs. \texttt{dbus-daemon} performs activation
+directly from the service files and grants execution through
+\texttt{/usr/lib/dbus-daemon-launch-helper}, so the image builders restore that
+helper to mode \texttt{4110}, group \texttt{dbus}, after the final
+\texttt{chown -R 0:0} (a plain \texttt{chown} had reset its group and made
+activation fail with \texttt{Permission denied}).
+
+\subsection{NetworkManager, Bluetooth and wpa\_supplicant units}
+New native units:
+\begin{itemize}[nosep]
+  \item \texttt{scripts/arch/NetworkManager.service}: \texttt{Type=simple},
+        \texttt{After=dbus-broker.service udev-trigger.service},
+        \texttt{ExecStart=/usr/bin/NetworkManager --no-daemon};
+  \item \texttt{scripts/arch/bluetooth.service}: \texttt{Type=simple},
+        creates \texttt{/var/lib/bluetooth} (0700) and
+        \texttt{/etc/bluetooth} (0755), runs
+        \texttt{/usr/lib/bluetooth/bluetoothd};
+  \item \texttt{scripts/arch/wpa\_supplicant.service}: runs
+        \texttt{wpa\_supplicant -u -s -O /run/wpa\_supplicant} for Wi-Fi with
+        NetworkManager.
+\end{itemize}
+The image package set now includes \texttt{networkmanager}, \texttt{bluez} and
+\texttt{bluez-utils}; Arch splits BlueZ into \texttt{bluez-libs} (libraries),
+\texttt{bluez} (daemon) and \texttt{bluez-utils} (\texttt{bluetoothctl} etc.),
+so having only \texttt{bluez-libs} is not enough.
+
+Enabling NetworkManager replaces the dhcpcd unit:
+\begin{lstlisting}[language=bash]
+sudo runixctl stop network.service
+sudo runixctl disable network.service
+sudo runixctl enable wpa_supplicant.service
+sudo runixctl enable NetworkManager.service
+sudo reboot
+# after reboot: nmcli device status
+\end{lstlisting}
+Enabling Bluetooth:
+\begin{lstlisting}[language=bash]
+sudo runixctl enable bluetooth.service
+sudo reboot
+# after reboot: bluetoothctl power on; bluetoothctl scan on
+\end{lstlisting}
+Both units must exist in \texttt{/etc/runix/system/} (the patcher/installer
+installs them; the failure \texttt{unit not found} happens when the name is
+misspelled or the unit file is absent).
+
+\subsection{Completion for installed units}
+The bash, zsh, fish and nushell completions now list both currently loaded
+units (from \texttt{runixctl status}) and installed \texttt{*.service} files
+from the runix/systemd unit directories, filtering template units containing
+\texttt{@}. This means \texttt{runixctl enable Net<TAB>} can suggest
+\texttt{NetworkManager.service} before it is loaded.
+
+\subsection{Verification}
+\begin{lstlisting}
+KVM test with dbus-daemon + NetworkManager enabled:
+  nmcli general status: connected / full
+  nmcli device status: eth0 ethernet connected "Wired connection 1"
+  ip -4 addr show eth0: inet 10.0.2.15/24
+  running: NetworkManager, bluetoothd, wpa_supplicant, dbus-daemon
+./scripts/ci.sh                          -> 166 Rust tests, LOCAL CI PASSED
+./scripts/virsh-arch-interactive-test.sh -> 50 PASS lines, INTERACTIVE TEST PASSED
+./scripts/virsh-arch-bootloader-test.sh  -> 45 PASS lines, BOOTLOADER TEST PASSED
+\end{lstlisting}
+The interactive VM test now includes
+\texttt{INTERACTIVE\_TEST: dbus activation ok}, which activates
+\texttt{org.freedesktop.Accounts} through the system bus without an
+accounts-daemon unit enabled.
+
 \section{Remaining gaps}
 \begin{itemize}[nosep]
   \item \texttt{.socket} activation is still not implemented (D-027), so

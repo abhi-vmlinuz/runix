@@ -156,6 +156,18 @@ else
     status=1
 fi
 
+# System bus activation must work without systemd: dbus-daemon should activate
+# accounts-daemon from /usr/share/dbus-1/system-services via the launch helper.
+if busctl --system introspect org.freedesktop.Accounts /org/freedesktop/Accounts >/tmp/accounts-busctl.log 2>&1 \
+    && pgrep -x dbus-daemon >/dev/null 2>&1 \
+    && pgrep -x accounts-daemon >/dev/null 2>&1; then
+    echo "INTERACTIVE_TEST: dbus activation ok"
+else
+    echo "INTERACTIVE_TEST: dbus activation FAILED"
+    cat /tmp/accounts-busctl.log 2>/dev/null | sed 's/^/INTERACTIVE_TEST: busctl: /'
+    status=1
+fi
+
 # Setuid binaries from the Arch cloud image must keep their setuid bits
 # (sudo/su/passwd/mount/...), otherwise sudo fails with "must be owned by uid
 # 0 and have the setuid bit set".

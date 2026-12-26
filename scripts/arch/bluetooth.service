@@ -1,0 +1,11 @@
+[Unit]
+Description=Bluetooth service (BlueZ)
+After=dbus-broker.service
+Requires=dbus-broker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=200ms
+ExecStartPre=/bin/sh -c 'mkdir -p /var/lib/bluetooth /etc/bluetooth && chmod 0700 /var/lib/bluetooth && chmod 0755 /etc/bluetooth'
+ExecStart=/usr/lib/bluetooth/bluetoothd

@@ -1,10 +1,16 @@
 #compdef runixctl
 
 _runixctl_units() {
-    local -a units
-    if (( $+commands[runixctl] )); then
-        units=(${(f)"$(runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}')"})
-    fi
+    local -a units dir
+    units=(${(f)"$({
+        if (( $+commands[runixctl] )); then
+            runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}'
+        fi
+        for dir in /etc/runix/system /run/runix/system /usr/lib/runix/system \
+                   /etc/systemd/system /run/systemd/system /usr/lib/systemd/system; do
+            [[ -d $dir ]] && find $dir -maxdepth 1 -name '*.service' -printf '%f\n' 2>/dev/null
+        done
+    } | grep -v '@' | sort -u)"})
     compadd -a units
 }
 

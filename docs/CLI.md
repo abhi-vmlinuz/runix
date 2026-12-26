@@ -16,6 +16,8 @@ Companion documentation:
 
 ## Conventions
 
+- **Shell completions** list loaded units from `runixctl status` plus installed `*.service` files from the runix/systemd unit directories (template units containing `@` are skipped).
+
 - **Unit names** may be written with or without the `.service` suffix.
   `runixctl start keyd` is normalized to `keyd.service`.
 - **Control socket** default: `/run/runix/control.sock` in PID 1 mode. In

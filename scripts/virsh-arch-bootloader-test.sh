@@ -82,6 +82,10 @@ mcopy -i "$esp_img" "$WORK_DIR/loader-test.conf" ::/loader/loader.conf
 # Root filesystem image (fakeroot preserves ownership; ext4 for the Arch initramfs).
 JOURNAL_GID="$(awk -F: '$1 == "systemd-journal" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
 [ -n "$JOURNAL_GID" ] || JOURNAL_GID=981
+DBUS_GID="$(awk -F: '$1 == "dbus" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$DBUS_GID" ] || DBUS_GID=81
+TTY_GID="$(awk -F: '$1 == "tty" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$TTY_GID" ] || TTY_GID=5
 fakeroot -- sh -c '
     chmod -R u+rX "$1"
     chown -R 0:0 "$1"
@@ -90,8 +94,22 @@ fakeroot -- sh -c '
         chown 0:"$5" "$1/var/log/journal"
         chmod 2755 "$1/var/log/journal"
     fi
+    if [ -e "$1/usr/lib/dbus-daemon-launch-helper" ]; then
+        chown 0:"$6" "$1/usr/lib/dbus-daemon-launch-helper"
+        chmod 4110 "$1/usr/lib/dbus-daemon-launch-helper"
+    fi
+    for f in "$1/usr/bin/wall" "$1/usr/bin/write"; do
+        if [ -e "$f" ]; then
+            chown 0:"$7" "$f"
+            chmod 2755 "$f"
+        fi
+    done
+    if [ -e "$1/usr/lib/ssh/ssh-keysign" ]; then
+        chown 0:0 "$1/usr/lib/ssh/ssh-keysign"
+        chmod 4711 "$1/usr/lib/ssh/ssh-keysign"
+    fi
     mke2fs -q -t ext4 -F -L runix-root -U "$4" -d "$1" "$2" "$3"
-' sh "$ROOTFS_DIR" "$root_raw" "$IMAGE_SIZE" "$ROOT_UUID" "$JOURNAL_GID"
+' sh "$ROOTFS_DIR" "$root_raw" "$IMAGE_SIZE" "$ROOT_UUID" "$JOURNAL_GID" "$DBUS_GID" "$TTY_GID"
 echo "root ext4 built: $(stat -c%s "$root_raw") bytes, UUID $ROOT_UUID"
 
 # GPT: ESP at sector 2048 (300 MiB), root at sector 616448 (5 GiB).
@@ -212,6 +230,7 @@ require "INTERACTIVE_TEST: resolv ok"
 require "INTERACTIVE_TEST: dns ok"
 require "INTERACTIVE_TEST: pacman sync ok"
 require "INTERACTIVE_TEST: package install ok (sl="
+require "INTERACTIVE_TEST: dbus activation ok"
 require "INTERACTIVE_TEST: sudo ok"
 require "INTERACTIVE_TEST: /dev/uinput ok"
 require "INTERACTIVE_TEST: dynamic unit start/status ok"

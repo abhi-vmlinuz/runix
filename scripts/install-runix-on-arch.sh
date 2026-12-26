@@ -157,17 +157,9 @@ RestartSec=500ms
 ExecStart=/usr/lib/iwd/iwd
 EOF
 
-cat > "$SYSTEM_DIR/NetworkManager.service" <<'EOF'
-[Unit]
-Description=Network Manager
-After=dbus-broker.service
-
-[Service]
-Type=simple
-Restart=always
-RestartSec=500ms
-ExecStart=/usr/bin/NetworkManager --no-daemon
-EOF
+install -m 0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$SYSTEM_DIR/NetworkManager.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/bluetooth.service" "$SYSTEM_DIR/bluetooth.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/wpa_supplicant.service" "$SYSTEM_DIR/wpa_supplicant.service"
 
 cat > "$SYSTEM_DIR/niri.service" <<EOF
 [Unit]
@@ -216,7 +208,7 @@ EOF
 
 echo "== configuring enabled units in $ENABLED_DIR"
 # Remove only runix-managed entries, then recreate the selected set.
-MANAGED_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service network.service iwd.service NetworkManager.service containerd.service docker.service niri.service sway.service getty-tty1.service sshdgenkeys.service sshd.service"
+MANAGED_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service network.service iwd.service NetworkManager.service wpa_supplicant.service bluetooth.service containerd.service docker.service niri.service sway.service getty-tty1.service sshdgenkeys.service sshd.service"
 for unit in $MANAGED_UNITS; do
     rm -f "$ENABLED_DIR/$unit"
 done

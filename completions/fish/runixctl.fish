@@ -1,9 +1,16 @@
 # fish completion for runixctl
 
 function __runixctl_units
-    if command -q runixctl
-        runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}'
-    end
+    begin
+        if command -q runixctl
+            runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}'
+        end
+        for dir in /etc/runix/system /run/runix/system /usr/lib/runix/system /etc/systemd/system /run/systemd/system /usr/lib/systemd/system
+            if test -d "$dir"
+                find "$dir" -maxdepth 1 -name '*.service' -printf '%f\n' 2>/dev/null
+            end
+        end
+    end | string match -rv '@' | sort -u
 end
 
 complete -c runixctl -s h -l help -d 'Show help and exit'

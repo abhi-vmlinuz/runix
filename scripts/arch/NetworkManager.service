@@ -1,0 +1,10 @@
+[Unit]
+Description=Network Manager
+After=dbus-broker.service udev-trigger.service
+Requires=dbus-broker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=500ms
+ExecStart=/usr/bin/NetworkManager --no-daemon

@@ -89,7 +89,8 @@ if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
         xfdesktop thunar polkit polkit-gnome dbus kexec-tools dhcpcd docker \
         bash-completion linux-firmware mtools \
         accountsservice oo7 pipewire pipewire-pulse wireplumber \
-        xdg-desktop-portal-gtk xdg-desktop-portal-gnome
+        xdg-desktop-portal-gtk xdg-desktop-portal-gnome \
+        networkmanager bluez bluez-utils
 ' >"$WORK_DIR/pacman.log" 2>&1; then
     echo "error: pacman failed; log follows:" >&2
     tail -40 "$WORK_DIR/pacman.log" >&2
@@ -201,6 +202,9 @@ install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$ROOTFS_DIR/etc/runix/sys
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$ROOTFS_DIR/etc/runix/system/udev-trigger.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/containerd.service" "$ROOTFS_DIR/etc/runix/system/containerd.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/docker.service" "$ROOTFS_DIR/etc/runix/system/docker.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$ROOTFS_DIR/etc/runix/system/NetworkManager.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/bluetooth.service" "$ROOTFS_DIR/etc/runix/system/bluetooth.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/wpa_supplicant.service" "$ROOTFS_DIR/etc/runix/system/wpa_supplicant.service"
 mkdir -p "$ROOTFS_DIR/etc/modules-load.d" "$ROOTFS_DIR/etc/sysctl.d"
 install -m 0644 "$ROOT_DIR/scripts/arch/modules-dev.conf" "$ROOTFS_DIR/etc/modules-load.d/runix-dev.conf"
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl-dev.conf" "$ROOTFS_DIR/etc/sysctl.d/99-runix-dev.conf"
@@ -243,6 +247,10 @@ echo "== creating ext4 image ($IMAGE_SIZE)"
 rm -f "$RAW_IMAGE"
 JOURNAL_GID="$(awk -F: '$1 == "systemd-journal" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
 [ -n "$JOURNAL_GID" ] || JOURNAL_GID=981
+DBUS_GID="$(awk -F: '$1 == "dbus" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$DBUS_GID" ] || DBUS_GID=81
+TTY_GID="$(awk -F: '$1 == "tty" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$TTY_GID" ] || TTY_GID=5
 fakeroot -- sh -c '
     chmod -R u+rX "$1"
     chown -R 0:0 "$1"
@@ -254,8 +262,24 @@ fakeroot -- sh -c '
         chown 0:"$4" "$1/var/log/journal"
         chmod 2755 "$1/var/log/journal"
     fi
+    # D-Bus launch helper must be setuid root, group dbus, mode ---s--x---
+    # so dbus-daemon (running as user dbus) can activate system services.
+    if [ -e "$1/usr/lib/dbus-daemon-launch-helper" ]; then
+        chown 0:"$5" "$1/usr/lib/dbus-daemon-launch-helper"
+        chmod 4110 "$1/usr/lib/dbus-daemon-launch-helper"
+    fi
+    for f in "$1/usr/bin/wall" "$1/usr/bin/write"; do
+        if [ -e "$f" ]; then
+            chown 0:"$6" "$f"
+            chmod 2755 "$f"
+        fi
+    done
+    if [ -e "$1/usr/lib/ssh/ssh-keysign" ]; then
+        chown 0:0 "$1/usr/lib/ssh/ssh-keysign"
+        chmod 4711 "$1/usr/lib/ssh/ssh-keysign"
+    fi
     mke2fs -q -t ext4 -F -L runix-arch -d "$1" "$2" "$3"
-' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE" "$JOURNAL_GID"
+' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE" "$JOURNAL_GID" "$DBUS_GID" "$TTY_GID"
 
 echo "== converting to qcow2"
 rm -f "$QCOW2_IMAGE"

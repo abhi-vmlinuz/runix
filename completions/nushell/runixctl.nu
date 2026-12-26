@@ -2,11 +2,19 @@
 # Usage: source this file from your config.nu (it sets the global external completer).
 
 def "nu-complete runixctl units" [] {
-    try {
-        ^runixctl status err> /dev/null | lines | each {|line| $line | split row ' ' | first } | where {|unit| $unit | str ends-with '.service'}
-    } catch {
-        []
-    }
+    let loaded = (try {
+        ^runixctl status err> /dev/null
+        | lines
+        | each {|line| $line | split row ' ' | first }
+        | where {|unit| $unit | str ends-with '.service'}
+    } catch { [] })
+    let dirs = ["/etc/runix/system" "/run/runix/system" "/usr/lib/runix/system" "/etc/systemd/system" "/run/systemd/system" "/usr/lib/systemd/system"]
+    let installed = ($dirs | each {|dir|
+        try { ls $dir | get name | each {|p| $p | path basename } } catch { [] }
+    } | flatten)
+    ($loaded ++ $installed)
+    | where {|unit| ($unit | str ends-with '.service') and not ($unit | str contains '@')}
+    | uniq
 }
 
 def "nu-complete runixctl external" [spans: list<string>] {
