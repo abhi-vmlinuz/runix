@@ -330,3 +330,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: The previous flat field list (`unit:`, `state:`, `enabled:` etc.) with no glyphs/colors, no uptime/ago, no cgroup RAM/process metrics, and no `--all` dependency filtering.
 - Because: The user liked the sectioned direction and asked for crisp/modern visual styling with semantic glyphs, compact metadata, live process metrics, clean sections, and wanted failure causes visible in per-unit status.
 - Verification: `cargo test`/`scripts/ci.sh` passes 166 Rust tests, including new runixctl rendering/ANSI/glyph/`--all` tests, server continuation tests, and `recent_output_is_limited_to_last_ten_lines`; interactive VM test 49/49 PASS with live VM checks of the new labels, hidden empty Dependencies, `--all`, and `Processes: 1 active`; UEFI bootloader test PASSED (44 PASS lines); TTY output manually verified contains `\x1b[92m●\x1b[0m` and dim `│` border, while non-TTY output is plain.
+
+## D-048: Added complete CLI reference docs/CLI.md (root CLI.md symlink) and documented runix env/cmdline in --help
+- Date: 2026-12-26
+- Chose: Create `docs/CLI.md` documenting every `runix`/`runixctl` subcommand, argument, option, default, exit status, env var, kernel cmdline option, status glyph/color/output format, cgroup metrics paths, and the control wire protocol; add a root `CLI.md` symlink to it. Expand `crates/runix-core/src/cli.rs` HELP with the enabled-dir/subreaper defaults, ENVIRONMENT and kernel command line sections (RUNIX_LOG_LEVEL, RUNIX_LOG_TICKS, runix.log_level=, runix.boot_test=1).
+- Over: Leaving CLI details only in man pages and `--help`, with no single CLI.md that defines subcommands/arguments.
+- Because: User asked to update all docs including CLI.md for sub arguments and argument definitions. There was no CLI.md in the repo before.
+- Verification: `./scripts/ci.sh` passes 166 Rust tests; `runix --help` displays the new ENVIRONMENT section; man pages and completions pass groff/bash/fish checks.

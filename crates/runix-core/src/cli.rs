@@ -26,16 +26,24 @@ OPTIONS:
                              /usr/lib/runix/system, /etc/systemd/system,
                              /run/systemd/system, /usr/lib/systemd/system
         --enabled-dir <DIR> Directory holding enabled-unit symlinks
-                             (default /etc/runix/enabled in PID 1)
+                             (default /etc/runix/enabled in PID 1,
+                             $TMPDIR/runix-enabled-<pid> otherwise)
         --control-socket <PATH>
                              Control socket path (default /run/runix/control.sock in
-                             PID 1, /tmp/runix-control-<pid>.sock otherwise)
+                             PID 1, $TMPDIR/runix-control-<pid>.sock otherwise)
         -- COMMAND ...      Spawn COMMAND under supervision (development/test helper)
 
 ARGS:
     UNIT...                  Unit names to start (e.g. sshd.service, getty@ttyS0.service).
-                             Without UNIT arguments, all concrete *.service files found in
+                             Without UNIT arguments, units in the enabled directory are
+                             loaded; if it is empty, all concrete *.service files found in
                              the unit directories are loaded and started in graph order.
+
+ENVIRONMENT:
+    RUNIX_LOG_LEVEL          Console log level: debug|info|warn|error|quiet (default info)
+    RUNIX_LOG_TICKS          When set, log every event-loop timer tick
+    runix.log_level=<level>  Kernel cmdline option overriding RUNIX_LOG_LEVEL (last wins)
+    runix.boot_test=1        Kernel cmdline option: spawn /etc/runix/boot-test.sh
 
 NOTES:
     When started as PID 1, runix mounts /proc, /sys, /dev, /run and
