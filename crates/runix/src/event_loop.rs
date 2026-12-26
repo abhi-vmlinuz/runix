@@ -473,7 +473,7 @@ fn run_loop(
                     match rt.notify.handle_event(token) {
                         Ok(Some((unit, pairs))) => {
                             if let Some(sup) = supervisor.as_mut() {
-                                sup.on_notify(&unit, &pairs, Instant::now());
+                                sup.on_notify(&unit, &pairs, &mut rt, Instant::now());
                             }
                         }
                         Ok(None) => {}

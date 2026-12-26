@@ -678,6 +678,63 @@ fn control_start_pulls_in_requires_and_wants_closure() {
 }
 
 #[test]
+fn reload_runs_exec_reload_with_mainpid() {
+    let root = temp_dir("reload");
+    let units = root.join("units");
+    let enabled = root.join("enabled");
+    let socket = root.join("control.sock");
+    let marker = root.join("reloaded.txt");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(
+        units.join("srv.service"),
+        format!(
+            "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'exec sleep 30'\nExecReload=/bin/sh -c 'echo $MAINPID > {}'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("srv.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&socket, "control socket");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(Response::Ok(lines)) = send(&socket, "STATUS srv")
+            && lines.iter().any(|l| l.starts_with("running (PID "))
+        {
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    let resp = send(&socket, "RELOAD srv").unwrap();
+    assert!(matches!(resp, Response::Ok(_)), "{resp:?}");
+    wait_for_file(&marker, "reloaded.txt");
+    let reloaded_pid = fs::read_to_string(&marker).unwrap();
+    let reloaded_pid = reloaded_pid.trim();
+    assert!(
+        reloaded_pid.parse::<u32>().is_ok_and(|p| p > 0),
+        "expected numeric MAINPID, got {reloaded_pid:?}"
+    );
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn enable_loads_unit_and_status_reports_per_unit_details() {
     let root = temp_dir("dynamic");
     let units = root.join("units");

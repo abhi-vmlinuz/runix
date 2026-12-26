@@ -26,7 +26,7 @@ wait_running() {
     unit="$1"
     i=0
     while [ "$i" -lt 100 ]; do
-        if /bin/runixctl status 2>/dev/null | grep -q "$unit state=running"; then
+        if /bin/runixctl status 2>/dev/null | grep -qE "^${unit}[[:space:]]+running[[:space:]]+"; then
             return 0
         fi
         i=$((i + 1))

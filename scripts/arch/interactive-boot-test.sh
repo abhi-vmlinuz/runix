@@ -250,6 +250,7 @@ if [ -x /usr/local/bin/runix-sync-boot ] && command -v mkfs.vfat >/dev/null 2>&1
         # Run the sync before mounting so the mtools path (no mount, no
         # kernel vfat driver) is exercised when mtools is installed.
         if RUNIX_ESP_DEV=/tmp/runix-esp-test.img /usr/local/bin/runix-sync-boot >>/tmp/esp-sync.log 2>&1; then
+            modprobe loop 2>/dev/null || true
             loop_dev="$(losetup -f --show /tmp/runix-esp-test.img 2>>/tmp/esp-sync.log || true)"
             if [ -n "$loop_dev" ]; then
                 mkdir -p /tmp/runix-esp-test-mnt
@@ -418,6 +419,53 @@ else
     status=1
 fi
 rm -f /etc/runix/system/runix-socktest.socket /etc/runix/system/runix-socktest.service /run/runix-socktest.sock /tmp/runix-socktest-srv.py
+
+# Verify ExecReload= ($MAINPID) on a supervised service.
+rm -f /tmp/runix-reload.pid
+cat > /etc/runix/system/runix-reloadtest.service <<'EOF'
+[Unit]
+Description=Runix ExecReload test
+[Service]
+Type=simple
+Restart=no
+StandardOutput=null
+ExecStart=/bin/sh -c 'exec sleep 30'
+ExecReload=/bin/sh -c 'echo $MAINPID > /tmp/runix-reload.pid'
+EOF
+if /bin/runixctl start runix-reloadtest >/dev/null 2>&1; then
+    i=0
+    while [ "$i" -lt 50 ]; do
+        if /bin/runixctl status runix-reloadtest 2>/dev/null | grep -q '^running (PID '; then
+            break
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    expected_pid="$(/bin/runixctl status runix-reloadtest 2>/dev/null | sed -n 's/^running (PID \([0-9]*\)).*/\1/p')"
+    if /bin/runixctl reload runix-reloadtest >/tmp/reload.log 2>&1; then
+        i=0
+        while [ "$i" -lt 50 ] && [ ! -s /tmp/runix-reload.pid ]; do
+            i=$((i + 1))
+            sleep 0.1
+        done
+        got_pid="$(cat /tmp/runix-reload.pid 2>/dev/null || true)"
+        if [ -n "$expected_pid" ] && [ "$got_pid" = "$expected_pid" ]; then
+            echo "INTERACTIVE_TEST: reload ok (MAINPID=$got_pid)"
+        else
+            echo "INTERACTIVE_TEST: reload FAILED (expected=$expected_pid got=$got_pid)"
+            status=1
+        fi
+    else
+        echo "INTERACTIVE_TEST: reload FAILED"
+        cat /tmp/reload.log 2>/dev/null | sed 's/^/INTERACTIVE_TEST: reload: /'
+        status=1
+    fi
+    /bin/runixctl stop runix-reloadtest >/dev/null 2>&1 || true
+else
+    echo "INTERACTIVE_TEST: reload FAILED (start)"
+    status=1
+fi
+rm -f /etc/runix/system/runix-reloadtest.service /tmp/runix-reload.pid
 
 if [ "$status" -eq 0 ]; then
     echo "INTERACTIVE_TEST: PASSED"

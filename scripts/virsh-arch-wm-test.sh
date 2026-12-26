@@ -228,7 +228,6 @@ require "loaded ${EXPECTED_UNITS} unit(s)"
 require "started user-runtime-dir.service (pid "
 require "started dbus-broker.service (pid "
 require "started control-socket-perms.service (pid "
-require "started journald.service (pid "
 require "started ${COMPOSITOR}.service (pid "
 require "started sshdgenkeys.service (pid "
 require "started sshd.service (pid "
@@ -273,12 +272,12 @@ fi
 
 if [ "$COMPOSITOR" = "xfce" ]; then
     require "elogind.service: readiness received (READY=1)"
-    if grep -qaE "scheduling restart of (elogind|polkit|dbus-broker|journald|xorg)\.service" "$SERIAL_LOG"; then
+    if grep -qaE "scheduling restart of (elogind|polkit|dbus-broker|xorg)\.service" "$SERIAL_LOG"; then
         echo "FAIL: a core XFCE/session service was restarted (crash loop)" >&2
-        grep -aE "scheduling restart of (elogind|polkit|dbus-broker|journald|xorg)\.service" "$SERIAL_LOG" >&2
+        grep -aE "scheduling restart of (elogind|polkit|dbus-broker|xorg)\.service" "$SERIAL_LOG" >&2
         missing=1
     else
-        echo "PASS: elogind/polkit/dbus-broker/journald/xorg did not crash-loop"
+        echo "PASS: elogind/polkit/dbus-broker/xorg did not crash-loop"
     fi
 fi
 

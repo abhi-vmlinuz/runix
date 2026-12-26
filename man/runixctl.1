@@ -91,6 +91,14 @@ until it reaches
 Request a stop followed by a start (async; response is
 .B "restart requested").
 .TP
+.B reload " UNIT"
+Run the unit's
+.B ExecReload=
+command(s) asynchronously with
+.B $MAINPID
+expanded to the running main PID (response is
+.B "reload requested").
+.TP
 .B enable " UNIT"
 Create an enabled-unit symlink in the enabled directory pointing at the
 resolved unit file, and load the unit into the running supervisor so it can

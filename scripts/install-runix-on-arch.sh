@@ -10,7 +10,7 @@
 #   * installs man pages and bash/zsh/fish/nushell completions
 #   * installs native units into <target>/etc/runix/system/
 #   * recreates enabled symlinks in <target>/etc/runix/enabled/ for the core
-#     unit set (journald, dbus-broker, elogind, polkit, udev, modules-load,
+#     unit set (dbus-broker, elogind, polkit, udev, modules-load,
 #     sysctl, seatd, network (dhcpcd), getty, sshd, docker/containerd, niri)
 #   * keeps <target>/sbin/init untouched and writes a separate bootloader entry
 #     for systemd-boot and GRUB using init=/sbin/runix
@@ -99,7 +99,6 @@ echo "== installing man pages and shell completions"
 "$ROOT_DIR/scripts/install-docs.sh" "$TARGET"
 
 echo "== installing native units into $SYSTEM_DIR"
-install -m 0644 "$ROOT_DIR/scripts/arch/journald.service" "$SYSTEM_DIR/journald.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/dbus-broker.service" "$SYSTEM_DIR/dbus-broker.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/modules-load.service" "$SYSTEM_DIR/modules-load.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$SYSTEM_DIR/sysctl.service"

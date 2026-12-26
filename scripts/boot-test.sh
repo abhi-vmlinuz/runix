@@ -45,7 +45,7 @@ STATUS_OUT="$(/bin/runixctl status 2>&1)"
 STATUS_RC=$?
 echo "BOOT_TEST: runixctl status rc=$STATUS_RC"
 echo "$STATUS_OUT" | while IFS= read -r line; do echo "BOOT_TEST: status: $line"; done
-if [ "$STATUS_RC" -eq 0 ] && echo "$STATUS_OUT" | grep -q "boot-demo.service state=running"; then
+if [ "$STATUS_RC" -eq 0 ] && echo "$STATUS_OUT" | grep -qE "^boot-demo\.service[[:space:]]+running[[:space:]]+[0-9]+"; then
     echo "BOOT_TEST: runixctl status ok"
 else
     echo "BOOT_TEST: runixctl status FAILED"

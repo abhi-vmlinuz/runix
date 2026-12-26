@@ -11,7 +11,7 @@ Conventions:
 
 ## Open
 
-- [ ] **I-001 (2026-12-25)**: `Type=forking` readiness/exit tracking is still approximate. `crates/runix/src/supervisor.rs` (`on_child_exit` forking branch + `check_cgroups`) reads `PIDFile=` with a 20x10ms retry and polls `cgroup.events` on timer ticks; when no pid is tracked, an empty cgroup is treated as a successful exit because the real exit code cannot be known. Fix idea: use `cgroup.events` plus `PIDFile` presence reporting, or track main pid via cgroup membership when available.
+- [x] **I-001 (fixed 2026-12-26 in D-058)**: `Type=forking` readiness/exit tracking is still approximate. Fixed: `on_child_exit` validates `PIDFile=` liveness, relabels via `ChildTable::relabel`, preserves `started_at` for uptime, fails cleanly if `PIDFile=` is missing/dead and cgroup is already empty, and `check_cgroups` detects vanished tracked PIDs.
 
 - [ ] **I-002 (2026-12-25)**: Drop-in parse errors report line numbers in the concatenated text (base + drop-ins), not the originating file/line. Evidence: `crates/runix-core/src/units/loader.rs` `UnitLoader::load` concatenates texts before `parse_unit_with_env_file_reader`. Fix idea: parse files with line-offset tracking or a source-map layer.
 
@@ -23,7 +23,7 @@ Conventions:
 
 - [x] **I-006 (fixed 2026-12-25 in 337563e)**: `Type=notify` readiness has no timeout. Fixed: `[Service] TimeoutStartSec=` parsed (default 90s) and enforced by `Supervisor::check_timers`; `TimeoutStopSec=` overrides `--stop-grace-ms`; expiry kills the unit and applies failure/restart policy.
 
-- [ ] **I-007 (2026-12-25)**: `MAINPID=` in a notify datagram is ignored with a warning if it differs from the spawned pid (`Supervisor::on_notify`). Some notify services fork after sending readiness. Fix idea: reconcile pid tracking with `ChildTable` labels when a different MAINPID is reported.
+- [x] **I-007 (fixed 2026-12-26 in D-058)**: `MAINPID=` in a notify datagram is ignored with a warning if it differs from the spawned pid (`Supervisor::on_notify`). Fixed: validates `new_pid > 0`, process liveness (`kill(pid, 0) == 0`), and cgroup membership when cgroups are active, then updates `service.pid` and `ChildTable::relabel(new_pid, name)`. Covered by `on_notify_reconciles_valid_mainpid_and_rejects_bogus`.
 
 - [x] **I-008 (fixed 2026-12-26, uncommitted in sandbox)**: Control `START`/`RESTART` do not start required dependency units; `Requires=` is only checked for missing units. Evidence: `Supervisor::handle_request` (`Request::Start`) checks `missing` but does not recursively start loaded `Requires=` units. Fixed via `Supervisor::collect_start_closure` used by `START`, `RESTART` (`finalize_stop`), and socket activation (`on_socket_event`); covered by `control_start_pulls_in_requires_and_wants_closure` (D-056).
 
@@ -137,7 +137,7 @@ Conventions:
 
 - [x] **I-065 (fixed 2026-12-26, uncommitted)**: `runix.log_level=warn` (used by generated Arch boot entries) suppresses info and forwarded service output rather than storing it somewhere; runix still has no persistent log sink (no binary journal, no log file). Fixed: `crates/runix/src/log.rs` now writes all messages at `info` and above (including service output) to `/run/runix/runix.log` in PID 1 mode regardless of console `runix.log_level=`, rotating to `<path>.1` at 4 MiB; overridable via `RUNIX_LOG_FILE`/`runix.log_file=` (`none`/`off`/empty disables). Covered by `log_sink_rotates_when_limit_exceeded`, `log_level_warn_suppresses_info_and_service_output`, and VM check `INTERACTIVE_TEST: persistent log ok (/run/runix/runix.log)`.
 
-- [ ] **I-090 (2026-12-26)**: Tier 2 `scripts/boot-test.sh` and Tier 3 Void `scripts/rootfs-boot-test.sh` (both marked `stable`) plus `scripts/virsh-test.sh` still check the old pre-`f2bfa86` `runixctl status` output format (`<unit> state=running pid=`). In Tier 2, `virsh-test.sh` fails on `exited with code 0` / `(adopted) exited with code 42` / `timer tick 1` because `boot-test.sh` exits 1 early on the status mismatch. Fix idea: update `scripts/boot-test.sh`, `scripts/rootfs-boot-test.sh`, and `scripts/virsh-test.sh` (with a `DECISIONS.md` entry) to match the aligned status table format before running the Void validation pass.
+- [x] **I-090 (fixed 2026-12-26 in D-058)**: Tier 2 `scripts/boot-test.sh` and Tier 3 Void `scripts/rootfs-boot-test.sh` (both marked `stable`) plus `scripts/virsh-test.sh` still check the old pre-`f2bfa86` `runixctl status` output format (`<unit> state=running pid=`). Fixed to match the aligned status table format; Tier 2 `virsh-test.sh` now passes 21/21.
 
 - [x] **I-091 (fixed 2026-12-26, uncommitted)**: `ConditionPathExists=` did not support systemd's leading `|` OR-trigger prefix (used by Arch's `sshdgenkeys.service`), and a `Wants=` target skipped by a condition was re-queued infinitely in `advance_starts`. Fixed: added `PathCondition.trigger` with systemd AND/OR semantics in `crates/runix-core/src/units/mod.rs` and `Service.condition_skipped` in `crates/runix/src/supervisor.rs`; covered by `condition_path_exists_skips_service_cleanly` and verified in both Arch VM tests (`started sshdgenkeys.service` + `started sshd.service` + `READY=1`).
 

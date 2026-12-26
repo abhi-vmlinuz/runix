@@ -55,11 +55,13 @@ install -Dm0755 "$RUNIXCTL_BIN" "$TARGET/usr/bin/runixctl"
 "$ROOT_DIR/scripts/install-docs.sh" "$TARGET"
 
 echo "== updating runix units and helper scripts"
-for unit in journald dbus-broker modules-load sysctl udev udev-trigger elogind \
+for unit in dbus-broker modules-load sysctl udev udev-trigger elogind \
     accounts-daemon polkit control-socket-perms containerd docker network \
     bluetooth wpa_supplicant; do
     install -m0644 "$ROOT_DIR/scripts/arch/$unit.service" "$SYSTEM_DIR/$unit.service"
 done
+# Remove obsolete journald symlink if present from an older install.
+rm -f "$TARGET/etc/runix/enabled/journald.service" "$SYSTEM_DIR/journald.service"
 install -m0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$SYSTEM_DIR/NetworkManager.service"
 install -m0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
 install -m0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$TARGET/usr/local/bin/runix-dbus-broker"

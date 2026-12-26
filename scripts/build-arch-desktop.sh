@@ -143,6 +143,26 @@ unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
     printf "root:%s\narch:%s\n" "$TEST_PASSWORD" "$TEST_PASSWORD" | chpasswd
 '
 
+echo "== switching mkinitcpio from systemd hook to udev hook"
+if [ -f "$ROOTFS_DIR/etc/mkinitcpio.conf" ]; then
+    sed -i 's/^HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole block filesystems fsck)/HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck)/' "$ROOTFS_DIR/etc/mkinitcpio.conf"
+    # Note: autodetect stays in mkinitcpio.conf so target-side mkinitcpio -P
+    # stays lean (~35 MiB instead of 195 MiB). When building in a chroot where
+    # root isn't detectable, we still run mkinitcpio without erroring out.
+    unshare -rmpf sh -c '
+        R="$1"
+        mount -t proc proc "$R/proc"
+        mount --rbind /sys "$R/sys"
+        mount --rbind /dev "$R/dev"
+        chroot "$R" /bin/sh -c "
+            export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            kver=\$(ls /usr/lib/modules | grep -v fc45 | head -n1)
+            [ -n \"\$kver\" ] && mkinitcpio -k \"\$kver\" -g /boot/initramfs-linux.img -c /etc/mkinitcpio.conf || true
+        "
+    ' _ "$ROOTFS_DIR"
+    chmod 0644 "$ROOTFS_DIR/boot/initramfs-linux.img" 2>/dev/null || true
+fi
+
 echo "== copying DRM modules for the host kernel and running depmod"
 KVER="$(uname -r)"
 MOD_DST="$ROOTFS_DIR/lib/modules/$KVER"
@@ -188,7 +208,6 @@ install -m 0644 "$ROOT_DIR/scripts/arch/dbus-broker.service" "$ROOTFS_DIR/etc/ru
 install -m 0644 "$ROOT_DIR/scripts/arch/drm-perms.service" "$ROOTFS_DIR/etc/runix/system/drm-perms.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$ROOTFS_DIR/etc/runix/system/control-socket-perms.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/niri-capture.service" "$ROOTFS_DIR/etc/runix/system/niri-capture.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/journald.service" "$ROOTFS_DIR/etc/runix/system/journald.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$ROOTFS_DIR/etc/runix/system/elogind.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/accounts-daemon.service" "$ROOTFS_DIR/etc/runix/system/accounts-daemon.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/polkit.service" "$ROOTFS_DIR/etc/runix/system/polkit.service"

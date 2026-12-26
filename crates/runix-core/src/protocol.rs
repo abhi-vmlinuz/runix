@@ -2,8 +2,9 @@
 //!
 //! One request per connection:
 //! * client sends a single line: `STATUS`, `STATUS <unit>`, `START <unit>`,
-//!   `STOP <unit>`, `RESTART <unit>`, `ENABLE <unit>`, `DISABLE <unit>`,
-//!   `CAT <unit>`, `OVERRIDE <unit>`, `POWEROFF` or `REBOOT` followed by `\n`,
+//!   `STOP <unit>`, `RESTART <unit>`, `RELOAD <unit>`, `ENABLE <unit>`,
+//!   `DISABLE <unit>`, `CAT <unit>`, `OVERRIDE <unit>`, `POWEROFF` or `REBOOT`
+//!   followed by `\n`,
 //! * server replies with `OK\n` optionally followed by payload lines, or
 //!   `ERR <message>\n`, then closes the connection (EOF frames the response).
 
@@ -23,6 +24,7 @@ pub enum Request {
     Start(String),
     Stop(String),
     Restart(String),
+    Reload(String),
     Enable(String),
     Disable(String),
     Cat(String),
@@ -71,6 +73,7 @@ impl Request {
             "START" => Ok(Request::Start(single_unit(&rest)?)),
             "STOP" => Ok(Request::Stop(single_unit(&rest)?)),
             "RESTART" => Ok(Request::Restart(single_unit(&rest)?)),
+            "RELOAD" => Ok(Request::Reload(single_unit(&rest)?)),
             "ENABLE" => Ok(Request::Enable(single_unit(&rest)?)),
             "DISABLE" => Ok(Request::Disable(single_unit(&rest)?)),
             "CAT" => Ok(Request::Cat(single_unit(&rest)?)),
@@ -87,6 +90,7 @@ impl Request {
             Request::Start(unit) => format!("START {unit}"),
             Request::Stop(unit) => format!("STOP {unit}"),
             Request::Restart(unit) => format!("RESTART {unit}"),
+            Request::Reload(unit) => format!("RELOAD {unit}"),
             Request::Enable(unit) => format!("ENABLE {unit}"),
             Request::Disable(unit) => format!("DISABLE {unit}"),
             Request::Cat(unit) => format!("CAT {unit}"),
@@ -177,6 +181,7 @@ mod tests {
             Request::Start("sshd.service".into()),
             Request::Stop("sshd.service".into()),
             Request::Restart("getty@ttyS0.service".into()),
+            Request::Reload("nginx.service".into()),
             Request::Enable("ssh.service".into()),
             Request::Disable("ssh.service".into()),
             Request::Cat("sshd.service".into()),

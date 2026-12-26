@@ -98,6 +98,13 @@ impl ChildTable {
         }
     }
 
+    /// Update (or record) the label for a live PID, e.g. when a `Type=notify`
+    /// daemon reports a new `MAINPID=` or a `Type=forking` daemon writes its
+    /// `PIDFile=`.
+    pub fn relabel(&mut self, pid: u32, label: &str) {
+        self.names.insert(pid, label.to_string());
+    }
+
     /// Spawn a child according to `req`.
     pub fn spawn(&mut self, req: &SpawnRequest<'_>) -> io::Result<SpawnedChild> {
         let program = req

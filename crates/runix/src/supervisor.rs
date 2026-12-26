@@ -123,6 +123,9 @@ pub struct Service {
     stop_exec_pid: Option<u32>,
     stop_phase: Option<StopPhase>,
     restart_after_stop: bool,
+    // Reload progress (ExecReload=)
+    reload_index: usize,
+    reload_pid: Option<u32>,
     // Policy
     start_limiter: StartLimiter,
     consecutive_restarts: u32,
@@ -159,6 +162,8 @@ impl Service {
             stop_exec_pid: None,
             stop_phase: None,
             restart_after_stop: false,
+            reload_index: 0,
+            reload_pid: None,
             start_limiter: StartLimiter::new(burst, interval),
             consecutive_restarts: 0,
             restart_deadline: None,
@@ -857,7 +862,14 @@ impl Supervisor {
     }
 
     /// Handle a notification datagram for `name`.
-    pub fn on_notify(&mut self, name: &str, pairs: &[(String, String)], _now: Instant) {
+    pub fn on_notify(
+        &mut self,
+        name: &str,
+        pairs: &[(String, String)],
+        rt: &mut Runtime,
+        _now: Instant,
+    ) {
+        let cgroups = self.cgroups.clone();
         let Some(service) = self.services.get_mut(name) else {
             return;
         };
@@ -891,9 +903,31 @@ impl Supervisor {
                     // Watchdog scheduling is not implemented yet; ignore pings.
                 }
                 "MAINPID" => {
-                    if service.pid.map(|p| p.to_string()) != Some(value.clone()) {
+                    let Ok(new_pid) = value.parse::<u32>() else {
+                        log::warn(format_args!("{name}: invalid MAINPID={value}; ignoring"));
+                        continue;
+                    };
+                    if new_pid == 0 {
+                        log::warn(format_args!("{name}: invalid MAINPID=0; ignoring"));
+                        continue;
+                    }
+                    if service.pid == Some(new_pid) {
+                        continue;
+                    }
+                    let alive = unsafe { libc::kill(new_pid as i32, 0) == 0 };
+                    let in_cgroup = cgroups
+                        .as_ref()
+                        .map(|cg| cg.pids(name).contains(&(new_pid as i32)))
+                        .unwrap_or(true);
+                    if alive && in_cgroup {
+                        service.pid = Some(new_pid);
+                        rt.children.relabel(new_pid, name);
+                        log::info(format_args!(
+                            "{name}: updated main pid to {new_pid} (MAINPID)"
+                        ));
+                    } else {
                         log::warn(format_args!(
-                            "{name}: MAINPID={value} does not match spawned pid; ignoring"
+                            "{name}: rejecting MAINPID={new_pid} (alive={alive}, in_cgroup={in_cgroup})"
                         ));
                     }
                 }
@@ -990,6 +1024,55 @@ impl Supervisor {
                 }
                 self.begin_stop(&name, rt, grace, now);
                 Response::Ok(vec![format!("{name}: restart requested")])
+            }
+            Request::Reload(unit) => {
+                let name = runix_core::units::normalize_unit_name(unit);
+                if let Err(err) = self.ensure_unit_loaded(&name) {
+                    return Response::Err(err);
+                }
+                let Some(service) = self.services.get(&name) else {
+                    return Response::Err(format!("unit not found: {name}"));
+                };
+                if service.state != ServiceState::Running {
+                    return Response::Err(format!(
+                        "cannot reload {name}: not running (state={})",
+                        service.state
+                    ));
+                }
+                if service.unit.service.exec_reload.is_empty() {
+                    return Response::Err(format!("{name}: no ExecReload= defined"));
+                }
+                if service.reload_pid.is_some() {
+                    return Response::Err(format!("{name}: reload already in progress"));
+                }
+                let unit_clone = service.unit.clone();
+                let mut cmd = unit_clone.service.exec_reload[0].clone();
+                if let Some(pid) = service.pid {
+                    cmd.with_main_pid(pid);
+                }
+                let procs_path = service.cgroup_dir.as_ref().map(|d| d.join("cgroup.procs"));
+                let env = service.env.clone();
+                let identity = service.identity.clone();
+                let label = format!("{name} (ExecReload)");
+                match spawn_captured(
+                    &name,
+                    &label,
+                    &cmd,
+                    &unit_clone,
+                    procs_path.as_deref(),
+                    &env,
+                    &identity,
+                    rt,
+                ) {
+                    Ok(pid) => {
+                        let service = self.services.get_mut(&name).unwrap();
+                        service.reload_index = 0;
+                        service.reload_pid = Some(pid);
+                        log::info(format_args!("{name}: started ExecReload (pid {pid})"));
+                        Response::Ok(vec![format!("{name}: reload requested")])
+                    }
+                    Err(err) => Response::Err(format!("{name}: ExecReload failed to spawn: {err}")),
+                }
             }
             Request::Enable(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);
@@ -1091,6 +1174,7 @@ impl Supervisor {
             Main,
             PreHook,
             StopHook,
+            ReloadHook,
         }
         let mut matched: Option<(String, Role)> = None;
         for (name, service) in &self.services {
@@ -1100,6 +1184,10 @@ impl Supervisor {
             }
             if service.stop_exec_pid == Some(pid) {
                 matched = Some((name.clone(), Role::StopHook));
+                break;
+            }
+            if service.reload_pid == Some(pid) {
+                matched = Some((name.clone(), Role::ReloadHook));
                 break;
             }
             if service.pid == Some(pid) {
@@ -1227,6 +1315,63 @@ impl Supervisor {
                 // No more ExecStop hooks: send SIGTERM to the remaining processes.
                 self.enter_terminate_phase(&name, rt, rt.stop_grace, now);
             }
+            Role::ReloadHook => {
+                let (unit, index) = {
+                    let service = self.services.get_mut(&name).unwrap();
+                    service.reload_pid = None;
+                    (service.unit.clone(), service.reload_index)
+                };
+                match exit {
+                    Some(status) => {
+                        log::info(format_args!("{name}: ExecReload {}", status.describe()))
+                    }
+                    None => log::warn(format_args!("{name}: ExecReload ended without exit status")),
+                }
+                if !successful {
+                    let ignore_failure = unit.service.exec_reload[index].flags.ignore_failure;
+                    if !ignore_failure {
+                        log::error(format_args!("{name}: ExecReload failed"));
+                        return;
+                    }
+                }
+                let next_index = index + 1;
+                if next_index < unit.service.exec_reload.len() {
+                    let mut cmd = unit.service.exec_reload[next_index].clone();
+                    let (procs_path, env, identity, main_pid) = {
+                        let service = self.services.get(&name).unwrap();
+                        (
+                            service.cgroup_dir.as_ref().map(|d| d.join("cgroup.procs")),
+                            service.env.clone(),
+                            service.identity.clone(),
+                            service.pid,
+                        )
+                    };
+                    if let Some(pid) = main_pid {
+                        cmd.with_main_pid(pid);
+                    }
+                    let label = format!("{name} (ExecReload)");
+                    match spawn_captured(
+                        &name,
+                        &label,
+                        &cmd,
+                        &unit,
+                        procs_path.as_deref(),
+                        &env,
+                        &identity,
+                        rt,
+                    ) {
+                        Ok(pid) => {
+                            let service = self.services.get_mut(&name).unwrap();
+                            service.reload_index = next_index;
+                            service.reload_pid = Some(pid);
+                            log::info(format_args!("{name}: started ExecReload (pid {pid})"));
+                        }
+                        Err(err) => {
+                            log::error(format_args!("{name}: ExecReload failed to spawn: {err}"));
+                        }
+                    }
+                }
+            }
             Role::Main => {
                 let cgroups = self.cgroups.clone();
                 {
@@ -1251,14 +1396,24 @@ impl Supervisor {
                         .services
                         .get(&name)
                         .and_then(|s| s.unit.service.pid_file.clone());
-                    let service = self.services.get_mut(&name).unwrap();
-                    service.started_at = None;
+                    let cgroup_empty =
+                        cgroups.as_ref().and_then(|cg| cg.is_populated(&name)) == Some(false);
                     if let Some(pid_file) = pid_file {
                         match read_pid_file(&pid_file) {
                             Ok(daemon_pid) => {
-                                service.pid = Some(daemon_pid);
-                                log::info(format_args!(
-                                    "{name}: forking parent exited 0; main pid from PIDFile {pid_file}: {daemon_pid}"
+                                let alive = unsafe { libc::kill(daemon_pid as i32, 0) == 0 };
+                                let service = self.services.get_mut(&name).unwrap();
+                                if alive {
+                                    service.pid = Some(daemon_pid);
+                                    service.started_at = Some(now);
+                                    rt.children.relabel(daemon_pid, &name);
+                                    log::info(format_args!(
+                                        "{name}: forking parent exited 0; main pid from PIDFile {pid_file}: {daemon_pid}"
+                                    ));
+                                    return;
+                                }
+                                log::warn(format_args!(
+                                    "{name}: PIDFile {pid_file} references dead pid {daemon_pid}"
                                 ));
                             }
                             Err(err) => {
@@ -1267,11 +1422,43 @@ impl Supervisor {
                                 ));
                             }
                         }
+                        if cgroup_empty {
+                            log::error(format_args!(
+                                "{name}: forking parent exited 0 but PIDFile missing/dead and cgroup is empty"
+                            ));
+                            let service = self.services.get_mut(&name).unwrap();
+                            handle_service_exit(service, now, false);
+                            let _ = rt.notify.unregister(&rt.epoll, &name);
+                            rt.sockets.rearm_for_service(&rt.epoll, &name);
+                            if let Some(cg) = &cgroups {
+                                let _ = cg.remove_unit(&name);
+                            }
+                            if let Some(service) = self.services.get_mut(&name) {
+                                service.cgroup_dir = None;
+                            }
+                            return;
+                        }
+                    } else if cgroup_empty {
+                        log::info(format_args!(
+                            "{name}: forking parent exited 0 and cgroup is empty; stopped"
+                        ));
+                        let service = self.services.get_mut(&name).unwrap();
+                        handle_service_exit(service, now, true);
+                        let _ = rt.notify.unregister(&rt.epoll, &name);
+                        rt.sockets.rearm_for_service(&rt.epoll, &name);
+                        if let Some(cg) = &cgroups {
+                            let _ = cg.remove_unit(&name);
+                        }
+                        if let Some(service) = self.services.get_mut(&name) {
+                            service.cgroup_dir = None;
+                        }
+                        return;
                     } else {
                         log::info(format_args!(
                             "{name}: forking parent exited 0; service stays running (cgroup managed, no PIDFile)"
                         ));
                     }
+                    self.services.get_mut(&name).unwrap().started_at = Some(now);
                     return;
                 }
 
@@ -1898,6 +2085,8 @@ impl Supervisor {
             service.stop_phase = None;
             service.stop_exec_pid = None;
             service.stop_exec_index = 0;
+            service.reload_pid = None;
+            service.reload_index = 0;
             service.pre_pid = None;
             service.start_deadline = None;
             service.pending_exec.clear();
@@ -1977,26 +2166,46 @@ impl Supervisor {
         }
     }
 
-    /// Check for `Type=forking` units that kept running under cgroup management
-    /// (no main pid tracked) and whose cgroup became empty.
+    /// Check for `Type=forking` units whose cgroup became empty or whose
+    /// tracked daemon PID vanished without a direct `waitpid` event.
     fn check_cgroups(&mut self, rt: &mut Runtime, now: Instant) {
         let Some(cgroups) = self.cgroups.clone() else {
             return;
         };
-        let candidates: Vec<String> = self
+        let candidates: Vec<(String, Option<u32>, bool)> = self
             .services
             .iter()
             .filter(|(_, service)| {
                 service.state == ServiceState::Running
-                    && service.pid.is_none()
                     && service.pre_pid.is_none()
                     && service.stop_phase.is_none()
                     && service.cgroup_dir.is_some()
+                    && (service.pid.is_none()
+                        || service.unit.service.service_type == ServiceType::Forking)
             })
-            .map(|(name, _)| name.clone())
+            .map(|(name, service)| {
+                (
+                    name.clone(),
+                    service.pid,
+                    service.unit.service.service_type == ServiceType::Forking,
+                )
+            })
             .collect();
-        for name in candidates {
-            if cgroups.is_populated(&name) != Some(false) {
+        for (name, tracked_pid, is_forking) in candidates {
+            let pid_dead = tracked_pid.is_some_and(|p| unsafe { libc::kill(p as i32, 0) != 0 });
+            let empty = cgroups.is_populated(&name) == Some(false);
+            if !(empty || (is_forking && pid_dead)) {
+                continue;
+            }
+            if is_forking && pid_dead && !empty {
+                // Tracked main PID disappeared while helpers remain in cgroup;
+                // clear the stale PID and keep watching the cgroup.
+                if let Some(service) = self.services.get_mut(&name) {
+                    service.pid = None;
+                }
+                log::warn(format_args!(
+                    "{name}: tracked forking pid vanished; continuing cgroup tracking"
+                ));
                 continue;
             }
             let Some(service) = self.services.get_mut(&name) else {
@@ -2005,11 +2214,13 @@ impl Supervisor {
             if service.state != ServiceState::Running {
                 continue;
             }
+            service.pid = None;
             log::info(format_args!(
                 "{name}: cgroup is empty; forking service exited"
             ));
             handle_service_exit(service, now, true);
             let _ = rt.notify.unregister(&rt.epoll, &name);
+            rt.sockets.rearm_for_service(&rt.epoll, &name);
             let _ = cgroups.remove_unit(&name);
             service.cgroup_dir = None;
         }
@@ -2758,5 +2969,61 @@ mod tests {
             app.state = ServiceState::Starting;
         }
         assert!(sup.activation_blocks("app.service"));
+    }
+
+    #[test]
+    fn on_notify_reconciles_valid_mainpid_and_rejects_bogus() {
+        let units = vec![unit(
+            "svc.service",
+            "[Service]\nType=notify\nExecStart=/bin/true\n",
+        )];
+        let mut sup = Supervisor::new(
+            units,
+            None,
+            loader(),
+            PathBuf::from("/nonexistent/runix-enabled"),
+        )
+        .unwrap();
+        let mut rt = Runtime {
+            children: ChildTable::new(),
+            logs: LogRegistry::new(),
+            epoll: rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC)
+                .unwrap(),
+            notify: NotifyRegistry::new(RunMode::Subreaper),
+            sockets: SocketRegistry::new(),
+            stop_grace: Duration::from_secs(1),
+        };
+        let self_pid = std::process::id();
+        {
+            let svc = sup.services.get_mut("svc.service").unwrap();
+            svc.state = ServiceState::Starting;
+            svc.pid = Some(999_999);
+        }
+        // Reject invalid / zero / non-existent PID.
+        sup.on_notify(
+            "svc.service",
+            &[("MAINPID".into(), "notanumber".into())],
+            &mut rt,
+            Instant::now(),
+        );
+        sup.on_notify(
+            "svc.service",
+            &[("MAINPID".into(), "0".into())],
+            &mut rt,
+            Instant::now(),
+        );
+        assert_eq!(sup.services["svc.service"].pid, Some(999_999));
+        // Accept live PID (no cgroups configured in this unit test).
+        sup.on_notify(
+            "svc.service",
+            &[
+                ("MAINPID".into(), self_pid.to_string()),
+                ("READY".into(), "1".into()),
+            ],
+            &mut rt,
+            Instant::now(),
+        );
+        assert_eq!(sup.services["svc.service"].pid, Some(self_pid));
+        assert_eq!(sup.services["svc.service"].state, ServiceState::Running);
     }
 }

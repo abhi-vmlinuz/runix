@@ -24,6 +24,7 @@ COMMANDS:
     start <UNIT>       Start a unit (loads an installed unit on demand)
     stop <UNIT>        Stop a unit (ExecStop, SIGTERM, grace, then cgroup.kill)
     restart <UNIT>     Stop then start a unit
+    reload <UNIT>      Run ExecReload= for a running unit (expands $MAINPID)
     enable <UNIT>      Enable a unit (symlink in the enabled directory)
     disable <UNIT>     Disable a unit (remove the enabled symlink)
     cat <UNIT>         Print the resolved unit text (base + drop-ins)
@@ -158,7 +159,7 @@ impl Cli {
                 }
                 Request::parse(&command)?
             }
-            "START" | "STOP" | "RESTART" | "ENABLE" | "DISABLE" | "CAT" | "OVERRIDE" => {
+            "START" | "STOP" | "RESTART" | "RELOAD" | "ENABLE" | "DISABLE" | "CAT" | "OVERRIDE" => {
                 if positionals.len() != 1 {
                     return Err(format!("{command} requires exactly one unit name"));
                 }
@@ -486,6 +487,9 @@ mod tests {
 
         let cli = Cli::parse(args(&["restart", "demo.service"])).unwrap();
         assert_eq!(cli.request, Some(Request::Restart("demo.service".into())));
+
+        let cli = Cli::parse(args(&["reload", "demo.service"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Reload("demo.service".into())));
 
         let cli = Cli::parse(args(&["enable", "demo.service"])).unwrap();
         assert_eq!(cli.request, Some(Request::Enable("demo.service".into())));
