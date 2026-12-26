@@ -17,7 +17,7 @@ def "nu-complete runixctl external" [spans: list<string>] {
     if $prev == "--socket" {
         try { ls -a ($cur + '*') | get name } catch { [] }
     } else if ($cur | str starts-with "-") {
-        [--help --version --socket]
+        [--help --version --all --socket]
     } else if ($spans | any {|s| $s in ["status" "start" "stop" "restart" "enable" "disable" "cat" "override"] }) {
         nu-complete runixctl units
     } else if ($spans | length) <= 1 or ($cmd | str starts-with "runixctl") {

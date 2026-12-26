@@ -23,6 +23,13 @@ Show help and exit with status 0.
 .BR \-V ", " \-\-version
 Show the version and exit with status 0.
 .TP
+.B \-\-all
+With
+.BR "status UNIT" ,
+show dependency keys whose value is
+.B \-
+(by default empty dependency keys and an empty Dependencies section are hidden).
+.TP
 .B \-\-socket " PATH"
 Control socket path (default: /run/runix/control.sock).
 .SH COMMANDS
@@ -33,12 +40,30 @@ followed by a summary line with per-state counts and a
 .B Failed:
 line with the last exit status of every failed unit.
 .TP
-.B status " UNIT"
-Show detailed status for one unit: description, state, type, pid, enabled flag,
-unit file, ExecStart command, user/group, working directory, standard streams
-and tty path, restart policy, last exit status, cgroup, dependencies and the
-most recent captured output lines (which explain failures even when console
-logging is suppressed).
+.B status " [--all] UNIT"
+Show detailed status for one unit.
+The first line is
+.BI "<glyph> <unit> \(em <description>"
+with semantic status glyphs: a filled circle for running (bright green) and
+starting (yellow), a half circle for stopping (yellow), a hollow circle for
+stopped (dim), and a cross for failed (bright red).
+ANSI colors are emitted only when standard output is a terminal and are
+stripped otherwise.
+The second line combines state, PID and uptime (or exit code and how long ago
+it failed), followed by the unit path and enabled/disabled state.
+Sections:
+.B Process
+(type, user, exec, standard streams, restart policy, last exit, cgroup and
+live cgroup memory/process count),
+.B Dependencies
+(hides fields whose value is
+.B \-
+unless
+.B \-\-all
+is given) and
+.B "Recent Output"
+(up to the last 10 lines, prefixed with a border, which explain failures even
+when console logging is suppressed).
 If the unit is installed but not loaded yet, it is loaded from the unit
 directories on demand.
 .TP

@@ -854,6 +854,100 @@ the unit again clears the previous retained output.
         unit names.
 \end{itemize}
 
+\section{Follow-up: polished per-unit status}
+The user asked for a crisper, denser per-unit report. The server now produces a
+structured plain-text report and \texttt{runixctl} applies terminal styling only
+when stdout is a terminal; non-TTY output has no ANSI escapes.
+
+\subsection{Header, glyphs and colors}
+Line 1 is \texttt{<glyph> <unit> -- <Description>}:
+\begin{itemize}[nosep]
+  \item filled circle (U+25CF) bright green (\texttt{ESC[92m}) for running,
+  \item filled circle (U+25CF) yellow (\texttt{ESC[93m}) for starting,
+  \item half circle (U+25D0) yellow (\texttt{ESC[93m}) for stopping,
+  \item hollow circle (U+25CB) dim (\texttt{ESC[2m}) for stopped,
+  \item cross (U+2717) bright red (\texttt{ESC[91m}) for failed.
+\end{itemize}
+The unit name is bold in color mode.
+\texttt{runixctl} detects terminal output with
+\texttt{std::io::IsTerminal}; when stdout is not a TTY it emits plain text
+(and strips any ANSI escape sequences via its own \texttt{strip\_ansi}
+function).
+
+\subsection{Compact metadata and live cgroup metrics}
+Line 2 combines state, PID and timing:
+\begin{lstlisting}
+running (PID 336) - up 12m 34s
+failed (exit code 255) - 42s ago
+stopped - 3m ago
+\end{lstlisting}
+\texttt{Service} now stores \texttt{last\_exit} and \texttt{last\_exit\_at}, so
+failed/stopped units can show the exit code and elapsed time. Line 3 combines
+the resolved unit file and enable state:
+\begin{lstlisting}
+Unit: /usr/lib/systemd/system/sshd.service (enabled)
+\end{lstlisting}
+The \texttt{Process} section reads live cgroup data from the unit's cgroup
+directory (falling back to \texttt{/sys/fs/cgroup/runix/<unit>}):
+\texttt{memory.current} (formatted as B/KiB/MiB/GiB) and
+\texttt{cgroup.procs} (active process count):
+\begin{lstlisting}
+    Memory: 12.4 MiB - Processes: 3 active
+\end{lstlisting}
+In the VM test this is checked with
+\texttt{Memory: .* - Processes: 1 active}.
+
+\subsection{Sections and output density}
+Detailed output is grouped into:
+\begin{itemize}[nosep]
+  \item \texttt{Process}: type, user:group, exec command, optional working
+        directory, standard streams, optional tty path, restart policy and
+        consecutive restarts, last exit, cgroup path, live memory and active
+        process count;
+  \item \texttt{Dependencies}: \texttt{Requires:}, \texttt{Wants:},
+        \texttt{After:}, \texttt{Before:}. Empty (\texttt{-}) keys are hidden,
+        and the section is omitted if all four are empty, unless
+        \texttt{runixctl status --all UNIT} is used;
+  \item \texttt{Recent Output}: up to the last 10 retained output lines,
+        each prefixed with a dim vertical-bar border in color mode (plain
+        \texttt{    | } in non-TTY mode). This section is what shows
+        \texttt{open uinput: No such file or directory} for a keyd failure.
+\end{itemize}
+Example non-TTY output from the test run:
+\begin{lstlisting}
+X keyd.service - Key remapping daemon
+failed (exit code 255) - 0s ago
+Unit: /usr/lib/systemd/system/keyd.service (enabled)
+
+  Process
+    Type: simple - User: root:root
+    Exec: /usr/bin/keyd
+    Standard streams: stdin=null stdout=capture stderr=capture
+    Restart: no (100ms), consecutive restarts: 0
+    Last exit: exited with code 255
+    Cgroup: /sys/fs/cgroup/runix/keyd.service
+    Memory: 8.3 MiB - Processes: 1 active
+
+  Recent Output
+    | open uinput: No such file or directory
+\end{lstlisting}
+The client has unit tests for ANSI stripping, semantic colors, glyph selection,
+dependency filtering, \texttt{--all}, and non-TTY plain output. The VM
+interactive test checks the new labels, hidden empty dependencies, \texttt{--all}
+showing \texttt{Requires: -}, and the live process count. The server-side
+recent-output cap is covered by
+\texttt{recent\_output\_is\_limited\_to\_last\_ten\_lines} in
+\texttt{crates/runix/tests/control.rs}.
+
+What about \texttt{keyd}? Its earlier failure was not because runix is an
+incomplete OS: keyd simply needs \texttt{/dev/uinput}, which exists only after
+modprobe \texttt{uinput}. The image/patcher now loads \texttt{uinput} from
+\texttt{/etc/modules-load.d/runix-dev.conf} and
+\texttt{/etc/modules-load.d/runix-uinput.conf}. Running the Arch keyd binary
+without that device prints \texttt{open uinput: No such file or directory} and
+exits 255; \texttt{keyd check /etc/keyd/default.conf} on the user's config
+reported \texttt{No errors found.}
+
 \section{Remaining gaps}
 \begin{itemize}[nosep]
   \item \texttt{.socket} activation is still not implemented (D-027), so
@@ -880,6 +974,6 @@ the unit again clears the previous retained output.
 \noindent Getty now runs on a real controlling tty with no daemon
 dependencies, and is the first unit dispatched. Background daemons run quietly
 and no longer flood the console. The login path was verified both by the
-automated 44-assertion VM test and by an actual \texttt{root}/\texttt{runix}
+automated 49-assertion VM test and by an actual \texttt{root}/\texttt{runix}
 login on tty1; the UEFI systemd-boot disk test still passes.
 \end{document}
