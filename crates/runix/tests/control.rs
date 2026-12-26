@@ -664,29 +664,32 @@ fn enable_loads_unit_and_status_reports_per_unit_details() {
         panic!("STATUS keyd failed");
     };
     for expected in [
-        "keyd.service".to_string(),
-        "  Description: Key remapping daemon".to_string(),
-        "  State:       stopped".to_string(),
-        "  Type:        simple".to_string(),
-        "  PID:         -".to_string(),
-        "  Enabled:     no".to_string(),
-        format!("  Unit file:   {}", units.join("keyd.service").display()),
-        "  ExecStart:   /bin/sh -c exec sleep 30".to_string(),
-        "  User:        root".to_string(),
-        "  Group:       root".to_string(),
-        "  Standard:    stdin=null stdout=null stderr=capture".to_string(),
-        "  Restart:     no (100ms), consecutive restarts: 0".to_string(),
-        "  Last exit:   -".to_string(),
+        "○ keyd.service — Key remapping daemon".to_string(),
+        "stopped".to_string(),
+        format!("Unit: {} (disabled)", units.join("keyd.service").display()),
+        "  Process".to_string(),
+        "    Type: simple · User: root:root".to_string(),
+        "    Exec: /bin/sh -c exec sleep 30".to_string(),
+        "    Standard streams: stdin=null stdout=null stderr=capture".to_string(),
+        "    Restart: no (100ms), consecutive restarts: 0".to_string(),
+        "    Last exit: -".to_string(),
+        "  Dependencies".to_string(),
         "    Requires: -".to_string(),
-        "    Wants:    -".to_string(),
-        "    After:    -".to_string(),
-        "    Before:   -".to_string(),
+        "    Wants: -".to_string(),
+        "    After: -".to_string(),
+        "    Before: -".to_string(),
     ] {
         assert!(
             stopped_details.contains(&expected),
             "missing {expected:?} in {stopped_details:?}"
         );
     }
+    assert!(
+        stopped_details
+            .iter()
+            .any(|line| line.starts_with("    Memory: ") && line.contains(" · Processes: ")),
+        "{stopped_details:?}"
+    );
 
     // ENABLE loads the unit into the running supervisor (without starting it).
     let enabled_response = send(&socket, "ENABLE keyd").unwrap();
@@ -724,13 +727,26 @@ fn enable_loads_unit_and_status_reports_per_unit_details() {
     let Response::Ok(details) = send(&socket, "STATUS keyd").unwrap() else {
         panic!("STATUS keyd failed");
     };
+    assert_eq!(details[0], "● keyd.service — Key remapping daemon");
+    assert!(
+        details[1].starts_with("running (PID ") && details[1].contains(" · up "),
+        "{details:?}"
+    );
+    assert!(
+        details[2].starts_with("Unit: ") && details[2].ends_with("(enabled)"),
+        "{details:?}"
+    );
     for expected in [
-        "keyd.service",
-        "  Description: Key remapping daemon",
-        "  State:       running",
-        "  Type:        simple",
-        "  Enabled:     yes",
-        "  Standard:    stdin=null stdout=null stderr=capture",
+        "  Process",
+        "    Type: simple · User: root:root",
+        "    Standard streams: stdin=null stdout=null stderr=capture",
+        "    Restart: no (100ms), consecutive restarts: 0",
+        "    Last exit: -",
+        "  Dependencies",
+        "    Requires: -",
+        "    Wants: -",
+        "    After: -",
+        "    Before: -",
     ] {
         assert!(
             details.contains(&expected.to_string()),
@@ -740,13 +756,13 @@ fn enable_loads_unit_and_status_reports_per_unit_details() {
     assert!(
         details
             .iter()
-            .any(|line| line.starts_with("  ExecStart:   /bin/sh -c ")),
+            .any(|line| line.starts_with("    Exec: /bin/sh -c ")),
         "{details:?}"
     );
     assert!(
         details
             .iter()
-            .any(|line| line.starts_with("  PID:         ") && line != "  PID:         -"),
+            .any(|line| line.starts_with("    Memory: ") && line.contains(" · Processes: ")),
         "{details:?}"
     );
 
@@ -821,15 +837,19 @@ fn failed_unit_overview_and_status_show_exit_and_output() {
     let Response::Ok(details) = send(&socket, "STATUS fail").unwrap() else {
         panic!("STATUS fail failed");
     };
+    assert_eq!(details[0], "✗ fail.service — Failing demo");
+    assert!(
+        details[1].starts_with("failed (exit code 42) · ") && details[1].ends_with(" ago"),
+        "{details:?}"
+    );
     for expected in [
-        "fail.service",
-        "  Description: Failing demo",
-        "  State:       failed",
-        "  PID:         -",
-        "  Last exit:   exited with code 42",
-        "  Recent output:",
-        "    boom-cause",
-        "    boom-stderr",
+        "  Process",
+        "    Exec: /bin/sh -c echo boom-cause; echo boom-stderr >&2; exit 42",
+        "    Last exit: exited with code 42",
+        "  Dependencies",
+        "  Recent Output",
+        "    │ boom-cause",
+        "    │ boom-stderr",
     ] {
         assert!(
             details.contains(&expected.to_string()),
@@ -837,6 +857,73 @@ fn failed_unit_overview_and_status_show_exit_and_output() {
         );
     }
 
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn recent_output_is_limited_to_last_ten_lines() {
+    let root = temp_dir("recent-cap");
+    let units = root.join("units");
+    let enabled = root.join("enabled");
+    let socket = root.join("control.sock");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(
+        units.join("noisy.service"),
+        "[Unit]\nDescription=Noisy failure\n[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'seq 1 15 | sed s/^/line-/; exit 3'\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("noisy.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&socket, "control socket");
+    wait_for_unit_state(&socket, "noisy.service", "failed");
+    let Response::Ok(details) = send(&socket, "STATUS noisy").unwrap() else {
+        panic!("STATUS noisy failed");
+    };
+    assert!(
+        details[1].starts_with("failed (exit code 3) · "),
+        "{details:?}"
+    );
+    assert!(
+        details.contains(&"    Last exit: exited with code 3".to_string()),
+        "{details:?}"
+    );
+    for n in 6..=15 {
+        assert!(
+            details.contains(&format!("    │ line-{n}")),
+            "missing line-{n} in {details:?}"
+        );
+    }
+    for n in 1..=5 {
+        assert!(
+            !details.contains(&format!("    │ line-{n}")),
+            "line-{n} should have been dropped: {details:?}"
+        );
+    }
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }

@@ -8,6 +8,7 @@ end
 
 complete -c runixctl -s h -l help -d 'Show help and exit'
 complete -c runixctl -s V -l version -d 'Show version and exit'
+complete -c runixctl -l all -d 'Show empty dependency keys in status UNIT'
 complete -c runixctl -l socket -r -a '(__fish_complete_path)' -d 'Control socket path'
 complete -c runixctl -f -n '__fish_use_subcommand' -a status -d 'Show all units or detailed status for one unit'
 complete -c runixctl -f -n '__fish_use_subcommand' -a start -d 'Start a unit'

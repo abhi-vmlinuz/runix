@@ -194,7 +194,7 @@ if /bin/runixctl start console-probe > /tmp/probe-start.log 2>&1; then
     i=0
     while [ "$i" -lt 50 ]; do
         if /bin/runixctl status console-probe > /tmp/probe-status.log 2>&1 \
-            && grep -q '^  State:       running$' /tmp/probe-status.log; then
+            && grep -q '^running (PID ' /tmp/probe-status.log; then
             probe_ok=1
             break
         fi
@@ -202,17 +202,22 @@ if /bin/runixctl start console-probe > /tmp/probe-start.log 2>&1; then
         sleep 0.1
     done
     if [ "$probe_ok" -eq 1 ] \
-        && grep -q '^console-probe.service$' /tmp/probe-status.log \
-        && grep -q '^  Description: Console probe$' /tmp/probe-status.log \
-        && grep -q '^  State:       running$' /tmp/probe-status.log \
-        && grep -q '^  Type:        simple$' /tmp/probe-status.log \
-        && grep -q '^  ExecStart:   /bin/sh -c exec sleep 30$' /tmp/probe-status.log \
-        && grep -q '^  Enabled:     no$' /tmp/probe-status.log \
-        && grep -q '^  Standard:    stdin=null stdout=null stderr=capture$' /tmp/probe-status.log; then
+        && grep -q '^● console-probe.service — Console probe$' /tmp/probe-status.log \
+        && grep -q '^Unit: .*console-probe.service (disabled)$' /tmp/probe-status.log \
+        && grep -q '^  Process$' /tmp/probe-status.log \
+        && grep -q '^    Type: simple · User: root:root$' /tmp/probe-status.log \
+        && grep -q '^    Exec: /bin/sh -c exec sleep 30$' /tmp/probe-status.log \
+        && grep -q '^    Standard streams: stdin=null stdout=null stderr=capture$' /tmp/probe-status.log \
+        && grep -q '^    Memory: .* · Processes: 1 active$' /tmp/probe-status.log \
+        && ! grep -q '^  Dependencies$' /tmp/probe-status.log \
+        && /bin/runixctl status --all console-probe > /tmp/probe-status-all.log 2>&1 \
+        && grep -q '^  Dependencies$' /tmp/probe-status-all.log \
+        && grep -q '^    Requires: -$' /tmp/probe-status-all.log; then
         echo "INTERACTIVE_TEST: dynamic unit start/status ok"
     else
         echo "INTERACTIVE_TEST: dynamic unit status FAILED"
         sed 's/^/INTERACTIVE_TEST: probe-status: /' /tmp/probe-status.log 2>/dev/null
+        sed 's/^/INTERACTIVE_TEST: probe-status-all: /' /tmp/probe-status-all.log 2>/dev/null
         status=1
     fi
     /bin/runixctl stop console-probe >/dev/null 2>&1 || true

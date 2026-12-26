@@ -72,6 +72,8 @@ pub struct Service {
     pub cgroup_dir: Option<PathBuf>,
     /// Exit status of the last tracked main process, reported by status.
     last_exit: Option<ChildExit>,
+    /// When `last_exit` was observed (for "failed ... ago" in status).
+    last_exit_at: Option<Instant>,
     /// Remaining `ExecStart=` lines of a `Type=oneshot` unit.
     pending_exec: VecDeque<ExecCommand>,
     // Startup progress
@@ -107,6 +109,7 @@ impl Service {
             pid: None,
             cgroup_dir: None,
             last_exit: None,
+            last_exit_at: None,
             pending_exec: VecDeque::new(),
             pre_index: 0,
             pre_pid: None,
@@ -380,97 +383,101 @@ impl Supervisor {
     }
 
     /// Detailed, human-readable status lines for one unit.
-    fn unit_status_lines(&self, service: &Service, logs: &LogRegistry) -> Vec<String> {
+    fn unit_status_lines(
+        &self,
+        service: &Service,
+        logs: &LogRegistry,
+        now: Instant,
+    ) -> Vec<String> {
         let unit = &service.unit;
+        let description = unit.unit.description.as_deref().unwrap_or("-");
         let mut lines = Vec::new();
-        lines.push(unit.name.clone());
         lines.push(format!(
-            "  Description: {}",
-            unit.unit.description.as_deref().unwrap_or("-")
+            "{} {} — {}",
+            state_glyph(service.state),
+            unit.name,
+            description
         ));
-        lines.push(format!("  State:       {}", service.state));
-        lines.push(format!("  Type:        {}", unit.service.service_type));
-        lines.push(format!(
-            "  PID:         {}",
-            service
-                .pid
-                .map(|pid| pid.to_string())
-                .unwrap_or_else(|| "-".to_string())
-        ));
-        lines.push(format!(
-            "  Enabled:     {}",
-            if self.enabled_dir.join(&unit.name).exists() {
-                "yes"
-            } else {
-                "no"
-            }
-        ));
-        if let Some(path) = self.loader.find_unit_file(&unit.name) {
-            lines.push(format!("  Unit file:   {}", path.display()));
-        }
+        lines.push(format_state_summary(service, now));
+        let unit_path = self
+            .loader
+            .find_unit_file(&unit.name)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let enabled = if self.enabled_dir.join(&unit.name).exists() {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        lines.push(format!("Unit: {unit_path} ({enabled})"));
+
+        lines.push("  Process".to_string());
         let exec = unit
             .service
             .exec_start
             .first()
             .map(|cmd| cmd.argv.join(" "))
             .unwrap_or_else(|| "-".to_string());
-        lines.push(format!("  ExecStart:   {exec}"));
         lines.push(format!(
-            "  User:        {}",
-            unit.service.user.as_deref().unwrap_or("root")
-        ));
-        lines.push(format!(
-            "  Group:       {}",
+            "    Type: {} · User: {}:{}",
+            unit.service.service_type,
+            unit.service.user.as_deref().unwrap_or("root"),
             unit.service.group.as_deref().unwrap_or("root")
         ));
+        lines.push(format!("    Exec: {exec}"));
         if let Some(dir) = &unit.service.working_directory {
-            lines.push(format!("  Working dir: {dir}"));
+            lines.push(format!("    WorkingDirectory: {dir}"));
         }
         lines.push(format!(
-            "  Standard:    stdin={} stdout={} stderr={}",
+            "    Standard streams: stdin={} stdout={} stderr={}",
             unit.service.standard_input, unit.service.standard_output, unit.service.standard_error
         ));
         if let Some(tty) = &unit.service.tty_path {
-            lines.push(format!("  TTY path:    {tty}"));
+            lines.push(format!("    TTYPath: {tty}"));
         }
         lines.push(format!(
-            "  Restart:     {} ({}), consecutive restarts: {}",
+            "    Restart: {} ({}), consecutive restarts: {}",
             unit.service.restart,
             format_interval(unit.service.restart_sec),
             service.consecutive_restarts
         ));
         lines.push(format!(
-            "  Last exit:   {}",
+            "    Last exit: {}",
             service
                 .last_exit
                 .map(|exit| exit.describe())
                 .unwrap_or_else(|| "-".to_string())
         ));
         if let Some(cg) = &service.cgroup_dir {
-            lines.push(format!("  Cgroup:      {}", cg.display()));
+            lines.push(format!("    Cgroup: {}", cg.display()));
         }
-        lines.push("  Dependencies:".to_string());
+        let (memory, processes) = read_cgroup_metrics(service);
+        let memory_text = memory.map(format_bytes).unwrap_or_else(|| "-".to_string());
+        let process_text = processes
+            .map(|count| format!("{count} active"))
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(format!(
+            "    Memory: {memory_text} · Processes: {process_text}"
+        ));
+
+        lines.push("  Dependencies".to_string());
         lines.push(format!(
             "    Requires: {}",
             format_unit_list(&unit.unit.requires)
         ));
+        lines.push(format!("    Wants: {}", format_unit_list(&unit.unit.wants)));
+        lines.push(format!("    After: {}", format_unit_list(&unit.unit.after)));
         lines.push(format!(
-            "    Wants:    {}",
-            format_unit_list(&unit.unit.wants)
-        ));
-        lines.push(format!(
-            "    After:    {}",
-            format_unit_list(&unit.unit.after)
-        ));
-        lines.push(format!(
-            "    Before:   {}",
+            "    Before: {}",
             format_unit_list(&unit.unit.before)
         ));
+
         let recent = logs.recent_lines(&unit.name);
         if !recent.is_empty() {
-            lines.push("  Recent output:".to_string());
-            for line in recent {
-                lines.push(format!("    {line}"));
+            lines.push("  Recent Output".to_string());
+            let start = recent.len().saturating_sub(10);
+            for line in &recent[start..] {
+                lines.push(format!("    │ {line}"));
             }
         }
         lines
@@ -735,7 +742,7 @@ impl Supervisor {
                 let Some(service) = self.services.get(&name) else {
                     return Response::Err(format!("unit not found: {name}"));
                 };
-                Response::Ok(self.unit_status_lines(service, &rt.logs))
+                Response::Ok(self.unit_status_lines(service, &rt.logs, now))
             }
             Request::Start(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);
@@ -1043,6 +1050,7 @@ impl Supervisor {
                     let service = self.services.get_mut(&name).unwrap();
                     service.pid = None;
                     service.last_exit = exit;
+                    service.last_exit_at = Some(now);
                 }
 
                 if self.services.get(&name).unwrap().stop_requested {
@@ -1241,6 +1249,7 @@ impl Supervisor {
         service.start_limiter.record(now);
         service.stop_requested = false;
         service.last_exit = None;
+        service.last_exit_at = None;
         rt.logs.clear_recent(name);
         service.pending_exec.clear();
         service.pre_index = 0;
@@ -1400,6 +1409,8 @@ impl Supervisor {
         service.start_deadline = None;
         service.stop_phase = None;
         service.stop_exec_pid = None;
+        service.last_exit = None;
+        service.last_exit_at = Some(now);
         handle_service_exit(service, now, false);
     }
 
@@ -1878,6 +1889,8 @@ fn fail_start(service: &mut Service, cgroups: &Option<CgroupManager>, name: &str
     }
     service.cgroup_dir = None;
     service.start_deadline = None;
+    service.last_exit = None;
+    service.last_exit_at = Some(now);
     handle_service_exit(service, now, false);
 }
 
@@ -1895,6 +1908,122 @@ fn format_unit_list(list: &[String]) -> String {
         "-".to_string()
     } else {
         list.join(" ")
+    }
+}
+
+fn state_glyph(state: ServiceState) -> &'static str {
+    match state {
+        ServiceState::Running => "●",
+        ServiceState::Starting => "●",
+        ServiceState::Stopping => "◐",
+        ServiceState::Stopped => "○",
+        ServiceState::Failed => "✗",
+    }
+}
+
+fn format_duration_human(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else if secs < 86400 {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    } else {
+        let days = secs / 86400;
+        let hours = (secs % 86400) / 3600;
+        if hours == 0 {
+            format!("{days}d")
+        } else {
+            format!("{days}d {hours}h")
+        }
+    }
+}
+
+fn format_state_summary(service: &Service, now: Instant) -> String {
+    let pid = service
+        .pid
+        .map(|pid| format!(" (PID {pid})"))
+        .unwrap_or_default();
+    let uptime = service
+        .started_at
+        .map(|started| {
+            format!(
+                " · up {}",
+                format_duration_human(now.saturating_duration_since(started))
+            )
+        })
+        .unwrap_or_default();
+    let ago = service
+        .last_exit_at
+        .map(|at| {
+            format!(
+                " · {} ago",
+                format_duration_human(now.saturating_duration_since(at))
+            )
+        })
+        .unwrap_or_default();
+    match service.state {
+        ServiceState::Running => format!("running{pid}{uptime}"),
+        ServiceState::Starting => format!("starting{pid}{uptime}"),
+        ServiceState::Stopping => format!("stopping{pid}{uptime}"),
+        ServiceState::Stopped => {
+            let detail = match service.last_exit {
+                Some(ChildExit::Exited(code)) if code != 0 => format!(" (exit code {code})"),
+                Some(ChildExit::Signaled(sig)) => format!(" (signal {sig})"),
+                _ => String::new(),
+            };
+            format!("stopped{detail}{ago}")
+        }
+        ServiceState::Failed => {
+            let reason = match service.last_exit {
+                Some(ChildExit::Exited(code)) => format!(" (exit code {code})"),
+                Some(ChildExit::Signaled(sig)) => format!(" (signal {sig})"),
+                None => " (no exit status)".to_string(),
+            };
+            format!("failed{reason}{ago}")
+        }
+    }
+}
+
+fn read_cgroup_metrics(service: &Service) -> (Option<u64>, Option<usize>) {
+    let dir = service
+        .cgroup_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup/runix").join(&service.unit.name));
+    let memory = std::fs::read_to_string(dir.join("memory.current"))
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok());
+    let processes = std::fs::read_to_string(dir.join("cgroup.procs"))
+        .ok()
+        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count());
+    (memory, processes)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    const GIB: u64 = MIB * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -2130,14 +2259,26 @@ mod tests {
         );
         let service = sup.services.get("a.service").unwrap();
         let logs = LogRegistry::new();
-        let details = sup.unit_status_lines(service, &logs);
-        assert!(details.contains(&"a.service".to_string()), "{details:?}");
+        let details = sup.unit_status_lines(service, &logs, Instant::now());
+        assert_eq!(details[0], "○ a.service — Alpha service");
+        assert_eq!(details[1], "stopped");
         assert!(
-            details.contains(&"  State:       stopped".to_string()),
+            details[2].starts_with("Unit: ") && details[2].ends_with("(disabled)"),
+            "{details:?}"
+        );
+        assert!(details.contains(&"  Process".to_string()), "{details:?}");
+        assert!(
+            details.contains(&"  Dependencies".to_string()),
             "{details:?}"
         );
         assert!(
-            details.iter().any(|line| line == "  Last exit:   -"),
+            details
+                .iter()
+                .any(|line| line.starts_with("    Memory: ") && line.contains("Processes: ")),
+            "{details:?}"
+        );
+        assert!(
+            details.iter().any(|line| line == "    Last exit: -"),
             "{details:?}"
         );
     }

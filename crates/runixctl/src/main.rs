@@ -7,7 +7,7 @@
 
 use runix_core::paths;
 use runix_core::protocol::{Request, Response};
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,7 +20,7 @@ USAGE:
     runixctl [--socket <PATH>] <COMMAND> [UNIT]
 
 COMMANDS:
-    status [UNIT]     Show all units, or detailed status for one unit
+    status [--all] [UNIT]  Show all units, or detailed status for one unit
     start <UNIT>       Start a unit (loads an installed unit on demand)
     stop <UNIT>        Stop a unit (ExecStop, SIGTERM, grace, then cgroup.kill)
     restart <UNIT>     Stop then start a unit
@@ -34,6 +34,7 @@ COMMANDS:
     -V, --version       Show version and exit
 
 OPTIONS:
+    --all               Show empty dependency keys in 'status <UNIT>'
     --socket <PATH>    Control socket path (default /run/runix/control.sock)
 ";
 
@@ -44,6 +45,8 @@ pub struct Cli {
     pub request: Option<Request>,
     pub help: bool,
     pub version: bool,
+    /// Show empty dependency fields in `status <UNIT>`.
+    pub all: bool,
 }
 
 impl Cli {
@@ -54,12 +57,14 @@ impl Cli {
         let mut socket = PathBuf::from(paths::CONTROL_SOCKET);
         let mut help = false;
         let mut version = false;
+        let mut all = false;
         let mut positionals: Vec<String> = Vec::new();
         let mut it = args.into_iter();
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "-h" | "--help" => help = true,
                 "-V" | "--version" => version = true,
+                "--all" => all = true,
                 "--socket" => {
                     let value = it.next().ok_or("--socket requires a path")?;
                     if value.is_empty() {
@@ -79,12 +84,16 @@ impl Cli {
                 request: None,
                 help,
                 version,
+                all,
             });
         }
         if positionals.is_empty() {
             return Err("missing command".to_string());
         }
         let command = positionals.remove(0).to_ascii_uppercase();
+        if all && command != "STATUS" {
+            return Err("--all is only valid with status".to_string());
+        }
         let request = match command.as_str() {
             "STATUS" => match positionals.len() {
                 0 => Request::Status,
@@ -110,6 +119,7 @@ impl Cli {
             request: Some(request),
             help: false,
             version: false,
+            all,
         })
     }
 }
@@ -136,6 +146,175 @@ pub fn send_request(socket: &Path, request: &Request) -> Result<Response, String
     Response::parse(&response)
 }
 
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn state_color(state: &str) -> &'static str {
+    match state {
+        "running" => "\x1b[92m",
+        "starting" | "stopping" => "\x1b[93m",
+        "stopped" => "\x1b[2m",
+        "failed" => "\x1b[91m",
+        _ => "",
+    }
+}
+
+fn style_header_with_color(line: &str, color_code: &str) -> String {
+    let mut parts = line.splitn(2, ' ');
+    let glyph = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("");
+    let mut rest_parts = rest.splitn(2, ' ');
+    let unit = rest_parts.next().unwrap_or("");
+    let tail = rest_parts
+        .next()
+        .map(|t| format!(" {t}"))
+        .unwrap_or_default();
+    format!("{color_code}{glyph}\x1b[0m \x1b[1m{unit}\x1b[0m{tail}")
+}
+
+fn dependency_is_empty(line: &str) -> bool {
+    line.trim_end().ends_with(": -")
+}
+
+/// Render a detailed `STATUS <unit>` response.
+///
+/// When `color` is false (stdout is not a TTY), no ANSI escapes are produced
+/// and any pre-existing ANSI in server lines is stripped. Empty dependency
+/// fields are hidden unless `all` is true.
+pub fn render_status_unit(lines: &[String], all: bool, color: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let state = lines
+        .get(1)
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or("");
+    let color_code = state_color(state);
+    let mut i = 0;
+    while i < lines.len() {
+        let line = &lines[i];
+        if i == 0 {
+            if color {
+                out.push(style_header_with_color(
+                    line,
+                    if color_code.is_empty() {
+                        "\x1b[0m"
+                    } else {
+                        color_code
+                    },
+                ));
+            } else {
+                out.push(strip_ansi(line));
+            }
+            i += 1;
+            continue;
+        }
+        if line == "  Process" {
+            out.push(String::new());
+            out.push(if color {
+                "\x1b[1m  Process\x1b[0m".to_string()
+            } else {
+                "  Process".to_string()
+            });
+            i += 1;
+            while i < lines.len() && lines[i].starts_with("    ") {
+                out.push(if color {
+                    lines[i].clone()
+                } else {
+                    strip_ansi(&lines[i])
+                });
+                i += 1;
+            }
+            continue;
+        }
+        if line == "  Dependencies" {
+            let mut children = Vec::new();
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].starts_with("    ") {
+                children.push(lines[j].clone());
+                j += 1;
+            }
+            let visible: Vec<String> = if all {
+                children
+            } else {
+                children
+                    .into_iter()
+                    .filter(|line| !dependency_is_empty(line))
+                    .collect()
+            };
+            if !visible.is_empty() {
+                out.push(String::new());
+                out.push(if color {
+                    "\x1b[1m  Dependencies\x1b[0m".to_string()
+                } else {
+                    "  Dependencies".to_string()
+                });
+                for child in visible {
+                    out.push(if color { child } else { strip_ansi(&child) });
+                }
+            }
+            i = j;
+            continue;
+        }
+        if line == "  Recent Output" {
+            out.push(String::new());
+            out.push(if color {
+                "\x1b[1m  Recent Output\x1b[0m".to_string()
+            } else {
+                "  Recent Output".to_string()
+            });
+            i += 1;
+            while i < lines.len() && lines[i].starts_with("    │ ") {
+                let rest = lines[i].strip_prefix("    │ ").unwrap_or("");
+                if color {
+                    out.push(format!("    \x1b[2m│\x1b[0m {rest}"));
+                } else {
+                    out.push(format!("    │ {rest}"));
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(if color {
+            line.clone()
+        } else {
+            strip_ansi(line)
+        });
+        i += 1;
+    }
+    out
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match Cli::parse(args) {
@@ -160,8 +339,17 @@ fn main() -> ExitCode {
     };
     match send_request(&cli.socket, request) {
         Ok(Response::Ok(lines)) => {
+            let color = std::io::stdout().is_terminal();
+            let lines = match request {
+                Request::StatusUnit(_) => render_status_unit(&lines, cli.all, color),
+                _ => lines,
+            };
             for line in lines {
-                println!("{line}");
+                if color {
+                    println!("{line}");
+                } else {
+                    println!("{}", strip_ansi(&line));
+                }
             }
             ExitCode::SUCCESS
         }
@@ -296,6 +484,86 @@ mod tests {
         );
         handle.join().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_all_flag_for_status() {
+        let cli = Cli::parse(args(&["status", "--all", "keyd"])).unwrap();
+        assert_eq!(cli.request, Some(Request::StatusUnit("keyd".into())));
+        assert!(cli.all);
+        assert_eq!(
+            Cli::parse(args(&["start", "--all", "keyd"])).unwrap_err(),
+            "--all is only valid with status"
+        );
+    }
+
+    #[test]
+    fn renders_status_unit_for_tty_and_plain() {
+        let lines = vec![
+            "● sshd.service — OpenSSH Daemon".to_string(),
+            "running (PID 336) · up 12m 34s".to_string(),
+            "Unit: /usr/lib/systemd/system/sshd.service (enabled)".to_string(),
+            "  Process".to_string(),
+            "    Type: notify · User: root:root".to_string(),
+            "    Memory: 1.5 MiB · Processes: 2 active".to_string(),
+            "  Dependencies".to_string(),
+            "    Requires: -".to_string(),
+            "    Wants: sshdgenkeys.service".to_string(),
+            "    After: -".to_string(),
+            "    Before: -".to_string(),
+            "  Recent Output".to_string(),
+            "    │ first line".to_string(),
+            "    │ second line".to_string(),
+        ];
+        let plain = render_status_unit(&lines, false, false);
+        assert_eq!(plain[0], "● sshd.service — OpenSSH Daemon");
+        assert!(plain.contains(&"    Wants: sshdgenkeys.service".to_string()));
+        assert!(!plain.contains(&"    Requires: -".to_string()));
+        assert!(plain.contains(&"    │ first line".to_string()));
+        assert!(plain.iter().all(|line| !line.contains('\x1b')));
+
+        let with_all = render_status_unit(&lines, true, false);
+        assert!(with_all.contains(&"    Requires: -".to_string()));
+        assert!(with_all.contains(&"    Before: -".to_string()));
+
+        let colored = render_status_unit(&lines, false, true);
+        assert!(
+            colored[0].starts_with("\x1b[92m●\x1b[0m \x1b[1msshd.service\x1b[0m"),
+            "{:?}",
+            colored[0]
+        );
+        assert!(
+            colored
+                .iter()
+                .any(|line| line == "    \x1b[2m│\x1b[0m first line"),
+            "{colored:?}"
+        );
+        let stripped: Vec<String> = colored.iter().map(|line| strip_ansi(line)).collect();
+        assert_eq!(stripped, plain);
+    }
+
+    #[test]
+    fn status_glyphs_use_semantic_colors() {
+        let base = |glyph: &str, state: &str| {
+            vec![format!("{glyph} test.service — Test"), state.to_string()]
+        };
+        for (glyph, state, expected) in [
+            ("●", "running (PID 1) · up 1s", "\x1b[92m●"),
+            ("●", "starting (PID 1) · up 1s", "\x1b[93m●"),
+            ("◐", "stopping · up 1s", "\x1b[93m◐"),
+            ("○", "stopped", "\x1b[2m○"),
+            ("✗", "failed (exit code 255) · 42s ago", "\x1b[91m✗"),
+        ] {
+            let rendered = render_status_unit(&base(glyph, state), false, true);
+            assert!(rendered[0].starts_with(expected), "{rendered:?}");
+        }
+    }
+
+    #[test]
+    fn strips_ansi_sequences() {
+        assert_eq!(strip_ansi("\x1b[92m●\x1b[0m sshd"), "● sshd");
+        assert_eq!(strip_ansi("plain text"), "plain text");
+        assert_eq!(strip_ansi("\x1b]3008;start=x\x1b\\hi"), "hi");
     }
 
     #[test]
