@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Add "runix on Arch Linux" and "Arch Linux (systemd)" entries to the Fedora
-# GRUB menu, booting the kernel/initramfs stored on the ARCHESP partition.
+# Add the "runix on Arch Linux" entry to the Fedora GRUB menu, booting the
+# kernel/initramfs stored on the ARCHESP partition. Stock /sbin/init remains
+# untouched as a rescue fallback (press 'e' in GRUB and remove init=/sbin/runix).
 #
 # Usage:
 #   sudo scripts/add-arch-to-fedora-grub.sh [ROOT_DEV] [ESP_DEV]
@@ -58,12 +59,6 @@ menuentry 'runix on Arch Linux' --class arch --class gnu-linux --class gnu --cla
     linux /vmlinuz-linux root=UUID=$ROOT_UUID rw init=/sbin/runix console=ttyS0 console=tty0 quiet loglevel=0 runix.log_level=warn net.ifnames=0
     initrd /initramfs-linux.img
 }
-
-menuentry 'Arch Linux (systemd)' --class arch --class gnu-linux --class gnu --class os \$menuentry_id_option 'arch-stock' {
-    search --no-floppy --fs-uuid --set=root $ESP_UUID
-    linux /vmlinuz-linux root=UUID=$ROOT_UUID rw console=ttyS0 console=tty0 quiet loglevel=0 net.ifnames=0
-    initrd /initramfs-linux.img
-}
 EOF
 }
 
@@ -99,5 +94,5 @@ echo "== regenerating $GRUB_CFG with $MKCONFIG"
 "$MKCONFIG" -o "$GRUB_CFG"
 
 echo "== entries now present in $GRUB_CFG"
-grep -nE "menuentry .(runix on Arch Linux|Arch Linux \\(systemd\\))" "$GRUB_CFG" || true
-echo "done. Boot menu will show both Arch entries from Fedora GRUB."
+grep -nE "menuentry .runix on Arch Linux" "$GRUB_CFG" || true
+echo "done. Boot menu will show 'runix on Arch Linux' from Fedora GRUB."
