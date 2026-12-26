@@ -1162,6 +1162,86 @@ The interactive VM test now includes
 \texttt{org.freedesktop.Accounts} through the system bus without an
 accounts-daemon unit enabled.
 
+\section{Follow-up: NetworkManager polkit authorization and kitty memory}
+\subsection{NetworkManager: Not authorized to control networking}
+On the real laptop, DMS showed the Wi-Fi networks and failed to connect with
+\texttt{Failed to connect: Not authorized to control networking}.
+NetworkManager's polkit policy has
+\texttt{allow\_active=yes} for
+\texttt{org.freedesktop.NetworkManager.network-control},
+\texttt{wifi.scan} and \texttt{enable-disable-network}, but
+\texttt{settings.modify.system} is \texttt{auth\_admin\_keep}, and the
+upstream \texttt{org.freedesktop.NetworkManager.rules} only grants
+\texttt{settings.modify.system} to local \texttt{wheel} users. A VM test
+with a real tty1 login session (active on seat0, vc1) showed polkit still
+returned \texttt{auth\_admin} for \texttt{network-control} and rejected
+\texttt{enable-disable-network} / \texttt{nmcli networking off} because no
+active-session authorization was being applied and no polkit authentication
+agent was running in the niri session.
+Fix: install a wheel rule at
+\texttt{/usr/share/polkit-1/rules.d/49-runix-wheel-network.rules}:
+\begin{lstlisting}
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0 &&
+        subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});
+\end{lstlisting}
+This matches the existing upstream rule's intent (wheel users are already
+administrators via sudo) and does not require a graphical agent.
+Verified in a VM tty1 session with that rule installed:
+\texttt{pkcheck --action-id
+org.freedesktop.NetworkManager.enable-disable-network} and
+\texttt{network-control} both returned
+\texttt{polkit.result=yes} (exit 0).
+The image builders now also restore \texttt{/etc/polkit-1/rules.d} to group
+\texttt{polkitd} mode 0750 after the final \texttt{chown -R 0:0}
+(polkitd had logged \texttt{Permission denied} opening that directory).
+The rule is installed by the build script, installer and in-place patcher.
+
+\subsection{Kitty memory: 132 MiB across four processes}
+The System Monitor screenshot showed \texttt{kitty (4)} with 132.3\,MiB.
+The process tree is:
+\begin{lstlisting}
+kitty (4) 132.3 MiB
+  kitty  49.5 MiB   main GUI process
+  kitten 34.0 MiB   /usr/bin/kitten __atexit__     (boss.py Atexit worker)
+  fish   16.3 MiB   login shell
+  kitten 32.5 MiB   /usr/bin/kitten __watch_conf__ (boss.py config watcher)
+\end{lstlisting}
+Arch's kitty 0.51 splits \texttt{/usr/bin/kitty} (100\,KB Python launcher) and
+\texttt{/usr/bin/kitten} (31.5\,MB Go binary).
+Kitty unconditionally starts \texttt{kitten \_\_atexit\_\_} for cleanup and, with
+the default \texttt{auto\_reload\_config 0.1}, starts
+\texttt{kitten \_\_watch\_conf\_\_ <pid> <ms> <config paths...>} to auto-reload
+config changes. Each Go process maps its runtime and embedded data, so each
+\texttt{kitten} shows roughly 32--34\,MiB RSS.
+This is kitty's own package/runtime behavior, not a runix or Arch bug.
+To remove the config-watcher child (about 32\,MiB), add to
+\texttt{\textasciitilde/.config/kitty/kitty.conf}:
+\begin{lstlisting}
+auto_reload_config -1
+\end{lstlisting}
+The \texttt{\_\_atexit\_\_} helper and the main kitty/fish processes remain.
+Using \texttt{foot} (already installed) or another terminal would use less
+memory.
+
+\subsection{Verification and p6 files}
+\begin{itemize}[nosep]
+  \item \texttt{scripts/ci.sh}: 166 Rust tests, LOCAL CI PASSED.
+  \item VM polkit test (tty1 autologin as \texttt{arch}, active seat0/vc1):
+        without the rule \texttt{pkcheck network-control} returned
+        \texttt{auth\_admin} and \texttt{nmcli networking off} failed with
+        \texttt{Not authorized to enable/disable networking}; with the rule
+        both \texttt{pkcheck} actions returned \texttt{yes} (exit 0).
+  \item Rebuilt \texttt{target/arch/runix-desktop-interactive.qcow2}; verified
+        \texttt{/usr/share/polkit-1/rules.d/49-runix-wheel-network.rules} is
+        present inside the image.
+  \item Updated \texttt{/home/arch/runix/} on p6 with the rule, units,
+        helpers, offline package files and README, then unmounted p6.
+\end{itemize}
+
 \section{Remaining gaps}
 \begin{itemize}[nosep]
   \item \texttt{.socket} activation is still not implemented (D-027), so

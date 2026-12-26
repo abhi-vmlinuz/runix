@@ -160,6 +160,7 @@ EOF
 install -m 0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$SYSTEM_DIR/NetworkManager.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/bluetooth.service" "$SYSTEM_DIR/bluetooth.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/wpa_supplicant.service" "$SYSTEM_DIR/wpa_supplicant.service"
+install -Dm0644 "$ROOT_DIR/scripts/arch/49-runix-wheel-network.rules" "$(in_target /usr/share/polkit-1/rules.d/49-runix-wheel-network.rules)"
 
 cat > "$SYSTEM_DIR/niri.service" <<EOF
 [Unit]

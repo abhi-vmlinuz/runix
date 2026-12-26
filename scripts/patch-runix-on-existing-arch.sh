@@ -67,6 +67,7 @@ install -m0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$TARGET/usr/local/bin/
 install -m0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$TARGET/usr/local/bin/runix-sync-boot"
 install -m0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$TARGET/usr/local/bin/runix-niri-session"
 install -m0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$TARGET/etc/pacman.d/hooks/95-runix-esp-sync.hook"
+install -Dm0644 "$ROOT_DIR/scripts/arch/49-runix-wheel-network.rules" "$TARGET/usr/share/polkit-1/rules.d/49-runix-wheel-network.rules"
 install -m0644 "$ROOT_DIR/scripts/arch/modules-dev.conf" "$TARGET/etc/modules-load.d/runix-dev.conf"
 printf 'uinput\n' > "$TARGET/etc/modules-load.d/runix-uinput.conf"
 

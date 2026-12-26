@@ -205,6 +205,7 @@ install -m 0644 "$ROOT_DIR/scripts/arch/docker.service" "$ROOTFS_DIR/etc/runix/s
 install -m 0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$ROOTFS_DIR/etc/runix/system/NetworkManager.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/bluetooth.service" "$ROOTFS_DIR/etc/runix/system/bluetooth.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/wpa_supplicant.service" "$ROOTFS_DIR/etc/runix/system/wpa_supplicant.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/49-runix-wheel-network.rules" "$ROOTFS_DIR/usr/share/polkit-1/rules.d/49-runix-wheel-network.rules"
 mkdir -p "$ROOTFS_DIR/etc/modules-load.d" "$ROOTFS_DIR/etc/sysctl.d"
 install -m 0644 "$ROOT_DIR/scripts/arch/modules-dev.conf" "$ROOTFS_DIR/etc/modules-load.d/runix-dev.conf"
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl-dev.conf" "$ROOTFS_DIR/etc/sysctl.d/99-runix-dev.conf"
@@ -251,6 +252,8 @@ DBUS_GID="$(awk -F: '$1 == "dbus" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>
 [ -n "$DBUS_GID" ] || DBUS_GID=81
 TTY_GID="$(awk -F: '$1 == "tty" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
 [ -n "$TTY_GID" ] || TTY_GID=5
+POLKIT_GID="$(awk -F: '$1 == "polkitd" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$POLKIT_GID" ] || POLKIT_GID=102
 fakeroot -- sh -c '
     chmod -R u+rX "$1"
     chown -R 0:0 "$1"
@@ -278,8 +281,12 @@ fakeroot -- sh -c '
         chown 0:0 "$1/usr/lib/ssh/ssh-keysign"
         chmod 4711 "$1/usr/lib/ssh/ssh-keysign"
     fi
+    if [ -d "$1/etc/polkit-1/rules.d" ]; then
+        chown 0:"$7" "$1/etc/polkit-1/rules.d"
+        chmod 0750 "$1/etc/polkit-1/rules.d"
+    fi
     mke2fs -q -t ext4 -F -L runix-arch -d "$1" "$2" "$3"
-' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE" "$JOURNAL_GID" "$DBUS_GID" "$TTY_GID"
+' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE" "$JOURNAL_GID" "$DBUS_GID" "$TTY_GID" "$POLKIT_GID"
 
 echo "== converting to qcow2"
 rm -f "$QCOW2_IMAGE"

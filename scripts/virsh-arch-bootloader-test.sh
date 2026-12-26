@@ -86,6 +86,8 @@ DBUS_GID="$(awk -F: '$1 == "dbus" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>
 [ -n "$DBUS_GID" ] || DBUS_GID=81
 TTY_GID="$(awk -F: '$1 == "tty" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
 [ -n "$TTY_GID" ] || TTY_GID=5
+POLKIT_GID="$(awk -F: '$1 == "polkitd" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$POLKIT_GID" ] || POLKIT_GID=102
 fakeroot -- sh -c '
     chmod -R u+rX "$1"
     chown -R 0:0 "$1"
@@ -108,8 +110,12 @@ fakeroot -- sh -c '
         chown 0:0 "$1/usr/lib/ssh/ssh-keysign"
         chmod 4711 "$1/usr/lib/ssh/ssh-keysign"
     fi
+    if [ -d "$1/etc/polkit-1/rules.d" ]; then
+        chown 0:"$8" "$1/etc/polkit-1/rules.d"
+        chmod 0750 "$1/etc/polkit-1/rules.d"
+    fi
     mke2fs -q -t ext4 -F -L runix-root -U "$4" -d "$1" "$2" "$3"
-' sh "$ROOTFS_DIR" "$root_raw" "$IMAGE_SIZE" "$ROOT_UUID" "$JOURNAL_GID" "$DBUS_GID" "$TTY_GID"
+' sh "$ROOTFS_DIR" "$root_raw" "$IMAGE_SIZE" "$ROOT_UUID" "$JOURNAL_GID" "$DBUS_GID" "$TTY_GID" "$POLKIT_GID"
 echo "root ext4 built: $(stat -c%s "$root_raw") bytes, UUID $ROOT_UUID"
 
 # GPT: ESP at sector 2048 (300 MiB), root at sector 616448 (5 GiB).
