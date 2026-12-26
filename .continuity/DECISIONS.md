@@ -337,3 +337,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Leaving CLI details only in man pages and `--help`, with no single CLI.md that defines subcommands/arguments.
 - Because: User asked to update all docs including CLI.md for sub arguments and argument definitions. There was no CLI.md in the repo before.
 - Verification: `./scripts/ci.sh` passes 166 Rust tests; `runix --help` displays the new ENVIRONMENT section; man pages and completions pass groff/bash/fish checks.
+
+## D-049: Use oo7 for the DMS Secret Service/keyring instead of gnome-keyring
+- Date: 2026-12-26
+- Chose: When implementing the DMS session helper (I-081), use `oo7` (Arch `extra/oo7 0.7.3-2`, provides `org.freedesktop.secrets`) for Secret Service instead of `gnome-keyring`.
+- Over: `gnome-keyring` / `gnome-keyring-daemon`.
+- Because: User explicitly asked to go with oo7 once the OS/session work is finalized. It is a smaller standalone Secret Service provider with no GNOME session dependency.
+- Verification: pending implementation; `pacman -Si oo7` in the Arch rootfs confirms version 0.7.3-2 and `Provides: org.freedesktop.secrets`. I-081 updated.
