@@ -351,3 +351,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Relying on `dbus-run-session -- niri` alone, which leaves pipewire/wireplumber, portals and Secret Service unstarted; and leaving the Niri WM test without coverage of those services.
 - Because: User asked whether the p6 files covered the session helper list in the screenshot; they did not. This implements that list while keeping the user's `spawn-at-startup "dms" "run"` line in niri config (not duplicated by the helper).
 - Verification: `COMPOSITOR=niri ./scripts/virsh-arch-wm-test.sh` PASSED after `WM_COMPOSITOR=niri ./scripts/build-arch-desktop.sh target/arch/runix-desktop-niri.qcow2`: serial log shows `NIRI_CAPTURE: wayland_display=wayland-1`, `process pipewire=yes`, `wireplumber=yes`, `oo7-daemon=yes`, `xdg-desktop-portal=yes`, `xdg-desktop-portal-gtk=yes`, `grim_rc=0`, `png_bytes=92719`. `scripts/ci.sh` passes.
+
+## D-051: Add Arch entries to Fedora GRUB via /etc/grub.d/41_arch
+- Date: 2026-12-26
+- Chose: Add `scripts/add-arch-to-fedora-grub.sh` which writes `/etc/grub.d/41_arch` with two entries (`runix on Arch Linux` with `init=/sbin/runix` and `Arch Linux (systemd)` without it), both searching the ESP by filesystem UUID (`A552-FE5E` on `nvme0n1p5`) and loading `/vmlinuz-linux` + `/initramfs-linux.img` with `root=UUID=d33783dc-4566-4c6d-9ce7-90e5e47a75e7`, then runs `grub2-mkconfig -o /boot/grub2/grub.cfg`. Supports `--print` for a dry run.
+- Over: Changing firmware boot order to boot the ARCHESP systemd-boot entry just to reach Arch.
+- Because: The p5 ESP already has both entries for systemd-boot, but Fedora's GRUB menu did not include them; the user wants to pick Arch from the Fedora GRUB menu without altering boot order.
+- Verification: `bash -n` and `scripts/add-arch-to-fedora-grub.sh --print` produce the expected entries with the actual p5/p6 UUIDs; script is added to `scripts/ci.sh` syntax checks. Actual write to `/etc/grub.d` requires the user's sudo password and has not been run from this agent session.
