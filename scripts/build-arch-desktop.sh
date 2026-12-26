@@ -87,7 +87,9 @@ if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
         xorg-server xorg-xinit xf86-video-vesa xf86-input-libinput \
         xfce4-session xfwm4 xfce4-panel xfce4-settings xfce4-terminal \
         xfdesktop thunar polkit polkit-gnome dbus kexec-tools dhcpcd docker \
-        bash-completion linux-firmware mtools
+        bash-completion linux-firmware mtools \
+        accountsservice oo7 pipewire pipewire-pulse wireplumber \
+        xdg-desktop-portal-gtk xdg-desktop-portal-gnome
 ' >"$WORK_DIR/pacman.log" 2>&1; then
     echo "error: pacman failed; log follows:" >&2
     tail -40 "$WORK_DIR/pacman.log" >&2
@@ -173,6 +175,7 @@ install -m 0755 "$ROOT_DIR/scripts/runix-wm-demo.sh" "$ROOTFS_DIR/usr/local/bin/
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$ROOTFS_DIR/usr/local/bin/runix-dbus-broker"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$ROOTFS_DIR/usr/local/bin/runix-network"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$ROOTFS_DIR/usr/local/bin/runix-sync-boot"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-session"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-capture.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-capture"
 mkdir -p "$ROOTFS_DIR/etc/pacman.d/hooks"
 install -m 0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$ROOTFS_DIR/etc/pacman.d/hooks/95-runix-esp-sync.hook"
@@ -185,6 +188,7 @@ install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$ROOTFS_D
 install -m 0644 "$ROOT_DIR/scripts/arch/niri-capture.service" "$ROOTFS_DIR/etc/runix/system/niri-capture.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/journald.service" "$ROOTFS_DIR/etc/runix/system/journald.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$ROOTFS_DIR/etc/runix/system/elogind.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/accounts-daemon.service" "$ROOTFS_DIR/etc/runix/system/accounts-daemon.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/polkit.service" "$ROOTFS_DIR/etc/runix/system/polkit.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/xorg.service" "$ROOTFS_DIR/etc/runix/system/xorg.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/xfce.service" "$ROOTFS_DIR/etc/runix/system/xfce.service"

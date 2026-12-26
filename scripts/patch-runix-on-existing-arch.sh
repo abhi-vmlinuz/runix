@@ -56,13 +56,14 @@ install -Dm0755 "$RUNIXCTL_BIN" "$TARGET/usr/bin/runixctl"
 
 echo "== updating runix units and helper scripts"
 for unit in journald dbus-broker modules-load sysctl udev udev-trigger elogind \
-    polkit control-socket-perms containerd docker network; do
+    accounts-daemon polkit control-socket-perms containerd docker network; do
     install -m0644 "$ROOT_DIR/scripts/arch/$unit.service" "$SYSTEM_DIR/$unit.service"
 done
 install -m0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
 install -m0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$TARGET/usr/local/bin/runix-dbus-broker"
 install -m0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$TARGET/usr/local/bin/runix-network"
 install -m0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$TARGET/usr/local/bin/runix-sync-boot"
+install -m0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$TARGET/usr/local/bin/runix-niri-session"
 install -m0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$TARGET/etc/pacman.d/hooks/95-runix-esp-sync.hook"
 install -m0644 "$ROOT_DIR/scripts/arch/modules-dev.conf" "$TARGET/etc/modules-load.d/runix-dev.conf"
 printf 'uinput\n' > "$TARGET/etc/modules-load.d/runix-uinput.conf"

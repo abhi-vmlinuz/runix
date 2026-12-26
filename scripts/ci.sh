@@ -28,6 +28,7 @@ for f in man/runix.8 man/runixctl.1 man/runix.service.5; do
 done
 bash -n completions/bash/runix completions/bash/runixctl
 bash -n scripts/install-runix-on-arch.sh scripts/patch-runix-on-existing-arch.sh scripts/virsh-arch-bootloader-test.sh scripts/write-arch-image-to-partitions.sh scripts/arch/runix-network.sh scripts/arch/runix-sync-boot.sh
+sh -n scripts/arch/runix-niri-session.sh
 if command -v fish >/dev/null 2>&1; then
     fish -n completions/fish/runix.fish completions/fish/runixctl.fish
 fi

@@ -1,0 +1,12 @@
+[Unit]
+Description=Accounts Service
+After=dbus-broker.service
+Requires=dbus-broker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=200ms
+Environment=GVFS_DISABLE_FUSE=1
+Environment=GIO_USE_VFS=local
+ExecStart=/usr/lib/accounts-daemon

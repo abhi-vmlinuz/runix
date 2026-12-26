@@ -106,6 +106,7 @@ install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$SYSTEM_DIR/sysctl.serv
 install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$SYSTEM_DIR/udev.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$SYSTEM_DIR/udev-trigger.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$SYSTEM_DIR/elogind.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/accounts-daemon.service" "$SYSTEM_DIR/accounts-daemon.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/polkit.service" "$SYSTEM_DIR/polkit.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$SYSTEM_DIR/control-socket-perms.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/containerd.service" "$SYSTEM_DIR/containerd.service"
@@ -116,6 +117,7 @@ install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$SYSTEM_DIR/network.se
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$(in_target /usr/local/bin/runix-dbus-broker)"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$(in_target /usr/local/bin/runix-network)"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$(in_target /usr/local/bin/runix-sync-boot)"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$(in_target /usr/local/bin/runix-niri-session)"
 mkdir -p "$(in_target /etc/modules-load.d)"
 printf 'uinput\n' > "$(in_target /etc/modules-load.d/runix-uinput.conf)"
 if [ -d "$(in_target /etc/pacman.d)" ]; then

@@ -253,6 +253,10 @@ if [ "$COMPOSITOR" = "sway" ]; then
 elif [ "$COMPOSITOR" = "niri" ]; then
     require "niri-capture.service: NIRI_CAPTURE: grim_rc=0"
     require "niri-capture.service: NIRI_CAPTURE: png_bytes="
+    require "niri-capture.service: NIRI_CAPTURE: process pipewire=yes"
+    require "niri-capture.service: NIRI_CAPTURE: process wireplumber=yes"
+    require "niri-capture.service: NIRI_CAPTURE: process oo7-daemon=yes"
+    require "niri-capture.service: NIRI_CAPTURE: process xdg-desktop-portal=yes"
 else
     # xfce: wait for the X server log and the XFCE session
     require "xorg.service: "

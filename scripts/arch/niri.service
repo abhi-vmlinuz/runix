@@ -1,5 +1,5 @@
 [Unit]
-Description=Niri Wayland compositor (runix demo, virgl)
+Description=Niri Wayland compositor with DMS session (runix, virgl)
 After=seatd.service dbus-broker.service user-runtime-dir.service drm-perms.service
 Requires=seatd.service user-runtime-dir.service
 
@@ -17,4 +17,4 @@ Environment=XDG_SESSION_TYPE=wayland
 Environment=LIBSEAT_BACKEND=seatd
 Environment=SEATD_SOCK=/run/seatd.sock
 Environment=NIRI_LOG=info
-ExecStart=/usr/sbin/niri -c /etc/niri/config.kdl
+ExecStart=/usr/local/bin/runix-niri-session /etc/niri/config.kdl
