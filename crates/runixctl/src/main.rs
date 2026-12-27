@@ -26,7 +26,7 @@ COMMANDS:
     stop <UNIT>        Stop a unit (ExecStop, SIGTERM, grace, then cgroup.kill)
     restart <UNIT>     Stop then start a unit
     reload <UNIT>      Run ExecReload= for a running unit (expands $MAINPID)
-    enable <UNIT>      Enable a unit (symlink in the enabled directory)
+    enable [--now] <UNIT> Enable a unit (symlink in enabled dir); --now also starts it
     disable <UNIT>     Disable a unit (remove the enabled symlink)
     cat <UNIT>         Print the resolved unit text (base + drop-ins)
     override <UNIT>    Copy the resolved unit into the native override directory
@@ -58,6 +58,8 @@ pub struct Cli {
     pub version: bool,
     /// Show empty dependency fields in `status <UNIT>`.
     pub all: bool,
+    /// Start the unit immediately after `enable`.
+    pub now: bool,
 }
 
 impl Cli {
@@ -69,6 +71,7 @@ impl Cli {
         let mut help = false;
         let mut version = false;
         let mut all = false;
+        let mut now = false;
         let mut positionals: Vec<String> = Vec::new();
         let mut it = args.into_iter().peekable();
         while let Some(arg) = it.next() {
@@ -84,6 +87,7 @@ impl Cli {
                                 help: true,
                                 version: false,
                                 all: false,
+                                now: false,
                             });
                         }
                         "--ready" => pairs.push("READY=1".to_string()),
@@ -112,12 +116,14 @@ impl Cli {
                     help: false,
                     version: false,
                     all: false,
+                    now: false,
                 });
             }
             match arg.as_str() {
                 "-h" | "--help" => help = true,
                 "-V" | "--version" => version = true,
                 "--all" => all = true,
+                "--now" => now = true,
                 "--socket" => {
                     let value = it.next().ok_or("--socket requires a path")?;
                     if value.is_empty() {
@@ -139,6 +145,7 @@ impl Cli {
                 help,
                 version,
                 all,
+                now,
             });
         }
         if positionals.is_empty() {
@@ -147,6 +154,9 @@ impl Cli {
         let command = positionals.remove(0).to_ascii_uppercase();
         if all && command != "STATUS" {
             return Err("--all is only valid with status".to_string());
+        }
+        if now && command != "ENABLE" {
+            return Err("--now is only valid with enable".to_string());
         }
         let request = match command.as_str() {
             "STATUS" => match positionals.len() {
@@ -175,6 +185,7 @@ impl Cli {
             help: false,
             version: false,
             all,
+            now,
         })
     }
 }
@@ -450,6 +461,31 @@ fn main() -> ExitCode {
             for line in lines {
                 println!("{line}");
             }
+            if cli.now
+                && let Request::Enable(unit) = request
+            {
+                let start_req = Request::Start(unit.clone());
+                return match send_request(&cli.socket, &start_req) {
+                    Ok(Response::Ok(start_lines)) => {
+                        for line in start_lines {
+                            if color {
+                                println!("{line}");
+                            } else {
+                                println!("{}", strip_ansi(&line));
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Ok(Response::Err(message)) => {
+                        eprintln!("runixctl: {message}");
+                        ExitCode::from(1)
+                    }
+                    Err(err) => {
+                        eprintln!("runixctl: {err}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             ExitCode::SUCCESS
         }
         Ok(Response::Err(message)) => {
@@ -498,6 +534,17 @@ mod tests {
 
         let cli = Cli::parse(args(&["enable", "demo.service"])).unwrap();
         assert_eq!(cli.request, Some(Request::Enable("demo.service".into())));
+        assert!(!cli.now);
+
+        let cli = Cli::parse(args(&["enable", "--now", "demo.service"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Enable("demo.service".into())));
+        assert!(cli.now);
+
+        let cli = Cli::parse(args(&["enable", "demo.service", "--now"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Enable("demo.service".into())));
+        assert!(cli.now);
+
+        assert!(Cli::parse(args(&["start", "--now", "demo.service"])).is_err());
 
         let cli = Cli::parse(args(&["disable", "demo.service"])).unwrap();
         assert_eq!(cli.request, Some(Request::Disable("demo.service".into())));

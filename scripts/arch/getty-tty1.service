@@ -3,7 +3,7 @@ Description=Getty on tty1 (interactive console login)
 # Start immediately: the login prompt must not wait for elogind, D-Bus,
 # networking or container daemons. These ordering edges only make those
 # units start after getty has been dispatched.
-Before=elogind.service polkit.service docker.service containerd.service sshd.service
+Before=elogind.service docker.service containerd.service sshd.service
 
 [Service]
 Type=simple

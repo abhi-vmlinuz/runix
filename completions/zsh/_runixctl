@@ -41,7 +41,10 @@ _runixctl() {
             ;;
         args)
             case $words[1] in
-                status|start|stop|restart|enable|disable|cat|override)
+                enable)
+                    _arguments '--now[Start the unit after enabling]' '1:unit:_runixctl_units'
+                    ;;
+                status|start|stop|restart|disable|cat|override)
                     _runixctl_units
                     ;;
             esac

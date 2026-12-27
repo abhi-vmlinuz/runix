@@ -209,8 +209,6 @@ install -m 0644 "$ROOT_DIR/scripts/arch/drm-perms.service" "$ROOTFS_DIR/etc/runi
 install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$ROOTFS_DIR/etc/runix/system/control-socket-perms.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/niri-capture.service" "$ROOTFS_DIR/etc/runix/system/niri-capture.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$ROOTFS_DIR/etc/runix/system/elogind.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/accounts-daemon.service" "$ROOTFS_DIR/etc/runix/system/accounts-daemon.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/polkit.service" "$ROOTFS_DIR/etc/runix/system/polkit.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/xorg.service" "$ROOTFS_DIR/etc/runix/system/xorg.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/xfce.service" "$ROOTFS_DIR/etc/runix/system/xfce.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/session-check.service" "$ROOTFS_DIR/etc/runix/system/session-check.service"
@@ -243,11 +241,11 @@ install -m 0644 "$ROOT_DIR/units/drm.service" "$ROOTFS_DIR/etc/runix/system/drm.
 
 # Enabled units: native runix units plus real Arch systemd units (sshd).
 if [ "$WM_COMPOSITOR" = "xfce" ]; then
-    for unit in user-runtime-dir.service dbus-broker.service elogind.service polkit.service control-socket-perms.service xorg.service xfce.service session-check.service; do
+    for unit in user-runtime-dir.service dbus-broker.service elogind.service control-socket-perms.service xorg.service xfce.service session-check.service; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 elif [ "$WM_COMPOSITOR" = "interactive" ]; then
-    for unit in user-runtime-dir.service dbus-broker.service elogind.service polkit.service control-socket-perms.service modules-load.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service containerd.service docker.service; do
+    for unit in user-runtime-dir.service dbus-broker.service elogind.service control-socket-perms.service modules-load.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service containerd.service docker.service; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 else

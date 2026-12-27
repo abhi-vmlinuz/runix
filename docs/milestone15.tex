@@ -1296,6 +1296,17 @@ browser-profile issue:
         \texttt{None} (avoiding stale exit codes from prior runs). Positional
         parsing in \texttt{render\_status\_unit} is logged as backlog item
         I-096.
+  \item \textbf{I-097 (\texttt{polkitd} D-Bus activation):}
+        Once \texttt{power-profiles-daemon.service} started immediately after
+        \texttt{dbus-broker.service} on \texttt{p6}, it requested
+        \texttt{org.freedesktop.PolicyKit1} before \texttt{elogind} finished.
+        Because our custom \texttt{scripts/arch/polkit.service} waited on
+        \texttt{After=elogind.service}, \texttt{dbus-daemon} spawned its own
+        \texttt{polkitd} (pid~349), causing supervised
+        \texttt{polkit.service} to exit~1 five times and hit
+        \texttt{start limit reached}. Matching \texttt{runit}/Void, the custom
+        \texttt{polkit.service} was deleted and dropped from enabled-at-boot so
+        \texttt{dbus-daemon} activates \texttt{polkitd} on demand.
 \end{itemize}
 
 \section{Remaining gaps}

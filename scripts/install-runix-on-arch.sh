@@ -10,7 +10,7 @@
 #   * installs man pages and bash/zsh/fish/nushell completions
 #   * installs native units into <target>/etc/runix/system/
 #   * recreates enabled symlinks in <target>/etc/runix/enabled/ for the core
-#     unit set (dbus-broker, elogind, polkit, udev, modules-load,
+#     unit set (dbus-broker, elogind, udev, modules-load,
 #     sysctl, seatd, network (dhcpcd), getty, sshd, docker/containerd, niri)
 #   * keeps <target>/sbin/init untouched and writes a separate bootloader entry
 #     for systemd-boot and GRUB using init=/sbin/runix
@@ -105,8 +105,6 @@ install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$SYSTEM_DIR/sysctl.serv
 install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$SYSTEM_DIR/udev.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$SYSTEM_DIR/udev-trigger.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$SYSTEM_DIR/elogind.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/accounts-daemon.service" "$SYSTEM_DIR/accounts-daemon.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/polkit.service" "$SYSTEM_DIR/polkit.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$SYSTEM_DIR/control-socket-perms.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/containerd.service" "$SYSTEM_DIR/containerd.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/docker.service" "$SYSTEM_DIR/docker.service"
@@ -221,7 +219,7 @@ enable_unit() {
     ln -sfn "/etc/runix/system/$unit" "$ENABLED_DIR/$unit"
 }
 
-CORE_UNITS="user-runtime-dir.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service getty-tty1.service"
+CORE_UNITS="user-runtime-dir.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service control-socket-perms.service getty-tty1.service"
 for unit in $CORE_UNITS; do
     enable_unit "$unit"
 done

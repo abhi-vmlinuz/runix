@@ -99,10 +99,19 @@ command(s) asynchronously with
 expanded to the running main PID (response is
 .B "reload requested").
 .TP
-.B enable " UNIT"
+.B enable " [--now] UNIT"
 Create an enabled-unit symlink in the enabled directory pointing at the
-resolved unit file, and load the unit into the running supervisor so it can
-be started immediately (without waiting for the next boot).
+resolved unit file, load the unit into the running supervisor, and recursively
+enable any concrete units listed in
+.B [Install] Also=.
+Instantiated
+.B @
+templates (for example
+.BR getty@tty2.service )
+are accepted; bare templates without an instance name are rejected.
+With
+.BR --now ,
+the unit is also started immediately after enabling.
 .TP
 .B disable " UNIT"
 Remove the enabled-unit symlink.
@@ -162,9 +171,7 @@ Show detailed status for one unit:
 .TP
 Enable and start sshd:
 .br
-.B runixctl enable sshd.service
-.br
-.B runixctl start sshd.service
+.B runixctl enable --now sshd.service
 .TP
 Inspect the resolved unit text:
 .br

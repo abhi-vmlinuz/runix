@@ -1,6 +1,6 @@
 [Unit]
 Description=Verify elogind org.freedesktop.login1 and polkit on the system bus
-After=elogind.service polkit.service dbus-broker.service
+After=elogind.service dbus-broker.service
 Requires=elogind.service dbus-broker.service
 
 [Service]

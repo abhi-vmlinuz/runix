@@ -209,11 +209,10 @@ require() {
     fi
 }
 require "runix: runix "
-require "loaded 17 unit(s)"
+require "loaded 16 unit(s)"
 require "cgroups active: /sys/fs/cgroup/runix"
 require "started dbus-broker.service (pid "
 require "started elogind.service (pid "
-require "started polkit.service (pid "
 require "started modules-load.service (pid "
 require "started sysctl.service (pid "
 require "started udev.service (pid "
