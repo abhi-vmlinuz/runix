@@ -3,12 +3,12 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-On branch `feat/status-polish` (PR #4 open; `D-056`/`D-057` committed as `d2edb44`, `D-058` committed next). Verified end to end: `./scripts/ci.sh` PASSED (**180 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); Tier 2 `virsh-test.sh` PASSED (**21/21**, `I-090` fixed); Arch `virsh-arch-interactive-test.sh` PASSED (**55 assertions**, 35 MiB `udev` initramfs with zero `systemd` hook, zero `journald.service`, POSIX `runix-modules-load`, `runixctl notify`, `/run/runix/runix.log`, `StateDirectory=`+`UMask=`, live `.socket` activation `RUNIX_SOCK_OK`, `runixctl reload` with `$MAINPID`, `boot sync ok`, Docker hello-world, D-Bus activation, pacman, sudo, uinput, completions, clean poweroff); Arch `virsh-arch-bootloader-test.sh` PASSED (**50 assertions** + UEFI `systemd-boot` login screenshot). Lifecycle fixes closed: `I-001` (`Type=forking`), `I-007` (`MAINPID=`), `I-090` (Tier 2/3 status format), `I-065` (persistent log sink), `I-091` (`ConditionPathExists=|!`). Existing `p6` keeps all packages/updates via `sudo scripts/patch-runix-on-existing-arch.sh /mnt`.
+On branch `feat/status-polish` (PR #4 open; `D-056`/`D-057` in `d2edb44`, `D-058` in `42f905b`, GRUB cleanup in `fd85353`, plus `D-059` uncommitted). Verified end to end: `./scripts/ci.sh` PASSED (**184 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); Tier 2 `virsh-test.sh` PASSED (**21/21**, `I-090` fixed); Arch `virsh-arch-interactive-test.sh` PASSED (**55 assertions**, 35 MiB `udev` initramfs, zero `journald.service`, `runix-modules-load`, `runixctl notify`, `/run/runix/runix.log`, `StateDirectory=`+`UMask=`, `.socket` activation `RUNIX_SOCK_OK`, `runixctl reload`, `boot sync ok`, Docker hello-world, D-Bus activation, pacman, sudo, uinput, completions, `ignored directive` logged at `info`, zero `systemd-vconsole-setup.service` errors, clean poweroff); Arch `virsh-arch-bootloader-test.sh` PASSED (**50 assertions** + UEFI `systemd-boot` login screenshot). Closed: `I-001`, `I-007`, `I-065`, `I-090`, `I-091`, `I-092` (distro-agnostic `Type=dbus` auto-ordering after D-Bus), `I-093` (`ignored directive` demoted to `info`), `I-094` (`90-vconsole.rules` masked, `consolefont` dropped). PR #4 review fixes applied (`NO_COLOR`, drop double `strip_ansi`, `fail_start` preserves `ExecStartPre` exit code). Existing `p6` keeps all packages/updates via `sudo scripts/patch-runix-on-existing-arch.sh /mnt/archroot`.
 
 ## Current task
 - Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.
 - In scope (files/dirs): `crates/runix-core/src/units/mod.rs`, `crates/runix/src/{children,event_loop,log,logs,main,supervisor}.rs`, `crates/runix-core/tests/real_units.rs`, `crates/runix/tests/{supervisor,control}.rs`, `crates/runixctl/src/main.rs`, `scripts/arch/*`, `scripts/{build-arch-desktop,install-runix-on-arch,write-arch-image-to-partitions,patch-runix-on-existing-arch,virsh-arch-bootloader-test,virsh-arch-interactive-test,ci}.sh`, `completions/*`, `man/*`, `docs/milestone15.tex`, `.continuity`.
-- Out of scope for this completed session: `.socket` unit activation (D-027), DMS doctor/session helper items (I-081), GRUB real boot (I-060), 50GB partition validation (I-061).
+- Out of scope for this completed session: `.timer` units (I-003), DMS doctor/session helper items (I-081), GRUB real boot (I-060), 50GB partition validation (I-061).
 - Status: complete; PR #3 merged into `main`.
 
 ## Last session
@@ -27,7 +27,7 @@ On branch `feat/status-polish` (PR #4 open; `D-056`/`D-057` committed as `d2edb4
 
 ## Next up
 1. Build a runix-native niri session startup helper for the DMS doctor gaps (I-081): start pipewire/wireplumber, `xdg-desktop-portal` + backend, `gnome-keyring-daemon`, `accounts-daemon`, optionally power-profiles-daemon; configure niri portals.conf; decide NetworkManager vs dhcpcd for DMS network page.
-2. Optional boot-time optimization: leaner initramfs on the target and/or `.socket` activation (D-027) for true on-demand Docker/containerd.
+2. Optional boot-time optimization: switch Docker/containerd/sshd (or D-Bus) to `.socket` activation on Arch if desired (`.socket` support landed in D-056).
 3. Keep stock systemd boot entry working; test GRUB path (I-060) and 50GB partition validation (I-061) when hardware changes are available.
 
 ## Open questions / blockers
@@ -39,7 +39,7 @@ On branch `feat/status-polish` (PR #4 open; `D-056`/`D-057` committed as `d2edb4
 - GRUB boot path not boot-tested (I-060).
 - 50GB bare-metal partition validation (I-061).
 - DMS doctor optional/gap items (I-081).
-- No persistent log sink / no `.socket` activation (I-065, I-003).
+- `.timer` units still deferred (I-003).
 
 ## Don't redo
 - Do not modify `/sbin/init` in the target; keep stock systemd bootable and add separate boot entries.

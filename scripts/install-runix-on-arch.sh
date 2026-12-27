@@ -123,6 +123,8 @@ printf 'uinput\n' > "$(in_target /etc/modules-load.d/runix-uinput.conf)"
 if [ -d "$(in_target /etc/pacman.d)" ]; then
     install -Dm0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$(in_target /etc/pacman.d/hooks/95-runix-esp-sync.hook)"
 fi
+mkdir -p "$(in_target /etc/udev/rules.d)"
+ln -sf /dev/null "$(in_target /etc/udev/rules.d/90-vconsole.rules)"
 
 # user-runtime-dir.service is generated with the detected session uid/gid.
 cat > "$SYSTEM_DIR/user-runtime-dir.service" <<EOF

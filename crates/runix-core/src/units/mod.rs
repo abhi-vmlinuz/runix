@@ -243,6 +243,8 @@ pub struct EnvironmentFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceSection {
     pub service_type: ServiceType,
+    /// True when the unit file specified `Type=dbus` (mapped to `Simple`).
+    pub is_dbus: bool,
     pub exec_start: Vec<ExecCommand>,
     pub exec_start_pre: Vec<ExecCommand>,
     pub exec_stop: Vec<ExecCommand>,
@@ -285,6 +287,7 @@ impl Default for ServiceSection {
     fn default() -> Self {
         Self {
             service_type: ServiceType::Simple,
+            is_dbus: false,
             exec_start: Vec::new(),
             exec_start_pre: Vec::new(),
             exec_stop: Vec::new(),
@@ -593,6 +596,7 @@ struct RawUnit {
     start_limit_burst: Option<usize>,
     start_limit_interval: Option<Duration>,
     service_type: ServiceType,
+    is_dbus: bool,
     raw_exec_start: Vec<(usize, String)>,
     raw_exec_start_pre: Vec<(usize, String)>,
     raw_exec_stop: Vec<(usize, String)>,
@@ -639,6 +643,7 @@ impl RawUnit {
             start_limit_burst: None,
             start_limit_interval: None,
             service_type: ServiceType::Simple,
+            is_dbus: false,
             raw_exec_start: Vec::new(),
             raw_exec_start_pre: Vec::new(),
             raw_exec_stop: Vec::new(),
@@ -738,6 +743,7 @@ impl RawUnit {
             "Type" => {
                 if value.is_empty() {
                     self.service_type = ServiceType::Simple;
+                    self.is_dbus = false;
                 } else {
                     let (kind, warning) = match value {
                         "simple" => (ServiceType::Simple, None),
@@ -768,6 +774,7 @@ impl RawUnit {
                         }
                     };
                     self.service_type = kind;
+                    self.is_dbus = value == "dbus";
                     if let Some(w) = warning {
                         self.warnings.push(w);
                     }
@@ -1122,6 +1129,7 @@ impl RawUnit {
             },
             service: ServiceSection {
                 service_type: self.service_type,
+                is_dbus: self.is_dbus,
                 exec_start,
                 exec_start_pre,
                 exec_stop,

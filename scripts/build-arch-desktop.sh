@@ -145,7 +145,7 @@ unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
 
 echo "== switching mkinitcpio from systemd hook to udev hook"
 if [ -f "$ROOTFS_DIR/etc/mkinitcpio.conf" ]; then
-    sed -i 's/^HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole block filesystems fsck)/HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck)/' "$ROOTFS_DIR/etc/mkinitcpio.conf"
+    sed -i 's/^HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole block filesystems fsck)/HOOKS=(base udev autodetect microcode modconf kms keyboard keymap block filesystems fsck)/' "$ROOTFS_DIR/etc/mkinitcpio.conf"
     # Note: autodetect stays in mkinitcpio.conf so target-side mkinitcpio -P
     # stays lean (~35 MiB instead of 195 MiB). When building in a chroot where
     # root isn't detectable, we still run mkinitcpio without erroring out.
@@ -226,6 +226,9 @@ install -m 0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$ROOTFS_DIR/etc
 install -m 0644 "$ROOT_DIR/scripts/arch/bluetooth.service" "$ROOTFS_DIR/etc/runix/system/bluetooth.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/wpa_supplicant.service" "$ROOTFS_DIR/etc/runix/system/wpa_supplicant.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/49-runix-wheel-network.rules" "$ROOTFS_DIR/usr/share/polkit-1/rules.d/49-runix-wheel-network.rules"
+mkdir -p "$ROOTFS_DIR/etc/udev/rules.d"
+# Mask systemd's vconsole udev rule so vtcon add events do not invoke systemctl.
+ln -sf /dev/null "$ROOTFS_DIR/etc/udev/rules.d/90-vconsole.rules"
 mkdir -p "$ROOTFS_DIR/etc/modules-load.d" "$ROOTFS_DIR/etc/sysctl.d"
 install -m 0644 "$ROOT_DIR/scripts/arch/modules-dev.conf" "$ROOTFS_DIR/etc/modules-load.d/runix-dev.conf"
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl-dev.conf" "$ROOTFS_DIR/etc/sysctl.d/99-runix-dev.conf"

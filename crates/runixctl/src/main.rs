@@ -7,6 +7,7 @@
 
 use runix_core::paths;
 use runix_core::protocol::{Request, Response};
+use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -393,6 +394,10 @@ pub fn render_status_unit(lines: &[String], all: bool, color: bool) -> Vec<Strin
     out
 }
 
+fn should_use_color(is_tty: bool, no_color: Option<&OsStr>) -> bool {
+    is_tty && no_color.is_none_or(|v| v.is_empty())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match Cli::parse(args) {
@@ -433,17 +438,17 @@ fn main() -> ExitCode {
     };
     match send_request(&cli.socket, request) {
         Ok(Response::Ok(lines)) => {
-            let color = std::io::stdout().is_terminal();
+            let color = should_use_color(
+                std::io::stdout().is_terminal(),
+                std::env::var_os("NO_COLOR").as_deref(),
+            );
             let lines = match request {
                 Request::StatusUnit(_) => render_status_unit(&lines, cli.all, color),
-                _ => lines,
+                _ if color => lines,
+                _ => lines.into_iter().map(|line| strip_ansi(&line)).collect(),
             };
             for line in lines {
-                if color {
-                    println!("{line}");
-                } else {
-                    println!("{}", strip_ansi(&line));
-                }
+                println!("{line}");
             }
             ExitCode::SUCCESS
         }
@@ -654,6 +659,15 @@ mod tests {
             let rendered = render_status_unit(&base(glyph, state), false, true);
             assert!(rendered[0].starts_with(expected), "{rendered:?}");
         }
+    }
+
+    #[test]
+    fn respects_no_color_and_tty() {
+        assert!(should_use_color(true, None));
+        assert!(should_use_color(true, Some(OsStr::new(""))));
+        assert!(!should_use_color(true, Some(OsStr::new("1"))));
+        assert!(!should_use_color(false, None));
+        assert!(!should_use_color(false, Some(OsStr::new(""))));
     }
 
     #[test]

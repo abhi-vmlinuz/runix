@@ -1242,14 +1242,69 @@ memory.
         helpers, offline package files and README, then unmounted p6.
 \end{itemize}
 
+\section{Real-hardware p6 log audit and PR \#4 review fixes}
+After booting the patched \texttt{p6} partition on real hardware, an audit of
+\texttt{/home/arch/latest.log}, tty1 photographs and
+\texttt{/home/arch/issues-screenshot/} surfaced three runix-side items and one
+browser-profile issue:
+\begin{itemize}[nosep]
+  \item \textbf{I-092 (\texttt{Type=dbus} ordering race):}
+        \texttt{power-profiles-daemon.service} was symlinked directly to the
+        upstream Arch unit (\texttt{Type=dbus},
+        \texttt{After=multi-user.target display-manager.target}). Because it
+        had no \texttt{After=dbus-broker.service}, it started alongside
+        \texttt{dbus-broker.service}, exited~1 before \texttt{READY=1}, and
+        auto-restarted 100\,ms later once the bus was ready. Instead of
+        patching the upstream unit, \texttt{runix-core} now records
+        \texttt{ServiceSection.is\_dbus} and \texttt{Supervisor} automatically
+        orders \texttt{Type=dbus} units \texttt{After=} the loaded system
+        D-Bus bus unit (\texttt{dbus.service}, \texttt{dbus-broker.service}, or
+        \texttt{dbus-daemon.service}) without introducing cycles against
+        explicit \texttt{Before=}/\texttt{After=}.
+  \item \textbf{I-093 (quiet \texttt{ignored directive} logging and tty1):}
+        The transient \texttt{power-profiles-daemon} failure overwrote the
+        \texttt{runix-arch login:} prompt on tty1 (same class as I-068), and
+        \texttt{runix.log\_level=warn} printed 30+ \texttt{ignored directive}
+        parser warnings on console. \texttt{Supervisor::log\_unit\_warnings}
+        now logs \texttt{ignored directive} lines at \texttt{info} so they
+        stay recorded in \texttt{/run/runix/runix.log} while keeping tty1
+        quiet at \texttt{runix.log\_level=warn}.
+  \item \textbf{I-094 (\texttt{vconsole} and D-Bus stub noise):}
+        Stock Arch \texttt{/usr/lib/udev/rules.d/90-vconsole.rules} invokes
+        \texttt{systemctl --no-block restart systemd-vconsole-setup.service}
+        for \texttt{vtcon0}/\texttt{vtcon1}, and \texttt{mkinitcpio} warned
+        that \texttt{consolefont} had no \texttt{FONT=} configured. The Arch
+        build, installer and patcher scripts now mask
+        \texttt{/etc/udev/rules.d/90-vconsole.rules} to \texttt{/dev/null},
+        and \texttt{build-arch-desktop.sh} drops the unused
+        \texttt{consolefont} hook. Non-fatal D-Bus activation attempts for
+        absent systemd daemons (\texttt{systemd1}, \texttt{hostname1},
+        \texttt{home1}, \texttt{resolve1}, \texttt{locale1}) are expected and
+        harmless.
+  \item \textbf{I-095 (\texttt{Brave-Origin} search, non-runix):}
+        The normal \texttt{Brave-Origin} profile stalled on
+        \texttt{google.com/search} while a private window and Firefox both
+        worked; no custom DNS, proxy or third-party extensions were present in
+        the profile config, pointing to stale site data/cache/service worker in
+        \texttt{\textasciitilde/.config/BraveSoftware/Brave-Origin/Default/}.
+  \item \textbf{PR \#4 review fixes:}
+        \texttt{runixctl} now honours \texttt{NO\_COLOR} via
+        \texttt{should\_use\_color} and avoids double \texttt{strip\_ansi} for
+        \texttt{StatusUnit}. \texttt{Supervisor::fail\_start} now accepts
+        \texttt{Option<ChildExit>} so \texttt{ExecStartPre} failures preserve
+        their exit code/signal while spawn errors and timeouts continue passing
+        \texttt{None} (avoiding stale exit codes from prior runs). Positional
+        parsing in \texttt{render\_status\_unit} is logged as backlog item
+        I-096.
+\end{itemize}
+
 \section{Remaining gaps}
 \begin{itemize}[nosep]
-  \item \texttt{.socket} activation is still not implemented (D-027), so
-        Docker/containerd/sshd are still auto-started in the background rather
-        than lazily on first use. They now start after getty has been
-        dispatched, run quietly, and do not block the login prompt. On-demand
-        startup via \texttt{runixctl start} already works if a deployment
-        disables them.
+  \item Minimal \texttt{.socket} activation is now implemented (D-056,
+        \texttt{crates/runix/src/sockets.rs}), though Docker/containerd/sshd
+        are still enabled directly in the Arch desktop image rather than
+        switched to socket-activated boot. \texttt{.timer} units remain
+        deferred (I-003).
   \item The exact real-hardware getty loop could not be reproduced in QEMU
         (QEMU's agetty stayed alive); the fix removes the non-canonical
         \texttt{/dev/null} stdin setup and matches systemd's

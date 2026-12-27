@@ -226,17 +226,16 @@ impl Supervisor {
 
     /// Build the supervisor configured for `mode` (PID 1 or subreaper).
     pub fn new_with_mode(
-        units: Vec<Unit>,
+        mut units: Vec<Unit>,
         cgroups: Option<CgroupManager>,
         loader: UnitLoader,
         enabled_dir: PathBuf,
         mode: RunMode,
     ) -> Result<Self, String> {
         for unit in &units {
-            for warning in &unit.warnings {
-                log::warn(format_args!("{}: {warning}", unit.name));
-            }
+            log_unit_warnings(&unit.name, &unit.warnings);
         }
+        apply_implicit_dbus_ordering(&mut units);
         let graph = UnitGraph::from_units(units.clone());
         let order = match graph.start_order() {
             Ok(order) => order,
@@ -319,11 +318,10 @@ impl Supervisor {
     /// and register it in the services map.
     fn add_loaded_unit(&mut self, unit: Unit) -> Result<(), String> {
         let name = unit.name.clone();
-        for warning in &unit.warnings {
-            log::warn(format_args!("{}: {warning}", unit.name));
-        }
+        log_unit_warnings(&unit.name, &unit.warnings);
         let mut units: Vec<Unit> = self.services.values().map(|s| s.unit.clone()).collect();
         units.push(unit);
+        apply_implicit_dbus_ordering(&mut units);
         let graph = UnitGraph::from_units(units);
         let order = match graph.start_order() {
             Ok(order) => order,
@@ -1211,7 +1209,7 @@ impl Supervisor {
                 let ignore_failure = unit.service.exec_start_pre[index].flags.ignore_failure;
                 if !successful && !ignore_failure {
                     log::error(format_args!("{name}: ExecStartPre failed"));
-                    self.fail_start(&name, rt, now);
+                    self.fail_start(&name, rt, now, exit);
                     return;
                 }
                 if successful {
@@ -1250,7 +1248,7 @@ impl Supervisor {
                         }
                         Err(err) => {
                             log::error(format_args!("{name}: ExecStartPre failed to spawn: {err}"));
-                            self.fail_start(&name, rt, now);
+                            self.fail_start(&name, rt, now, None);
                         }
                     }
                 } else {
@@ -1595,7 +1593,7 @@ impl Supervisor {
                 }
                 Err(err) => {
                     log::error(format_args!("{name}: cannot bind socket: {err}"));
-                    fail_start(service, &cgroups, name, now);
+                    fail_start(service, &cgroups, name, now, None);
                 }
             }
             return;
@@ -1633,7 +1631,7 @@ impl Supervisor {
                 Err(err) => {
                     log::error(format_args!("{name}: cannot prepare cgroup: {err}"));
                     service.start_limiter.record(now);
-                    fail_start(service, &cgroups, name, now);
+                    fail_start(service, &cgroups, name, now, None);
                     return;
                 }
             },
@@ -1650,7 +1648,7 @@ impl Supervisor {
             Err(err) => {
                 log::error(format_args!("{name}: {err}"));
                 service.start_limiter.record(now);
-                fail_start(service, &cgroups, name, now);
+                fail_start(service, &cgroups, name, now, None);
                 return;
             }
         };
@@ -1676,7 +1674,7 @@ impl Supervisor {
         if let Err(err) = prepare_unit_directories(&unit, &dir_roots, &identity, &mut service.env) {
             log::error(format_args!("{name}: {err}"));
             service.start_limiter.record(now);
-            fail_start(service, &cgroups, name, now);
+            fail_start(service, &cgroups, name, now, None);
             return;
         }
 
@@ -1692,7 +1690,7 @@ impl Supervisor {
                 Err(err) => {
                     log::error(format_args!("{name}: cannot create NOTIFY_SOCKET: {err}"));
                     service.start_limiter.record(now);
-                    fail_start(service, &cgroups, name, now);
+                    fail_start(service, &cgroups, name, now, None);
                     return;
                 }
             }
@@ -1721,7 +1719,7 @@ impl Supervisor {
                 Err(err) => {
                     log::error(format_args!("{name}: ExecStartPre failed to spawn: {err}"));
                     let _ = rt.notify.unregister(&rt.epoll, name);
-                    fail_start(service, &cgroups, name, now);
+                    fail_start(service, &cgroups, name, now, None);
                 }
             }
         } else {
@@ -1735,7 +1733,7 @@ impl Supervisor {
         if unit.service.exec_start.is_empty() {
             log::error(format_args!("{name}: no ExecStart= defined"));
             let _ = rt.notify.unregister(&rt.epoll, name);
-            self.fail_start(name, rt, now);
+            self.fail_start(name, rt, now, None);
             return;
         }
         if unit.service.exec_start.len() > 1 && unit.service.service_type != ServiceType::Oneshot {
@@ -1816,12 +1814,12 @@ impl Supervisor {
             Err(err) => {
                 log::error(format_args!("{name}: failed to spawn ExecStart: {err}"));
                 let _ = rt.notify.unregister(&rt.epoll, name);
-                self.fail_start(name, rt, now);
+                self.fail_start(name, rt, now, None);
             }
         }
     }
 
-    fn fail_start(&mut self, name: &str, rt: &mut Runtime, now: Instant) {
+    fn fail_start(&mut self, name: &str, rt: &mut Runtime, now: Instant, exit: Option<ChildExit>) {
         let cgroups = self.cgroups.clone();
         let _ = rt.notify.unregister(&rt.epoll, name);
         rt.sockets.rearm_for_service(&rt.epoll, name);
@@ -1835,7 +1833,7 @@ impl Supervisor {
         service.start_deadline = None;
         service.stop_phase = None;
         service.stop_exec_pid = None;
-        service.last_exit = None;
+        service.last_exit = exit;
         service.last_exit_at = Some(now);
         handle_service_exit(service, now, false);
     }
@@ -2384,14 +2382,67 @@ fn handle_service_exit(service: &mut Service, now: Instant, successful: bool) {
     }
 }
 
+/// Log unit parse warnings. Unknown/ignored directives are sent at `info` so
+/// they stay in `/run/runix/runix.log` without flooding `tty1` at
+/// `runix.log_level=warn`; semantic mapping warnings remain at `warn`.
+fn log_unit_warnings(name: &str, warnings: &[String]) {
+    for warning in warnings {
+        if warning.starts_with("ignored directive") {
+            log::info(format_args!("{name}: {warning}"));
+        } else {
+            log::warn(format_args!("{name}: {warning}"));
+        }
+    }
+}
+
+/// Automatically order `Type=dbus` units after the loaded system D-Bus bus
+/// unit (distro-agnostic: checks `dbus.service`, `dbus-broker.service`, then
+/// `dbus-daemon.service`) so upstream units do not race the bus at boot.
+fn apply_implicit_dbus_ordering(units: &mut [Unit]) {
+    const BUS_CANDIDATES: &[&str] = &["dbus.service", "dbus-broker.service", "dbus-daemon.service"];
+    let Some(bus_name) = BUS_CANDIDATES
+        .iter()
+        .find(|cand| units.iter().any(|u| u.name == **cand))
+        .map(|s| (*s).to_string())
+    else {
+        return;
+    };
+    let bus_after: Vec<String> = units
+        .iter()
+        .find(|u| u.name == bus_name)
+        .map(|u| u.unit.after.clone())
+        .unwrap_or_default();
+    for unit in units.iter_mut() {
+        if unit.name == bus_name || unit.is_socket() || !unit.service.is_dbus {
+            continue;
+        }
+        if unit.unit.before.contains(&bus_name) || bus_after.contains(&unit.name) {
+            continue;
+        }
+        if !unit.unit.after.contains(&bus_name) {
+            unit.unit.after.push(bus_name.clone());
+            log::info(format_args!(
+                "{}: ordering after D-Bus bus {bus_name} (Type=dbus)",
+                unit.name
+            ));
+        }
+    }
+}
+
 /// Handle a failed spawn: drop the cgroup and apply exit logic.
-fn fail_start(service: &mut Service, cgroups: &Option<CgroupManager>, name: &str, now: Instant) {
+fn fail_start(
+    service: &mut Service,
+    cgroups: &Option<CgroupManager>,
+    name: &str,
+    now: Instant,
+    exit: Option<ChildExit>,
+) {
     if let Some(cg) = cgroups {
         let _ = cg.remove_unit(name);
     }
     service.cgroup_dir = None;
     service.start_deadline = None;
-    service.last_exit = None;
+    service.last_exit = exit;
     service.last_exit_at = Some(now);
     handle_service_exit(service, now, false);
 }
@@ -3025,5 +3076,111 @@ mod tests {
         );
         assert_eq!(sup.services["svc.service"].pid, Some(self_pid));
         assert_eq!(sup.services["svc.service"].state, ServiceState::Running);
+    }
+
+    #[test]
+    fn type_dbus_orders_after_dbus_bus_unit() {
+        let dbus = parse_unit(
+            "dbus-broker.service",
+            "[Unit]\nDescription=bus\n[Service]\nType=notify\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        let ppd = parse_unit(
+            "power-profiles-daemon.service",
+            "[Unit]\nDescription=ppd\n[Service]\nType=dbus\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        let plain = parse_unit(
+            "plain.service",
+            "[Unit]\nDescription=plain\n[Service]\nType=simple\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        assert!(ppd.service.is_dbus);
+        assert!(!plain.service.is_dbus);
+        let sup = Supervisor::new(
+            vec![ppd, dbus, plain],
+            None,
+            loader(),
+            PathBuf::from("/nonexistent/runix-enabled"),
+        )
+        .unwrap();
+        assert!(
+            sup.predecessors["power-profiles-daemon.service"]
+                .contains(&"dbus-broker.service".to_string())
+        );
+        let bus_pos = sup
+            .order
+            .iter()
+            .position(|u| u == "dbus-broker.service")
+            .unwrap();
+        let ppd_pos = sup
+            .order
+            .iter()
+            .position(|u| u == "power-profiles-daemon.service")
+            .unwrap();
+        assert!(bus_pos < ppd_pos, "order: {:?}", sup.order);
+        assert!(!sup.predecessors.contains_key("plain.service"));
+    }
+
+    #[test]
+    fn type_dbus_does_not_create_cycle_with_explicit_before() {
+        let dbus = parse_unit(
+            "dbus.service",
+            "[Unit]\nDescription=bus\n[Service]\nType=simple\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        let early = parse_unit(
+            "early.service",
+            "[Unit]\nBefore=dbus.service\n[Service]\nType=dbus\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        let sup = Supervisor::new(
+            vec![dbus, early],
+            None,
+            loader(),
+            PathBuf::from("/nonexistent/runix-enabled"),
+        )
+        .unwrap();
+        assert!(
+            !sup.predecessors
+                .get("early.service")
+                .is_some_and(|p| p.contains(&"dbus.service".to_string()))
+        );
+    }
+
+    #[test]
+    fn exec_start_pre_failure_preserves_exit_code() {
+        let svc = parse_unit(
+            "pre.service",
+            "[Service]\nExecStartPre=/bin/false\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        let mut sup = Supervisor::new(
+            vec![svc],
+            None,
+            loader(),
+            PathBuf::from("/nonexistent/runix-enabled"),
+        )
+        .unwrap();
+        let mut rt = Runtime {
+            children: ChildTable::new(),
+            logs: LogRegistry::new(),
+            epoll: rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC)
+                .unwrap(),
+            notify: NotifyRegistry::new(RunMode::Subreaper),
+            sockets: SocketRegistry::new(),
+            stop_grace: Duration::from_secs(1),
+        };
+        {
+            let service = sup.services.get_mut("pre.service").unwrap();
+            service.state = ServiceState::Starting;
+            service.pre_pid = Some(4242);
+            service.pre_index = 0;
+        }
+        sup.on_child_exit(4242, Some(ChildExit::Exited(23)), Instant::now(), &mut rt);
+        let service = &sup.services["pre.service"];
+        assert_eq!(service.state, ServiceState::Failed);
+        assert_eq!(service.last_exit, Some(ChildExit::Exited(23)));
+        assert!(service.last_exit_at.is_some());
     }
 }
