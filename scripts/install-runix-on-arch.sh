@@ -10,7 +10,7 @@
 #   * installs man pages and bash/zsh/fish/nushell completions
 #   * installs native units into <target>/etc/runix/system/
 #   * recreates enabled symlinks in <target>/etc/runix/enabled/ for the core
-#     unit set (journald, dbus-broker, elogind, polkit, udev, modules-load,
+#     unit set (dbus-broker, elogind, polkit, udev, modules-load,
 #     sysctl, seatd, network (dhcpcd), getty, sshd, docker/containerd, niri)
 #   * keeps <target>/sbin/init untouched and writes a separate bootloader entry
 #     for systemd-boot and GRUB using init=/sbin/runix
@@ -99,13 +99,13 @@ echo "== installing man pages and shell completions"
 "$ROOT_DIR/scripts/install-docs.sh" "$TARGET"
 
 echo "== installing native units into $SYSTEM_DIR"
-install -m 0644 "$ROOT_DIR/scripts/arch/journald.service" "$SYSTEM_DIR/journald.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/dbus-broker.service" "$SYSTEM_DIR/dbus-broker.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/modules-load.service" "$SYSTEM_DIR/modules-load.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$SYSTEM_DIR/sysctl.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$SYSTEM_DIR/udev.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$SYSTEM_DIR/udev-trigger.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$SYSTEM_DIR/elogind.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/accounts-daemon.service" "$SYSTEM_DIR/accounts-daemon.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/polkit.service" "$SYSTEM_DIR/polkit.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$SYSTEM_DIR/control-socket-perms.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/containerd.service" "$SYSTEM_DIR/containerd.service"
@@ -114,13 +114,17 @@ install -m 0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$SYSTEM_DIR/getty-tty1.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$SYSTEM_DIR/network.service"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$(in_target /usr/local/bin/runix-dbus-broker)"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-modules-load.sh" "$(in_target /usr/local/bin/runix-modules-load)"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$(in_target /usr/local/bin/runix-network)"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$(in_target /usr/local/bin/runix-sync-boot)"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$(in_target /usr/local/bin/runix-niri-session)"
 mkdir -p "$(in_target /etc/modules-load.d)"
 printf 'uinput\n' > "$(in_target /etc/modules-load.d/runix-uinput.conf)"
 if [ -d "$(in_target /etc/pacman.d)" ]; then
     install -Dm0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$(in_target /etc/pacman.d/hooks/95-runix-esp-sync.hook)"
 fi
+mkdir -p "$(in_target /etc/udev/rules.d)"
+ln -sf /dev/null "$(in_target /etc/udev/rules.d/90-vconsole.rules)"
 
 # user-runtime-dir.service is generated with the detected session uid/gid.
 cat > "$SYSTEM_DIR/user-runtime-dir.service" <<EOF
@@ -155,17 +159,10 @@ RestartSec=500ms
 ExecStart=/usr/lib/iwd/iwd
 EOF
 
-cat > "$SYSTEM_DIR/NetworkManager.service" <<'EOF'
-[Unit]
-Description=Network Manager
-After=dbus-broker.service
-
-[Service]
-Type=simple
-Restart=always
-RestartSec=500ms
-ExecStart=/usr/bin/NetworkManager --no-daemon
-EOF
+install -m 0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$SYSTEM_DIR/NetworkManager.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/bluetooth.service" "$SYSTEM_DIR/bluetooth.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/wpa_supplicant.service" "$SYSTEM_DIR/wpa_supplicant.service"
+install -Dm0644 "$ROOT_DIR/scripts/arch/49-runix-wheel-network.rules" "$(in_target /usr/share/polkit-1/rules.d/49-runix-wheel-network.rules)"
 
 cat > "$SYSTEM_DIR/niri.service" <<EOF
 [Unit]
@@ -214,7 +211,7 @@ EOF
 
 echo "== configuring enabled units in $ENABLED_DIR"
 # Remove only runix-managed entries, then recreate the selected set.
-MANAGED_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service network.service iwd.service NetworkManager.service containerd.service docker.service niri.service sway.service getty-tty1.service sshdgenkeys.service sshd.service"
+MANAGED_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service network.service iwd.service NetworkManager.service wpa_supplicant.service bluetooth.service containerd.service docker.service niri.service sway.service getty-tty1.service sshdgenkeys.service sshd.service"
 for unit in $MANAGED_UNITS; do
     rm -f "$ENABLED_DIR/$unit"
 done
@@ -224,7 +221,7 @@ enable_unit() {
     ln -sfn "/etc/runix/system/$unit" "$ENABLED_DIR/$unit"
 }
 
-CORE_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service getty-tty1.service"
+CORE_UNITS="user-runtime-dir.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service getty-tty1.service"
 for unit in $CORE_UNITS; do
     enable_unit "$unit"
 done

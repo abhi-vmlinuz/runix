@@ -87,7 +87,10 @@ if ! unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
         xorg-server xorg-xinit xf86-video-vesa xf86-input-libinput \
         xfce4-session xfwm4 xfce4-panel xfce4-settings xfce4-terminal \
         xfdesktop thunar polkit polkit-gnome dbus kexec-tools dhcpcd docker \
-        bash-completion linux-firmware mtools
+        bash-completion linux-firmware mtools \
+        accountsservice oo7 pipewire pipewire-pulse wireplumber \
+        xdg-desktop-portal-gtk xdg-desktop-portal-gnome \
+        networkmanager bluez bluez-utils
 ' >"$WORK_DIR/pacman.log" 2>&1; then
     echo "error: pacman failed; log follows:" >&2
     tail -40 "$WORK_DIR/pacman.log" >&2
@@ -140,6 +143,26 @@ unshare -r chroot "$ROOTFS_DIR" /bin/sh -c '
     printf "root:%s\narch:%s\n" "$TEST_PASSWORD" "$TEST_PASSWORD" | chpasswd
 '
 
+echo "== switching mkinitcpio from systemd hook to udev hook"
+if [ -f "$ROOTFS_DIR/etc/mkinitcpio.conf" ]; then
+    sed -i 's/^HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole block filesystems fsck)/HOOKS=(base udev autodetect microcode modconf kms keyboard keymap block filesystems fsck)/' "$ROOTFS_DIR/etc/mkinitcpio.conf"
+    # Note: autodetect stays in mkinitcpio.conf so target-side mkinitcpio -P
+    # stays lean (~35 MiB instead of 195 MiB). When building in a chroot where
+    # root isn't detectable, we still run mkinitcpio without erroring out.
+    unshare -rmpf sh -c '
+        R="$1"
+        mount -t proc proc "$R/proc"
+        mount --rbind /sys "$R/sys"
+        mount --rbind /dev "$R/dev"
+        chroot "$R" /bin/sh -c "
+            export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            kver=\$(ls /usr/lib/modules | grep -v fc45 | head -n1)
+            [ -n \"\$kver\" ] && mkinitcpio -k \"\$kver\" -g /boot/initramfs-linux.img -c /etc/mkinitcpio.conf || true
+        "
+    ' _ "$ROOTFS_DIR"
+    chmod 0644 "$ROOTFS_DIR/boot/initramfs-linux.img" 2>/dev/null || true
+fi
+
 echo "== copying DRM modules for the host kernel and running depmod"
 KVER="$(uname -r)"
 MOD_DST="$ROOTFS_DIR/lib/modules/$KVER"
@@ -171,8 +194,10 @@ install -m 0755 "$RUNIXCTL_BIN" "$ROOTFS_DIR/usr/bin/runixctl"
 "$ROOT_DIR/scripts/install-docs.sh" "$ROOTFS_DIR"
 install -m 0755 "$ROOT_DIR/scripts/runix-wm-demo.sh" "$ROOTFS_DIR/usr/local/bin/runix-wm-demo"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$ROOTFS_DIR/usr/local/bin/runix-dbus-broker"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-modules-load.sh" "$ROOTFS_DIR/usr/local/bin/runix-modules-load"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$ROOTFS_DIR/usr/local/bin/runix-network"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$ROOTFS_DIR/usr/local/bin/runix-sync-boot"
+install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-session"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-capture.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-capture"
 mkdir -p "$ROOTFS_DIR/etc/pacman.d/hooks"
 install -m 0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$ROOTFS_DIR/etc/pacman.d/hooks/95-runix-esp-sync.hook"
@@ -183,8 +208,8 @@ install -m 0644 "$ROOT_DIR/scripts/arch/dbus-broker.service" "$ROOTFS_DIR/etc/ru
 install -m 0644 "$ROOT_DIR/scripts/arch/drm-perms.service" "$ROOTFS_DIR/etc/runix/system/drm-perms.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$ROOTFS_DIR/etc/runix/system/control-socket-perms.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/niri-capture.service" "$ROOTFS_DIR/etc/runix/system/niri-capture.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/journald.service" "$ROOTFS_DIR/etc/runix/system/journald.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$ROOTFS_DIR/etc/runix/system/elogind.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/accounts-daemon.service" "$ROOTFS_DIR/etc/runix/system/accounts-daemon.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/polkit.service" "$ROOTFS_DIR/etc/runix/system/polkit.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/xorg.service" "$ROOTFS_DIR/etc/runix/system/xorg.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/xfce.service" "$ROOTFS_DIR/etc/runix/system/xfce.service"
@@ -197,6 +222,13 @@ install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$ROOTFS_DIR/etc/runix/sys
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$ROOTFS_DIR/etc/runix/system/udev-trigger.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/containerd.service" "$ROOTFS_DIR/etc/runix/system/containerd.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/docker.service" "$ROOTFS_DIR/etc/runix/system/docker.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$ROOTFS_DIR/etc/runix/system/NetworkManager.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/bluetooth.service" "$ROOTFS_DIR/etc/runix/system/bluetooth.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/wpa_supplicant.service" "$ROOTFS_DIR/etc/runix/system/wpa_supplicant.service"
+install -m 0644 "$ROOT_DIR/scripts/arch/49-runix-wheel-network.rules" "$ROOTFS_DIR/usr/share/polkit-1/rules.d/49-runix-wheel-network.rules"
+mkdir -p "$ROOTFS_DIR/etc/udev/rules.d"
+# Mask systemd's vconsole udev rule so vtcon add events do not invoke systemctl.
+ln -sf /dev/null "$ROOTFS_DIR/etc/udev/rules.d/90-vconsole.rules"
 mkdir -p "$ROOTFS_DIR/etc/modules-load.d" "$ROOTFS_DIR/etc/sysctl.d"
 install -m 0644 "$ROOT_DIR/scripts/arch/modules-dev.conf" "$ROOTFS_DIR/etc/modules-load.d/runix-dev.conf"
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl-dev.conf" "$ROOTFS_DIR/etc/sysctl.d/99-runix-dev.conf"
@@ -211,15 +243,15 @@ install -m 0644 "$ROOT_DIR/units/drm.service" "$ROOTFS_DIR/etc/runix/system/drm.
 
 # Enabled units: native runix units plus real Arch systemd units (sshd).
 if [ "$WM_COMPOSITOR" = "xfce" ]; then
-    for unit in user-runtime-dir.service journald.service dbus-broker.service elogind.service polkit.service control-socket-perms.service xorg.service xfce.service session-check.service; do
+    for unit in user-runtime-dir.service dbus-broker.service elogind.service polkit.service control-socket-perms.service xorg.service xfce.service session-check.service; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 elif [ "$WM_COMPOSITOR" = "interactive" ]; then
-    for unit in user-runtime-dir.service journald.service dbus-broker.service elogind.service polkit.service control-socket-perms.service modules-load.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service containerd.service docker.service; do
+    for unit in user-runtime-dir.service dbus-broker.service elogind.service polkit.service control-socket-perms.service modules-load.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service containerd.service docker.service; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 else
-    for unit in user-runtime-dir.service journald.service dbus-broker.service seatd.service drm.service drm-perms.service control-socket-perms.service "${WM_COMPOSITOR}.service"; do
+    for unit in user-runtime-dir.service dbus-broker.service seatd.service drm.service drm-perms.service control-socket-perms.service "${WM_COMPOSITOR}.service"; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
     if [ "$WM_COMPOSITOR" = "niri" ]; then
@@ -239,6 +271,12 @@ echo "== creating ext4 image ($IMAGE_SIZE)"
 rm -f "$RAW_IMAGE"
 JOURNAL_GID="$(awk -F: '$1 == "systemd-journal" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
 [ -n "$JOURNAL_GID" ] || JOURNAL_GID=981
+DBUS_GID="$(awk -F: '$1 == "dbus" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$DBUS_GID" ] || DBUS_GID=81
+TTY_GID="$(awk -F: '$1 == "tty" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$TTY_GID" ] || TTY_GID=5
+POLKIT_GID="$(awk -F: '$1 == "polkitd" { print $3; exit }' "$ROOTFS_DIR/etc/group" 2>/dev/null || true)"
+[ -n "$POLKIT_GID" ] || POLKIT_GID=102
 fakeroot -- sh -c '
     chmod -R u+rX "$1"
     chown -R 0:0 "$1"
@@ -250,8 +288,28 @@ fakeroot -- sh -c '
         chown 0:"$4" "$1/var/log/journal"
         chmod 2755 "$1/var/log/journal"
     fi
+    # D-Bus launch helper must be setuid root, group dbus, mode ---s--x---
+    # so dbus-daemon (running as user dbus) can activate system services.
+    if [ -e "$1/usr/lib/dbus-daemon-launch-helper" ]; then
+        chown 0:"$5" "$1/usr/lib/dbus-daemon-launch-helper"
+        chmod 4110 "$1/usr/lib/dbus-daemon-launch-helper"
+    fi
+    for f in "$1/usr/bin/wall" "$1/usr/bin/write"; do
+        if [ -e "$f" ]; then
+            chown 0:"$6" "$f"
+            chmod 2755 "$f"
+        fi
+    done
+    if [ -e "$1/usr/lib/ssh/ssh-keysign" ]; then
+        chown 0:0 "$1/usr/lib/ssh/ssh-keysign"
+        chmod 4711 "$1/usr/lib/ssh/ssh-keysign"
+    fi
+    if [ -d "$1/etc/polkit-1/rules.d" ]; then
+        chown 0:"$7" "$1/etc/polkit-1/rules.d"
+        chmod 0750 "$1/etc/polkit-1/rules.d"
+    fi
     mke2fs -q -t ext4 -F -L runix-arch -d "$1" "$2" "$3"
-' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE" "$JOURNAL_GID"
+' sh "$ROOTFS_DIR" "$RAW_IMAGE" "$IMAGE_SIZE" "$JOURNAL_GID" "$DBUS_GID" "$TTY_GID" "$POLKIT_GID"
 
 echo "== converting to qcow2"
 rm -f "$QCOW2_IMAGE"

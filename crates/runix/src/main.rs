@@ -15,6 +15,7 @@ mod mounts;
 mod notify;
 mod panic_guard;
 mod signals;
+mod sockets;
 mod supervisor;
 mod users;
 
@@ -65,8 +66,11 @@ fn main() -> ExitCode {
                     return exit_or_park_in_pid1(mode, 1);
                 }
             }
+            // /run is now mounted (tmpfs); open the persistent log sink.
+            log::init_file(mode);
         }
         RunMode::Subreaper => {
+            log::init_file(mode);
             // prctl(PR_SET_CHILD_SUBREAPER, 1): nonzero marks this process as
             // the reaper for orphaned descendants. Note that passing 0 would
             // *clear* the flag, so the arg must be 1.

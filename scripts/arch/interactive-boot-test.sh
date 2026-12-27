@@ -156,6 +156,18 @@ else
     status=1
 fi
 
+# System bus activation must work without systemd: dbus-daemon should activate
+# accounts-daemon from /usr/share/dbus-1/system-services via the launch helper.
+if busctl --system introspect org.freedesktop.Accounts /org/freedesktop/Accounts >/tmp/accounts-busctl.log 2>&1 \
+    && pgrep -x dbus-daemon >/dev/null 2>&1 \
+    && pgrep -x accounts-daemon >/dev/null 2>&1; then
+    echo "INTERACTIVE_TEST: dbus activation ok"
+else
+    echo "INTERACTIVE_TEST: dbus activation FAILED"
+    cat /tmp/accounts-busctl.log 2>/dev/null | sed 's/^/INTERACTIVE_TEST: busctl: /'
+    status=1
+fi
+
 # Setuid binaries from the Arch cloud image must keep their setuid bits
 # (sudo/su/passwd/mount/...), otherwise sudo fails with "must be owned by uid
 # 0 and have the setuid bit set".
@@ -194,7 +206,7 @@ if /bin/runixctl start console-probe > /tmp/probe-start.log 2>&1; then
     i=0
     while [ "$i" -lt 50 ]; do
         if /bin/runixctl status console-probe > /tmp/probe-status.log 2>&1 \
-            && grep -q '^  State:       running$' /tmp/probe-status.log; then
+            && grep -q '^running (PID ' /tmp/probe-status.log; then
             probe_ok=1
             break
         fi
@@ -202,17 +214,22 @@ if /bin/runixctl start console-probe > /tmp/probe-start.log 2>&1; then
         sleep 0.1
     done
     if [ "$probe_ok" -eq 1 ] \
-        && grep -q '^console-probe.service$' /tmp/probe-status.log \
-        && grep -q '^  Description: Console probe$' /tmp/probe-status.log \
-        && grep -q '^  State:       running$' /tmp/probe-status.log \
-        && grep -q '^  Type:        simple$' /tmp/probe-status.log \
-        && grep -q '^  ExecStart:   /bin/sh -c exec sleep 30$' /tmp/probe-status.log \
-        && grep -q '^  Enabled:     no$' /tmp/probe-status.log \
-        && grep -q '^  Standard:    stdin=null stdout=null stderr=capture$' /tmp/probe-status.log; then
+        && grep -q '^● console-probe.service — Console probe$' /tmp/probe-status.log \
+        && grep -q '^Unit: .*console-probe.service (disabled)$' /tmp/probe-status.log \
+        && grep -q '^  Process$' /tmp/probe-status.log \
+        && grep -q '^    Type: simple · User: root:root$' /tmp/probe-status.log \
+        && grep -q '^    Exec: /bin/sh -c exec sleep 30$' /tmp/probe-status.log \
+        && grep -q '^    Standard streams: stdin=null stdout=null stderr=capture$' /tmp/probe-status.log \
+        && grep -q '^    Memory: .* · Processes: 1 active$' /tmp/probe-status.log \
+        && ! grep -q '^  Dependencies$' /tmp/probe-status.log \
+        && /bin/runixctl status --all console-probe > /tmp/probe-status-all.log 2>&1 \
+        && grep -q '^  Dependencies$' /tmp/probe-status-all.log \
+        && grep -q '^    Requires: -$' /tmp/probe-status-all.log; then
         echo "INTERACTIVE_TEST: dynamic unit start/status ok"
     else
         echo "INTERACTIVE_TEST: dynamic unit status FAILED"
         sed 's/^/INTERACTIVE_TEST: probe-status: /' /tmp/probe-status.log 2>/dev/null
+        sed 's/^/INTERACTIVE_TEST: probe-status-all: /' /tmp/probe-status-all.log 2>/dev/null
         status=1
     fi
     /bin/runixctl stop console-probe >/dev/null 2>&1 || true
@@ -233,6 +250,7 @@ if [ -x /usr/local/bin/runix-sync-boot ] && command -v mkfs.vfat >/dev/null 2>&1
         # Run the sync before mounting so the mtools path (no mount, no
         # kernel vfat driver) is exercised when mtools is installed.
         if RUNIX_ESP_DEV=/tmp/runix-esp-test.img /usr/local/bin/runix-sync-boot >>/tmp/esp-sync.log 2>&1; then
+            modprobe loop 2>/dev/null || true
             loop_dev="$(losetup -f --show /tmp/runix-esp-test.img 2>>/tmp/esp-sync.log || true)"
             if [ -n "$loop_dev" ]; then
                 mkdir -p /tmp/runix-esp-test-mnt
@@ -284,6 +302,170 @@ else
     echo "INTERACTIVE_TEST: bash completion FAILED"
     status=1
 fi
+
+# Verify systemd-free guest shims: no systemd-journald, no systemd-modules-load,
+# and persistent log file is populated in /run/runix/runix.log.
+if pgrep -x systemd-journald >/dev/null 2>&1; then
+    echo "INTERACTIVE_TEST: no journald FAILED (systemd-journald is running)"
+    status=1
+else
+    echo "INTERACTIVE_TEST: no journald ok"
+fi
+if pgrep -x systemd-modules-load >/dev/null 2>&1; then
+    echo "INTERACTIVE_TEST: modules-load shim FAILED (systemd-modules-load is running)"
+    status=1
+else
+    echo "INTERACTIVE_TEST: modules-load shim ok"
+fi
+if [ -s /run/runix/runix.log ] \
+    && grep -q 'loaded ' /run/runix/runix.log \
+    && grep -q 'started dbus-broker.service' /run/runix/runix.log; then
+    echo "INTERACTIVE_TEST: persistent log ok (/run/runix/runix.log)"
+else
+    echo "INTERACTIVE_TEST: persistent log FAILED"
+    ls -la /run/runix 2>&1 | sed 's/^/INTERACTIVE_TEST: logdir: /'
+    status=1
+fi
+
+# Verify native StateDirectory= + UMask= directive without ExecStartPre mkdir.
+rm -rf /var/lib/runix-dirprobe
+cat > /etc/runix/system/runix-dirprobe.service <<'EOF'
+[Unit]
+Description=StateDirectory probe
+[Service]
+Type=oneshot
+StateDirectory=runix-dirprobe
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/bin/sh -c 'test "$(stat -c %%a "$(printenv STATE_DIRECTORY)")" = "700" && test "$(umask)" = "0077" && touch "$(printenv STATE_DIRECTORY)/ok"'
+EOF
+if /bin/runixctl start runix-dirprobe >/dev/null 2>&1; then
+    i=0
+    while [ "$i" -lt 50 ] && [ ! -f /var/lib/runix-dirprobe/ok ]; do
+        i=$((i + 1))
+        sleep 0.1
+    done
+    if [ -f /var/lib/runix-dirprobe/ok ] && [ "$(stat -c %a /var/lib/runix-dirprobe 2>/dev/null)" = "700" ]; then
+        echo "INTERACTIVE_TEST: state directory ok"
+    else
+        echo "INTERACTIVE_TEST: state directory FAILED"
+        status=1
+    fi
+else
+    echo "INTERACTIVE_TEST: state directory FAILED (start)"
+    status=1
+fi
+rm -rf /var/lib/runix-dirprobe /etc/runix/system/runix-dirprobe.service
+
+# Verify live .socket activation inside PID 1: create echo socket + service,
+# confirm the service is NOT running before traffic, connect over Unix stream
+# socket, accept on inherited fd 3, verify LISTEN_FDS/LISTEN_PID/LISTEN_FDNAMES.
+cat > /tmp/runix-socktest-srv.py <<'PYEOF'
+import os, socket
+s = socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM)
+conn, _ = s.accept()
+msg = f"RUNIX_SOCK_OK|{os.environ.get('LISTEN_FDS')}|{os.environ.get('LISTEN_PID')}|{os.getpid()}|{os.environ.get('LISTEN_FDNAMES')}\n"
+conn.sendall(msg.encode())
+conn.close()
+s.close()
+PYEOF
+cat > /etc/runix/system/runix-socktest.socket <<'EOF'
+[Unit]
+Description=Runix socket activation test
+[Socket]
+ListenStream=/run/runix-socktest.sock
+SocketMode=0660
+EOF
+cat > /etc/runix/system/runix-socktest.service <<'EOF'
+[Unit]
+Description=Runix socket activation echo server
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /tmp/runix-socktest-srv.py
+EOF
+if command -v python3 >/dev/null 2>&1 && /bin/runixctl start runix-socktest.socket >/tmp/socktest-start.log 2>&1; then
+    i=0
+    while [ "$i" -lt 50 ] && [ ! -S /run/runix-socktest.sock ]; do
+        i=$((i + 1))
+        sleep 0.1
+    done
+    sock_reply=""
+    if [ -S /run/runix-socktest.sock ]; then
+        sock_reply="$(python3 -c 'import socket; c = socket.socket(socket.AF_UNIX); c.settimeout(5); c.connect("/run/runix-socktest.sock"); print(c.recv(256).decode().strip()); c.close()' 2>/tmp/socktest-client.log || true)"
+    fi
+    echo "INTERACTIVE_TEST: socktest reply: $sock_reply"
+    sock_ok=0
+    case "$sock_reply" in
+        RUNIX_SOCK_OK\|1\|*\|*\|runix-socktest.socket)
+            lpid="$(printf '%s' "$sock_reply" | cut -d'|' -f3)"
+            cpid="$(printf '%s' "$sock_reply" | cut -d'|' -f4)"
+            if [ -n "$lpid" ] && [ "$lpid" = "$cpid" ]; then
+                sock_ok=1
+            fi
+            ;;
+    esac
+    if [ "$sock_ok" -eq 1 ]; then
+        echo "INTERACTIVE_TEST: socket activation ok"
+    else
+        echo "INTERACTIVE_TEST: socket activation FAILED"
+        cat /tmp/socktest-start.log /tmp/socktest-client.log 2>/dev/null | sed 's/^/INTERACTIVE_TEST: socktest: /'
+        /bin/runixctl status runix-socktest.service 2>&1 | sed 's/^/INTERACTIVE_TEST: socktest: /'
+        status=1
+    fi
+    /bin/runixctl stop runix-socktest.socket >/dev/null 2>&1 || true
+else
+    echo "INTERACTIVE_TEST: socket activation FAILED (start or no python3)"
+    cat /tmp/socktest-start.log 2>/dev/null | sed 's/^/INTERACTIVE_TEST: socktest: /'
+    status=1
+fi
+rm -f /etc/runix/system/runix-socktest.socket /etc/runix/system/runix-socktest.service /run/runix-socktest.sock /tmp/runix-socktest-srv.py
+
+# Verify ExecReload= ($MAINPID) on a supervised service.
+rm -f /tmp/runix-reload.pid
+cat > /etc/runix/system/runix-reloadtest.service <<'EOF'
+[Unit]
+Description=Runix ExecReload test
+[Service]
+Type=simple
+Restart=no
+StandardOutput=null
+ExecStart=/bin/sh -c 'exec sleep 30'
+ExecReload=/bin/sh -c 'echo $MAINPID > /tmp/runix-reload.pid'
+EOF
+if /bin/runixctl start runix-reloadtest >/dev/null 2>&1; then
+    i=0
+    while [ "$i" -lt 50 ]; do
+        if /bin/runixctl status runix-reloadtest 2>/dev/null | grep -q '^running (PID '; then
+            break
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    expected_pid="$(/bin/runixctl status runix-reloadtest 2>/dev/null | sed -n 's/^running (PID \([0-9]*\)).*/\1/p')"
+    if /bin/runixctl reload runix-reloadtest >/tmp/reload.log 2>&1; then
+        i=0
+        while [ "$i" -lt 50 ] && [ ! -s /tmp/runix-reload.pid ]; do
+            i=$((i + 1))
+            sleep 0.1
+        done
+        got_pid="$(cat /tmp/runix-reload.pid 2>/dev/null || true)"
+        if [ -n "$expected_pid" ] && [ "$got_pid" = "$expected_pid" ]; then
+            echo "INTERACTIVE_TEST: reload ok (MAINPID=$got_pid)"
+        else
+            echo "INTERACTIVE_TEST: reload FAILED (expected=$expected_pid got=$got_pid)"
+            status=1
+        fi
+    else
+        echo "INTERACTIVE_TEST: reload FAILED"
+        cat /tmp/reload.log 2>/dev/null | sed 's/^/INTERACTIVE_TEST: reload: /'
+        status=1
+    fi
+    /bin/runixctl stop runix-reloadtest >/dev/null 2>&1 || true
+else
+    echo "INTERACTIVE_TEST: reload FAILED (start)"
+    status=1
+fi
+rm -f /etc/runix/system/runix-reloadtest.service /tmp/runix-reload.pid
 
 if [ "$status" -eq 0 ]; then
     echo "INTERACTIVE_TEST: PASSED"

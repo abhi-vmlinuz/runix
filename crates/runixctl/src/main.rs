@@ -7,7 +7,8 @@
 
 use runix_core::paths;
 use runix_core::protocol::{Request, Response};
-use std::io::{Read, Write};
+use std::ffi::OsStr;
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,20 +21,30 @@ USAGE:
     runixctl [--socket <PATH>] <COMMAND> [UNIT]
 
 COMMANDS:
-    status [UNIT]     Show all units, or detailed status for one unit
+    status [--all] [UNIT]  Show all units, or detailed status for one unit
     start <UNIT>       Start a unit (loads an installed unit on demand)
     stop <UNIT>        Stop a unit (ExecStop, SIGTERM, grace, then cgroup.kill)
     restart <UNIT>     Stop then start a unit
+    reload <UNIT>      Run ExecReload= for a running unit (expands $MAINPID)
     enable <UNIT>      Enable a unit (symlink in the enabled directory)
     disable <UNIT>     Disable a unit (remove the enabled symlink)
     cat <UNIT>         Print the resolved unit text (base + drop-ins)
     override <UNIT>    Copy the resolved unit into the native override directory
     poweroff            Power off the machine (PID 1) or exit the supervisor (subreaper)
     reboot              Reboot the machine (PID 1) or exit the supervisor (subreaper)
+    notify [OPTS] [K=V] Send sd_notify datagram to $NOTIFY_SOCKET
     -h, --help          Show this help and exit
     -V, --version       Show version and exit
 
+NOTIFY OPTIONS:
+    --ready             Send READY=1
+    --reloading         Send RELOADING=1
+    --stopping          Send STOPPING=1
+    --status=<TEXT>     Send STATUS=<TEXT>
+    --mainpid=<PID>     Send MAINPID=<PID>
+
 OPTIONS:
+    --all               Show empty dependency keys in 'status <UNIT>'
     --socket <PATH>    Control socket path (default /run/runix/control.sock)
 ";
 
@@ -42,8 +53,11 @@ OPTIONS:
 pub struct Cli {
     pub socket: PathBuf,
     pub request: Option<Request>,
+    pub notify: Option<Vec<String>>,
     pub help: bool,
     pub version: bool,
+    /// Show empty dependency fields in `status <UNIT>`.
+    pub all: bool,
 }
 
 impl Cli {
@@ -54,12 +68,56 @@ impl Cli {
         let mut socket = PathBuf::from(paths::CONTROL_SOCKET);
         let mut help = false;
         let mut version = false;
+        let mut all = false;
         let mut positionals: Vec<String> = Vec::new();
-        let mut it = args.into_iter();
+        let mut it = args.into_iter().peekable();
         while let Some(arg) = it.next() {
+            if positionals.is_empty() && arg.eq_ignore_ascii_case("notify") {
+                let mut pairs = Vec::new();
+                for narg in it {
+                    match narg.as_str() {
+                        "-h" | "--help" => {
+                            return Ok(Cli {
+                                socket,
+                                request: None,
+                                notify: None,
+                                help: true,
+                                version: false,
+                                all: false,
+                            });
+                        }
+                        "--ready" => pairs.push("READY=1".to_string()),
+                        "--reloading" => pairs.push("RELOADING=1".to_string()),
+                        "--stopping" => pairs.push("STOPPING=1".to_string()),
+                        other => {
+                            if let Some(val) = other.strip_prefix("--status=") {
+                                pairs.push(format!("STATUS={val}"));
+                            } else if let Some(val) = other.strip_prefix("--mainpid=") {
+                                pairs.push(format!("MAINPID={val}"));
+                            } else if other.contains('=') && !other.starts_with('-') {
+                                pairs.push(other.to_string());
+                            } else {
+                                return Err(format!("unknown notify argument: {other}"));
+                            }
+                        }
+                    }
+                }
+                if pairs.is_empty() {
+                    return Err("notify requires at least one flag or KEY=VALUE pair".to_string());
+                }
+                return Ok(Cli {
+                    socket,
+                    request: None,
+                    notify: Some(pairs),
+                    help: false,
+                    version: false,
+                    all: false,
+                });
+            }
             match arg.as_str() {
                 "-h" | "--help" => help = true,
                 "-V" | "--version" => version = true,
+                "--all" => all = true,
                 "--socket" => {
                     let value = it.next().ok_or("--socket requires a path")?;
                     if value.is_empty() {
@@ -77,14 +135,19 @@ impl Cli {
             return Ok(Cli {
                 socket,
                 request: None,
+                notify: None,
                 help,
                 version,
+                all,
             });
         }
         if positionals.is_empty() {
             return Err("missing command".to_string());
         }
         let command = positionals.remove(0).to_ascii_uppercase();
+        if all && command != "STATUS" {
+            return Err("--all is only valid with status".to_string());
+        }
         let request = match command.as_str() {
             "STATUS" => match positionals.len() {
                 0 => Request::Status,
@@ -97,7 +160,7 @@ impl Cli {
                 }
                 Request::parse(&command)?
             }
-            "START" | "STOP" | "RESTART" | "ENABLE" | "DISABLE" | "CAT" | "OVERRIDE" => {
+            "START" | "STOP" | "RESTART" | "RELOAD" | "ENABLE" | "DISABLE" | "CAT" | "OVERRIDE" => {
                 if positionals.len() != 1 {
                     return Err(format!("{command} requires exactly one unit name"));
                 }
@@ -108,10 +171,36 @@ impl Cli {
         Ok(Cli {
             socket,
             request: Some(request),
+            notify: None,
             help: false,
             version: false,
+            all,
         })
     }
+}
+
+/// Send an `sd_notify` datagram to `socket_addr` (filesystem path or
+/// `@abstract` Unix socket name).
+pub fn send_notify(socket_addr: &str, pairs: &[String]) -> Result<(), String> {
+    use std::os::unix::net::UnixDatagram;
+    if socket_addr.is_empty() {
+        return Err("NOTIFY_SOCKET is empty".to_string());
+    }
+    let payload = format!("{}\n", pairs.join("\n"));
+    let sock =
+        UnixDatagram::unbound().map_err(|e| format!("cannot create datagram socket: {e}"))?;
+    if let Some(abstract_name) = socket_addr.strip_prefix('@') {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+        let addr = SocketAddr::from_abstract_name(abstract_name.as_bytes())
+            .map_err(|e| format!("invalid abstract NOTIFY_SOCKET {socket_addr}: {e}"))?;
+        sock.send_to_addr(payload.as_bytes(), &addr)
+            .map_err(|e| format!("send to {socket_addr} failed: {e}"))?;
+        return Ok(());
+    }
+    sock.send_to(payload.as_bytes(), socket_addr)
+        .map_err(|e| format!("send to {socket_addr} failed: {e}"))?;
+    Ok(())
 }
 
 /// Send one request to `runix` and parse the response.
@@ -136,6 +225,179 @@ pub fn send_request(socket: &Path, request: &Request) -> Result<Response, String
     Response::parse(&response)
 }
 
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn state_color(state: &str) -> &'static str {
+    match state {
+        "running" => "\x1b[92m",
+        "starting" | "stopping" => "\x1b[93m",
+        "stopped" => "\x1b[2m",
+        "failed" => "\x1b[91m",
+        _ => "",
+    }
+}
+
+fn style_header_with_color(line: &str, color_code: &str) -> String {
+    let mut parts = line.splitn(2, ' ');
+    let glyph = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("");
+    let mut rest_parts = rest.splitn(2, ' ');
+    let unit = rest_parts.next().unwrap_or("");
+    let tail = rest_parts
+        .next()
+        .map(|t| format!(" {t}"))
+        .unwrap_or_default();
+    format!("{color_code}{glyph}\x1b[0m \x1b[1m{unit}\x1b[0m{tail}")
+}
+
+fn dependency_is_empty(line: &str) -> bool {
+    line.trim_end().ends_with(": -")
+}
+
+/// Render a detailed `STATUS <unit>` response.
+///
+/// When `color` is false (stdout is not a TTY), no ANSI escapes are produced
+/// and any pre-existing ANSI in server lines is stripped. Empty dependency
+/// fields are hidden unless `all` is true.
+pub fn render_status_unit(lines: &[String], all: bool, color: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let state = lines
+        .get(1)
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or("");
+    let color_code = state_color(state);
+    let mut i = 0;
+    while i < lines.len() {
+        let line = &lines[i];
+        if i == 0 {
+            if color {
+                out.push(style_header_with_color(
+                    line,
+                    if color_code.is_empty() {
+                        "\x1b[0m"
+                    } else {
+                        color_code
+                    },
+                ));
+            } else {
+                out.push(strip_ansi(line));
+            }
+            i += 1;
+            continue;
+        }
+        if line == "  Process" {
+            out.push(String::new());
+            out.push(if color {
+                "\x1b[1m  Process\x1b[0m".to_string()
+            } else {
+                "  Process".to_string()
+            });
+            i += 1;
+            while i < lines.len() && lines[i].starts_with("    ") {
+                out.push(if color {
+                    lines[i].clone()
+                } else {
+                    strip_ansi(&lines[i])
+                });
+                i += 1;
+            }
+            continue;
+        }
+        if line == "  Dependencies" {
+            let mut children = Vec::new();
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].starts_with("    ") {
+                children.push(lines[j].clone());
+                j += 1;
+            }
+            let visible: Vec<String> = if all {
+                children
+            } else {
+                children
+                    .into_iter()
+                    .filter(|line| !dependency_is_empty(line))
+                    .collect()
+            };
+            if !visible.is_empty() {
+                out.push(String::new());
+                out.push(if color {
+                    "\x1b[1m  Dependencies\x1b[0m".to_string()
+                } else {
+                    "  Dependencies".to_string()
+                });
+                for child in visible {
+                    out.push(if color { child } else { strip_ansi(&child) });
+                }
+            }
+            i = j;
+            continue;
+        }
+        if line == "  Recent Output" {
+            out.push(String::new());
+            out.push(if color {
+                "\x1b[1m  Recent Output\x1b[0m".to_string()
+            } else {
+                "  Recent Output".to_string()
+            });
+            i += 1;
+            while i < lines.len() && lines[i].starts_with("    │ ") {
+                let rest = lines[i].strip_prefix("    │ ").unwrap_or("");
+                if color {
+                    out.push(format!("    \x1b[2m│\x1b[0m {rest}"));
+                } else {
+                    out.push(format!("    │ {rest}"));
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(if color {
+            line.clone()
+        } else {
+            strip_ansi(line)
+        });
+        i += 1;
+    }
+    out
+}
+
+fn should_use_color(is_tty: bool, no_color: Option<&OsStr>) -> bool {
+    is_tty && no_color.is_none_or(|v| v.is_empty())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match Cli::parse(args) {
@@ -154,12 +416,37 @@ fn main() -> ExitCode {
         println!("runixctl {}", runix_core::VERSION);
         return ExitCode::SUCCESS;
     }
+    if let Some(pairs) = &cli.notify {
+        let addr = match std::env::var("NOTIFY_SOCKET") {
+            Ok(v) if !v.is_empty() => v,
+            _ => {
+                eprintln!("runixctl: NOTIFY_SOCKET is not set");
+                return ExitCode::from(1);
+            }
+        };
+        return match send_notify(&addr, pairs) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("runixctl: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let Some(request) = &cli.request else {
         eprintln!("runixctl: missing command");
         return ExitCode::from(2);
     };
     match send_request(&cli.socket, request) {
         Ok(Response::Ok(lines)) => {
+            let color = should_use_color(
+                std::io::stdout().is_terminal(),
+                std::env::var_os("NO_COLOR").as_deref(),
+            );
+            let lines = match request {
+                Request::StatusUnit(_) => render_status_unit(&lines, cli.all, color),
+                _ if color => lines,
+                _ => lines.into_iter().map(|line| strip_ansi(&line)).collect(),
+            };
             for line in lines {
                 println!("{line}");
             }
@@ -205,6 +492,9 @@ mod tests {
 
         let cli = Cli::parse(args(&["restart", "demo.service"])).unwrap();
         assert_eq!(cli.request, Some(Request::Restart("demo.service".into())));
+
+        let cli = Cli::parse(args(&["reload", "demo.service"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Reload("demo.service".into())));
 
         let cli = Cli::parse(args(&["enable", "demo.service"])).unwrap();
         assert_eq!(cli.request, Some(Request::Enable("demo.service".into())));
@@ -299,6 +589,95 @@ mod tests {
     }
 
     #[test]
+    fn parses_all_flag_for_status() {
+        let cli = Cli::parse(args(&["status", "--all", "keyd"])).unwrap();
+        assert_eq!(cli.request, Some(Request::StatusUnit("keyd".into())));
+        assert!(cli.all);
+        assert_eq!(
+            Cli::parse(args(&["start", "--all", "keyd"])).unwrap_err(),
+            "--all is only valid with status"
+        );
+    }
+
+    #[test]
+    fn renders_status_unit_for_tty_and_plain() {
+        let lines = vec![
+            "● sshd.service — OpenSSH Daemon".to_string(),
+            "running (PID 336) · up 12m 34s".to_string(),
+            "Unit: /usr/lib/systemd/system/sshd.service (enabled)".to_string(),
+            "  Process".to_string(),
+            "    Type: notify · User: root:root".to_string(),
+            "    Memory: 1.5 MiB · Processes: 2 active".to_string(),
+            "  Dependencies".to_string(),
+            "    Requires: -".to_string(),
+            "    Wants: sshdgenkeys.service".to_string(),
+            "    After: -".to_string(),
+            "    Before: -".to_string(),
+            "  Recent Output".to_string(),
+            "    │ first line".to_string(),
+            "    │ second line".to_string(),
+        ];
+        let plain = render_status_unit(&lines, false, false);
+        assert_eq!(plain[0], "● sshd.service — OpenSSH Daemon");
+        assert!(plain.contains(&"    Wants: sshdgenkeys.service".to_string()));
+        assert!(!plain.contains(&"    Requires: -".to_string()));
+        assert!(plain.contains(&"    │ first line".to_string()));
+        assert!(plain.iter().all(|line| !line.contains('\x1b')));
+
+        let with_all = render_status_unit(&lines, true, false);
+        assert!(with_all.contains(&"    Requires: -".to_string()));
+        assert!(with_all.contains(&"    Before: -".to_string()));
+
+        let colored = render_status_unit(&lines, false, true);
+        assert!(
+            colored[0].starts_with("\x1b[92m●\x1b[0m \x1b[1msshd.service\x1b[0m"),
+            "{:?}",
+            colored[0]
+        );
+        assert!(
+            colored
+                .iter()
+                .any(|line| line == "    \x1b[2m│\x1b[0m first line"),
+            "{colored:?}"
+        );
+        let stripped: Vec<String> = colored.iter().map(|line| strip_ansi(line)).collect();
+        assert_eq!(stripped, plain);
+    }
+
+    #[test]
+    fn status_glyphs_use_semantic_colors() {
+        let base = |glyph: &str, state: &str| {
+            vec![format!("{glyph} test.service — Test"), state.to_string()]
+        };
+        for (glyph, state, expected) in [
+            ("●", "running (PID 1) · up 1s", "\x1b[92m●"),
+            ("●", "starting (PID 1) · up 1s", "\x1b[93m●"),
+            ("◐", "stopping · up 1s", "\x1b[93m◐"),
+            ("○", "stopped", "\x1b[2m○"),
+            ("✗", "failed (exit code 255) · 42s ago", "\x1b[91m✗"),
+        ] {
+            let rendered = render_status_unit(&base(glyph, state), false, true);
+            assert!(rendered[0].starts_with(expected), "{rendered:?}");
+        }
+    }
+
+    #[test]
+    fn respects_no_color_and_tty() {
+        assert!(should_use_color(true, None));
+        assert!(should_use_color(true, Some(OsStr::new(""))));
+        assert!(!should_use_color(true, Some(OsStr::new("1"))));
+        assert!(!should_use_color(false, None));
+        assert!(!should_use_color(false, Some(OsStr::new(""))));
+    }
+
+    #[test]
+    fn strips_ansi_sequences() {
+        assert_eq!(strip_ansi("\x1b[92m●\x1b[0m sshd"), "● sshd");
+        assert_eq!(strip_ansi("plain text"), "plain text");
+        assert_eq!(strip_ansi("\x1b]3008;start=x\x1b\\hi"), "hi");
+    }
+
+    #[test]
     fn send_request_connection_error() {
         let err = send_request(
             Path::new("/nonexistent/runix/control.sock"),
@@ -306,5 +685,49 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("cannot connect to"), "{err}");
+    }
+
+    #[test]
+    fn parses_notify_and_sends_datagram() {
+        let cli = Cli::parse(args(&[
+            "notify",
+            "--ready",
+            "--status=up and running",
+            "--mainpid=42",
+            "CUSTOM=yes",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cli.notify,
+            Some(vec![
+                "READY=1".to_string(),
+                "STATUS=up and running".to_string(),
+                "MAINPID=42".to_string(),
+                "CUSTOM=yes".to_string(),
+            ])
+        );
+        assert!(Cli::parse(args(&["notify"])).is_err());
+
+        let path = std::env::temp_dir().join(format!(
+            "runixctl-notify-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let server = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        send_notify(path.to_str().unwrap(), cli.notify.as_ref().unwrap()).unwrap();
+        let mut buf = [0u8; 256];
+        let n = server.recv(&mut buf).unwrap();
+        let msg = String::from_utf8_lossy(&buf[..n]);
+        assert_eq!(
+            msg,
+            "READY=1\nSTATUS=up and running\nMAINPID=42\nCUSTOM=yes\n"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

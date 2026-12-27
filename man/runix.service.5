@@ -48,6 +48,17 @@ units to finish activating.
 .B Wants=
 Soft dependencies.
 Missing units are reported as warnings and do not block the unit.
+Loaded or on-disk wanted
+.B .service / .socket
+units are auto-started with the unit; their failure does not fail the dependent.
+.TP
+.B ConditionPathExists=
+Precondition path check (a leading
+.B !
+negates the test).
+If any condition fails, the unit is skipped cleanly (stays
+.BR stopped ,
+no failure or restart).
 .TP
 .B StartLimitBurst=, StartLimitIntervalSec=
 Override the start-limit burst and window (defaults: 5 starts within 10
@@ -71,6 +82,10 @@ and
 maps to
 .B notify
 with a warning.
+.B Type=dbus
+maps to
+.B simple
+with a warning (runix does not track D-Bus name acquisition).
 For
 .B notify
 the service stays in state
@@ -129,6 +144,30 @@ id.
 .TP
 .B WorkingDirectory=
 Working directory for the service.
+.TP
+.B RuntimeDirectory=, StateDirectory=, CacheDirectory=, LogsDirectory=
+Relative directory names created under
+.BR /run ,
+.BR /var/lib ,
+.BR /var/cache ,
+and
+.B /var/log
+(or a per-process temp root in subreaper mode), chowned to
+.B User=/Group=
+before applying the mode, and exported via
+.BR RUNTIME_DIRECTORY ,
+.BR STATE_DIRECTORY ,
+.BR CACHE_DIRECTORY ,
+and
+.BR LOGS_DIRECTORY .
+.TP
+.B RuntimeDirectoryMode=, StateDirectoryMode=, CacheDirectoryMode=, LogsDirectoryMode=
+Octal mode for the corresponding directory directive (default
+.BR 0755 ).
+.TP
+.B UMask=
+Octal file-creation mask applied before exec (default
+.BR 0022 ).
 .TP
 .B Environment=
 Space-separated
@@ -201,6 +240,53 @@ or
 .B StandardOutput=tty
 (default
 .BR /dev/console ).
+.SH [SOCKET] SECTION
+Minimal socket activation
+.RB ( Accept=no )
+is supported for
+.B .socket
+units without any systemd binary or
+.BR libsystemd .
+.TP
+.B ListenStream=, ListenDatagram=
+Unix filesystem paths (starting with
+.BR / ),
+abstract Unix socket names (starting with
+.BR @ ),
+or TCP/UDP port or
+.I addr:port
+addresses.
+Listening descriptors are passed to the activated service as fds 3..3+N with
+.BR LISTEN_FDS ,
+.BR LISTEN_PID ,
+and
+.BR LISTEN_FDNAMES .
+.TP
+.B Service=
+Target service unit to activate (defaults to
+.IR <stem>.service ).
+.TP
+.B SocketMode=, DirectoryMode=
+Octal mode applied to Unix sockets and their parent directories (default
+directory mode
+.BR 0755 ).
+.TP
+.B Backlog=
+Listen backlog for stream sockets (default
+.BR 128 ).
+.TP
+.B FileDescriptorName=
+Value exported in
+.B LISTEN_FDNAMES
+(defaults to the socket unit name).
+.TP
+.B Accept=
+Only
+.B no
+is supported;
+.B yes
+logs a warning and is treated as
+.BR no .
 .SH [INSTALL] SECTION
 .TP
 .B WantedBy=

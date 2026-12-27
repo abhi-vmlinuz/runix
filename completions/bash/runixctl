@@ -1,9 +1,15 @@
 # bash completion for runixctl
 
 _runixctl_units() {
-    if command -v runixctl >/dev/null 2>&1; then
-        runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}'
-    fi
+    {
+        if command -v runixctl >/dev/null 2>&1; then
+            runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}'
+        fi
+        for dir in /etc/runix/system /run/runix/system /usr/lib/runix/system \
+                   /etc/systemd/system /run/systemd/system /usr/lib/systemd/system; do
+            [ -d "$dir" ] && find "$dir" -maxdepth 1 -name '*.service' -printf '%f\n' 2>/dev/null
+        done
+    } | grep -v '@' | sort -u
 }
 
 _runixctl() {
@@ -11,7 +17,7 @@ _runixctl() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    opts="-h --help -V --version --socket"
+    opts="-h --help -V --version --all --socket"
     commands="status start stop restart enable disable cat override poweroff reboot"
 
     if [[ "$prev" == "--socket" ]]; then

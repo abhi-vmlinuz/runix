@@ -1,0 +1,11 @@
+[Unit]
+Description=WPA supplicant (for NetworkManager Wi-Fi)
+After=dbus-broker.service
+Requires=dbus-broker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=200ms
+ExecStartPre=/bin/mkdir -p /run/wpa_supplicant
+ExecStart=/usr/bin/wpa_supplicant -u -s -O /run/wpa_supplicant

@@ -10,7 +10,7 @@ use runix_core::units::{StandardInput, StandardOutput};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -49,6 +49,12 @@ pub struct SpawnRequest<'a> {
     pub working_directory: Option<&'a Path>,
     /// Resolved `User=`/`Group=` credentials applied between fork and exec.
     pub identity: Option<&'a Identity>,
+    /// File-creation mask (`UMask=`, default `0o022`).
+    pub umask: Option<u32>,
+    /// Pre-bound listening sockets passed as fds `3..3+N` (`LISTEN_FDS`/`LISTEN_PID`).
+    pub listen_fds: &'a [RawFd],
+    /// Colon-separated value for `LISTEN_FDNAMES` (when `listen_fds` is non-empty).
+    pub listen_fd_names: Option<&'a str>,
 }
 
 /// Result of a successful spawn.
@@ -92,6 +98,13 @@ impl ChildTable {
         }
     }
 
+    /// Update (or record) the label for a live PID, e.g. when a `Type=notify`
+    /// daemon reports a new `MAINPID=` or a `Type=forking` daemon writes its
+    /// `PIDFile=`.
+    pub fn relabel(&mut self, pid: u32, label: &str) {
+        self.names.insert(pid, label.to_string());
+    }
+
     /// Spawn a child according to `req`.
     pub fn spawn(&mut self, req: &SpawnRequest<'_>) -> io::Result<SpawnedChild> {
         let program = req
@@ -107,6 +120,18 @@ impl ChildTable {
         cmd.env("PATH", DEFAULT_SERVICE_PATH);
         if let Some(env) = req.env {
             cmd.envs(env.iter());
+        }
+        if !req.listen_fds.is_empty() {
+            // LISTEN_PID is patched in-place in pre_exec with the child's real
+            // PID (zero allocation, async-signal-safe). Ten zero bytes hold any
+            // u32 decimal PID.
+            cmd.env("LISTEN_PID", "0000000000");
+            cmd.env("LISTEN_FDS", req.listen_fds.len().to_string());
+            if let Some(names) = req.listen_fd_names
+                && !names.is_empty()
+            {
+                cmd.env("LISTEN_FDNAMES", names);
+            }
         }
         if let Some(dir) = req.working_directory {
             cmd.current_dir(dir);
@@ -143,20 +168,74 @@ impl ChildTable {
             None => None,
         };
         let identity = req.identity.cloned();
+        let umask = req.umask.unwrap_or(0o022);
+        let mut listen_fds: Vec<RawFd> = req.listen_fds.to_vec();
+
+        // When socket activation fds are passed, build argv/envp in the parent
+        // so pre_exec can patch LISTEN_PID=<child pid> in-place (zero
+        // allocation, async-signal-safe) and execve directly while letting
+        // std::process::Command manage fork, stdio pipes and errno reporting.
+        let sock_exec = if !listen_fds.is_empty() {
+            let prog_c = CString::new(program.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "program contains a NUL byte")
+            })?;
+            let mut argv_c: Vec<CString> = Vec::with_capacity(req.argv.len());
+            for arg in req.argv {
+                argv_c.push(CString::new(arg.as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "argv contains a NUL byte")
+                })?);
+            }
+            let mut env_map: BTreeMap<String, String> = BTreeMap::new();
+            env_map.insert("PATH".to_string(), DEFAULT_SERVICE_PATH.to_string());
+            if let Some(env) = req.env {
+                for (k, v) in env {
+                    env_map.insert(k.clone(), v.clone());
+                }
+            }
+            env_map.insert("LISTEN_FDS".to_string(), listen_fds.len().to_string());
+            if let Some(names) = req.listen_fd_names
+                && !names.is_empty()
+            {
+                env_map.insert("LISTEN_FDNAMES".to_string(), names.to_string());
+            }
+            // Placeholder patched with the real child PID in pre_exec.
+            env_map.insert("LISTEN_PID".to_string(), "0000000000".to_string());
+            let mut env_c: Vec<CString> = Vec::with_capacity(env_map.len());
+            let mut listen_pid_idx = None;
+            for (k, v) in env_map {
+                if k == "LISTEN_PID" {
+                    listen_pid_idx = Some(env_c.len());
+                }
+                env_c.push(CString::new(format!("{k}={v}")).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "env contains a NUL byte")
+                })?);
+            }
+            // Convert CStrings to mutable byte Vecs with trailing NUL so
+            // pre_exec can overwrite the digits after "LISTEN_PID=" cleanly.
+            let env_bytes: Vec<Vec<u8>> =
+                env_c.into_iter().map(|c| c.into_bytes_with_nul()).collect();
+            Some((prog_c, argv_c, env_bytes, listen_pid_idx))
+        } else {
+            None
+        };
 
         // SAFETY: pre_exec runs between fork and exec. The closure only calls
         // async-signal-safe operations: sigemptyset/pthread_sigmask, raw
         // open/write/close for cgroup.procs, setsid/open/ioctl/dup2/close for
-        // tty streams, and setgroups/setgid/setuid.
+        // tty streams, fcntl/dup2 + in-place LISTEN_PID patch + execve for
+        // socket activation, and setgroups/setgid/setuid.
         unsafe {
             cmd.pre_exec(move || {
                 signals::reset_mask_in_child();
                 // PID 1 starts with a permissive umask (0000); give services
-                // the conventional 0022 so mkdir/tmpfiles do not create
-                // world-writable directories (elogind refuses /run/user 0777).
-                libc::umask(0o022);
+                // the conventional 0022 (or unit UMask=) so mkdir/tmpfiles do
+                // not create world-writable directories (elogind refuses /run/user 0777).
+                libc::umask(umask);
                 if let Some(ref cgroup_path) = cgroup_cstring {
                     cgroups::write_self_pid_to(cgroup_path)?;
+                }
+                if !listen_fds.is_empty() {
+                    install_listen_fds(&mut listen_fds)?;
                 }
                 if let Some(ref tty_path) = tty_path {
                     // A fresh session lets the child acquire the tty as its
@@ -188,6 +267,36 @@ impl ChildTable {
                 }
                 if let Some(ref identity) = identity {
                     crate::users::apply_in_child(identity)?;
+                }
+                if let Some((ref prog_c, ref argv_c, ref env_bytes, listen_pid_idx)) = sock_exec {
+                    // Copy the pre-built env buffer pointers into a fixed stack
+                    // array (or mutate directly) and write LISTEN_PID=<pid>.
+                    // SAFETY: single-threaded post-fork child; no other thread
+                    // accesses env_bytes.
+                    let mut pid_buf = [0u8; 10];
+                    let pid_len = format_u32_ascii(libc::getpid() as u32, &mut pid_buf);
+                    let mut env_ptrs: Vec<*const libc::c_char> =
+                        Vec::with_capacity(env_bytes.len() + 1);
+                    for (i, entry) in env_bytes.iter().enumerate() {
+                        if Some(i) == listen_pid_idx {
+                            let base = entry.as_ptr() as *mut u8;
+                            let offset = b"LISTEN_PID=".len();
+                            for (j, &b) in pid_buf.iter().enumerate().take(pid_len) {
+                                *base.add(offset + j) = b;
+                            }
+                            *base.add(offset + pid_len) = 0;
+                        }
+                        env_ptrs.push(entry.as_ptr() as *const libc::c_char);
+                    }
+                    env_ptrs.push(std::ptr::null());
+                    let mut argv_ptrs: Vec<*const libc::c_char> =
+                        Vec::with_capacity(argv_c.len() + 1);
+                    for arg in argv_c {
+                        argv_ptrs.push(arg.as_ptr());
+                    }
+                    argv_ptrs.push(std::ptr::null());
+                    libc::execve(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                    return Err(io::Error::last_os_error());
                 }
                 Ok(())
             });
@@ -276,4 +385,57 @@ impl ChildTable {
         }
         reaped
     }
+}
+
+const SD_LISTEN_FDS_START: RawFd = 3;
+
+/// Place listening socket descriptors on `3..3+N` with `FD_CLOEXEC` cleared.
+///
+/// Any source descriptor that collides with the target range is first duplicated
+/// above `3+N` so the second pass never clobbers another socket.
+///
+/// # Safety
+/// Must only be called in a post-`fork` child before `exec`.
+unsafe fn install_listen_fds(fds: &mut [RawFd]) -> io::Result<()> {
+    let end = SD_LISTEN_FDS_START + fds.len() as RawFd;
+    unsafe {
+        for fd in fds.iter_mut() {
+            if *fd >= SD_LISTEN_FDS_START && *fd < end {
+                let moved = libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, end);
+                if moved < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                *fd = moved;
+            }
+        }
+        for (i, &src) in fds.iter().enumerate() {
+            let target = SD_LISTEN_FDS_START + i as RawFd;
+            if src != target && libc::dup2(src, target) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(target, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Format `val` as decimal ASCII bytes into `out`, returning the length.
+fn format_u32_ascii(mut val: u32, out: &mut [u8; 10]) -> usize {
+    if val == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    let mut rev = [0u8; 10];
+    let mut len = 0usize;
+    while val > 0 {
+        rev[len] = b'0' + (val % 10) as u8;
+        val /= 10;
+        len += 1;
+    }
+    for i in 0..len {
+        out[i] = rev[len - 1 - i];
+    }
+    len
 }

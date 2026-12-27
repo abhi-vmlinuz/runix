@@ -854,14 +854,457 @@ the unit again clears the previous retained output.
         unit names.
 \end{itemize}
 
+\section{Follow-up: polished per-unit status}
+The user asked for a crisper, denser per-unit report. The server now produces a
+structured plain-text report and \texttt{runixctl} applies terminal styling only
+when stdout is a terminal; non-TTY output has no ANSI escapes.
+
+\subsection{Header, glyphs and colors}
+Line 1 is \texttt{<glyph> <unit> -- <Description>}:
+\begin{itemize}[nosep]
+  \item filled circle (U+25CF) bright green (\texttt{ESC[92m}) for running,
+  \item filled circle (U+25CF) yellow (\texttt{ESC[93m}) for starting,
+  \item half circle (U+25D0) yellow (\texttt{ESC[93m}) for stopping,
+  \item hollow circle (U+25CB) dim (\texttt{ESC[2m}) for stopped,
+  \item cross (U+2717) bright red (\texttt{ESC[91m}) for failed.
+\end{itemize}
+The unit name is bold in color mode.
+\texttt{runixctl} detects terminal output with
+\texttt{std::io::IsTerminal}; when stdout is not a TTY it emits plain text
+(and strips any ANSI escape sequences via its own \texttt{strip\_ansi}
+function).
+
+\subsection{Compact metadata and live cgroup metrics}
+Line 2 combines state, PID and timing:
+\begin{lstlisting}
+running (PID 336) - up 12m 34s
+failed (exit code 255) - 42s ago
+stopped - 3m ago
+\end{lstlisting}
+\texttt{Service} now stores \texttt{last\_exit} and \texttt{last\_exit\_at}, so
+failed/stopped units can show the exit code and elapsed time. Line 3 combines
+the resolved unit file and enable state:
+\begin{lstlisting}
+Unit: /usr/lib/systemd/system/sshd.service (enabled)
+\end{lstlisting}
+The \texttt{Process} section reads live cgroup data from the unit's cgroup
+directory (falling back to \texttt{/sys/fs/cgroup/runix/<unit>}):
+\texttt{memory.current} (formatted as B/KiB/MiB/GiB) and
+\texttt{cgroup.procs} (active process count):
+\begin{lstlisting}
+    Memory: 12.4 MiB - Processes: 3 active
+\end{lstlisting}
+In the VM test this is checked with
+\texttt{Memory: .* - Processes: 1 active}.
+
+\subsection{Sections and output density}
+Detailed output is grouped into:
+\begin{itemize}[nosep]
+  \item \texttt{Process}: type, user:group, exec command, optional working
+        directory, standard streams, optional tty path, restart policy and
+        consecutive restarts, last exit, cgroup path, live memory and active
+        process count;
+  \item \texttt{Dependencies}: \texttt{Requires:}, \texttt{Wants:},
+        \texttt{After:}, \texttt{Before:}. Empty (\texttt{-}) keys are hidden,
+        and the section is omitted if all four are empty, unless
+        \texttt{runixctl status --all UNIT} is used;
+  \item \texttt{Recent Output}: up to the last 10 retained output lines,
+        each prefixed with a dim vertical-bar border in color mode (plain
+        \texttt{    | } in non-TTY mode). This section is what shows
+        \texttt{open uinput: No such file or directory} for a keyd failure.
+\end{itemize}
+Example non-TTY output from the test run:
+\begin{lstlisting}
+X keyd.service - Key remapping daemon
+failed (exit code 255) - 0s ago
+Unit: /usr/lib/systemd/system/keyd.service (enabled)
+
+  Process
+    Type: simple - User: root:root
+    Exec: /usr/bin/keyd
+    Standard streams: stdin=null stdout=capture stderr=capture
+    Restart: no (100ms), consecutive restarts: 0
+    Last exit: exited with code 255
+    Cgroup: /sys/fs/cgroup/runix/keyd.service
+    Memory: 8.3 MiB - Processes: 1 active
+
+  Recent Output
+    | open uinput: No such file or directory
+\end{lstlisting}
+The client has unit tests for ANSI stripping, semantic colors, glyph selection,
+dependency filtering, \texttt{--all}, and non-TTY plain output. The VM
+interactive test checks the new labels, hidden empty dependencies, \texttt{--all}
+showing \texttt{Requires: -}, and the live process count. The server-side
+recent-output cap is covered by
+\texttt{recent\_output\_is\_limited\_to\_last\_ten\_lines} in
+\texttt{crates/runix/tests/control.rs}.
+
+What about \texttt{keyd}? Its earlier failure was not because runix is an
+incomplete OS: keyd simply needs \texttt{/dev/uinput}, which exists only after
+modprobe \texttt{uinput}. The image/patcher now loads \texttt{uinput} from
+\texttt{/etc/modules-load.d/runix-dev.conf} and
+\texttt{/etc/modules-load.d/runix-uinput.conf}. Running the Arch keyd binary
+without that device prints \texttt{open uinput: No such file or directory} and
+exits 255; \texttt{keyd check /etc/keyd/default.conf} on the user's config
+reported \texttt{No errors found.}
+
+\section{Follow-up: runix-niri-session session helper}
+To cover the DMS doctor session-service warnings without systemd --user, a
+new helper \texttt{scripts/arch/runix-niri-session.sh} is installed as
+\texttt{/usr/local/bin/runix-niri-session} by the image build, installer and
+in-place patcher. Usage:
+\begin{lstlisting}[language=bash]
+runix-niri-session [niri-config.kdl]
+RUNIX_NIRI_POLKIT=1 runix-niri-session
+\end{lstlisting}
+It:
+\begin{enumerate}[nosep]
+  \item ensures \texttt{XDG\_RUNTIME\_DIR} (default \texttt{/run/user/\$(id -u)}) exists and exports
+        \texttt{XDG\_CURRENT\_DESKTOP=niri}, \texttt{XDG\_SESSION\_TYPE=wayland},
+        \texttt{XDG\_SESSION\_DESKTOP=niri};
+  \item creates a session D-Bus with \texttt{dbus-run-session};
+  \item starts \texttt{pipewire}, \texttt{pipewire-pulse} and (after the
+        PipeWire socket exists) \texttt{wireplumber};
+  \item starts \texttt{/usr/lib/oo7-daemon} for Secret Service when present;
+  \item starts \texttt{xdg-desktop-portal-gtk} and then
+        \texttt{xdg-desktop-portal} once a \texttt{wayland-*} socket appears;
+  \item optionally starts \texttt{polkit-gnome-authentication-agent-1} when
+        \texttt{RUNIX\_NIRI\_POLKIT=1};
+  \item \texttt{exec}s \texttt{niri -c <config>}.
+\end{enumerate}
+DMS itself is still started by niri's \texttt{spawn-at-startup "dms" "run"}
+(generated by \texttt{dms setup}); the helper does not duplicate that line.
+For a user tty1 session, the auto-start line becomes
+\texttt{exec /usr/local/bin/runix-niri-session} instead of
+\texttt{exec dbus-run-session -- niri}.
+The image package set now also includes \texttt{accountsservice}, \texttt{oo7},
+\texttt{pipewire}, \texttt{pipewire-pulse}, \texttt{wireplumber},
+\texttt{xdg-desktop-portal-gtk} and \texttt{xdg-desktop-portal-gnome}.
+An optional \texttt{scripts/arch/accounts-daemon.service} unit is provided for
+the AccountsService D-Bus API.
+\subsection{Verification}
+The niri WM test (\texttt{COMPOSITOR=niri ./scripts/virsh-arch-wm-test.sh})
+now boots niri through \texttt{runix-niri-session} and captures the session
+processes and a grim screenshot:
+\begin{lstlisting}
+NIRI_CAPTURE: wayland_display=wayland-1
+NIRI_CAPTURE: process pipewire=yes
+NIRI_CAPTURE: process wireplumber=yes
+NIRI_CAPTURE: process oo7-daemon=yes
+NIRI_CAPTURE: process xdg-desktop-portal=yes
+NIRI_CAPTURE: process xdg-desktop-portal-gtk=yes
+NIRI_CAPTURE: grim_rc=0
+NIRI_CAPTURE: png_bytes=92719
+== ARCH WM TEST PASSED (niri)
+\end{lstlisting}
+The niri image was rebuilt as \texttt{target/arch/runix-desktop-niri.qcow2}
+(4.52\,GB).
+The helper, the optional accounts-daemon unit, an offline
+\texttt{oo7-0.7.3-2-x86\_64.pkg.tar.zst} package and an updated
+\texttt{README.txt} were copied into \texttt{/home/arch/runix/} on p6 so the
+user can inspect and run them from Arch.
+
+\section{Follow-up: Type=dbus, modules-load ordering and faster niri session}
+The user reported three follow-up problems: \texttt{keyd} still failed once even though
+\texttt{uinput} was in \texttt{/etc/modules-load.d}, \texttt{runixctl enable power-profiles-daemon}
+failed with \texttt{unsupported Type=dbus}, and the runix niri session was much slower
+than launching niri directly.
+
+\subsection{keyd race: modules-load started after keyd}
+runix starts units in graph order with alphabetical tie-breaking. With no
+ordering edges, \texttt{keyd.service} sorts before \texttt{modules-load.service}, so keyd
+could run before \texttt{systemd-modules-load} had modprobed \texttt{uinput}; keyd opened
+\texttt{/dev/uinput} too early and failed once, then later \texttt{modules-load.service}
+inserted \texttt{uinput} (visible in its \texttt{Recent Output}). \texttt{scripts/arch/modules-load.service}
+now declares:
+\begin{lstlisting}
+Before=udev.service sysctl.service keyd.service network.service seatd.service accounts-daemon.service docker.service containerd.service
+\end{lstlisting}
+so module-dependent services wait for the oneshot module load to finish. getty
+is intentionally not ordered after modules-load so the login prompt stays
+first.
+
+\subsection{Type=dbus}
+\texttt{Type=dbus} is a systemd readiness type that waits for a service to acquire a
+D-Bus name. runix has no D-Bus dependency in PID~1 (see VISION), so
+\texttt{crates/runix-core/src/units/mod.rs} now maps it to \texttt{ServiceType::Simple} with a
+warning (\texttt{Type=dbus mapped to simple}), just like \texttt{Type=idle} and \texttt{Type=exec}.
+\texttt{BusName=} is still parsed as an ignored directive warning. This allows units
+like Arch's \texttt{power-profiles-daemon.service} (which uses \texttt{Type=dbus} and
+\texttt{BusName=org.freedesktop.UPower.PowerProfiles}) to load and start instead of
+failing to parse. The parser test \texttt{type\_mapping\_and\_errors} now covers
+\texttt{Type=dbus}.
+
+\subsection{Why the niri session was slow and the new helper behavior}
+The initial \texttt{runix-niri-session.sh} waited up to 2.5~s for the PipeWire socket
+before execing niri, and started \texttt{xdg-desktop-portal}/\texttt{-gtk} without exporting
+\texttt{WAYLAND\_DISPLAY}. That made the GTK backend fail with \texttt{cannot open display} and
+caused repeated D-Bus activation attempts while DMS was starting. The helper now:
+\begin{itemize}[nosep]
+  \item starts all auxiliary services (PipeWire, PipeWire-Pulse, WirePlumber,
+        oo7-daemon, portals) in a background subshell and execs niri
+        immediately, with no blocking wait in the niri launch path;
+  \item waits for niri's \texttt{wayland-*} socket before starting the portals,
+        exports \texttt{WAYLAND\_DISPLAY}, and publishes it through
+        \texttt{dbus-update-activation-environment};
+  \item starts the optional polkit-gnome agent only with
+        \texttt{RUNIX\_NIRI\_POLKIT=1}.
+\end{itemize}
+In the KVM test, niri's own timestamps show 0.28~s from \texttt{starting version 26.04}
+to \texttt{listening on Wayland socket: wayland-1} (for example
+\texttt{08:08:51.116859Z} to \texttt{08:08:51.400913Z}), and the startup log no
+longer contains \texttt{xdg-desktop-portal-gtk: cannot open display}. The helper's job
+is only to prepare the session D-Bus and user-session daemons; PID~1 runix still
+starts only the system units.
+
+\subsection{Verification}
+\begin{lstlisting}
+cargo test / ./scripts/ci.sh             -> 166 Rust tests, LOCAL CI PASSED
+COMPOSITOR=niri ./scripts/virsh-arch-wm-test.sh -> ARCH WM TEST PASSED (niri)
+\end{lstlisting}
+The niri test result after the helper rewrite still includes:
+\begin{lstlisting}
+NIRI_CAPTURE: wayland_display=wayland-1
+NIRI_CAPTURE: process pipewire=yes
+NIRI_CAPTURE: process wireplumber=yes
+NIRI_CAPTURE: process oo7-daemon=yes
+NIRI_CAPTURE: process xdg-desktop-portal=yes
+NIRI_CAPTURE: process xdg-desktop-portal-gtk=yes
+NIRI_CAPTURE: grim_rc=0
+\end{lstlisting}
+
+\section{Follow-up: working D-Bus activation, NetworkManager and Bluetooth units, completion listing}
+\subsection{System bus switched to dbus-daemon for activation}
+The system bus was running \texttt{dbus-broker-launch}. Its manual page states
+that it activates all services as systemd units through
+\texttt{org.freedesktop.systemd1}; runix has no systemd. As a result:
+\begin{itemize}[nosep]
+  \item \texttt{org.freedesktop.hostname1} activation failed and
+        \texttt{NetworkManager} hung after
+        \texttt{monitoring kernel firmware directory '/lib/firmware'};
+  \item \texttt{accounts-daemon} could never be D-Bus activated (the DMS doctor
+        \texttt{accountsservice · Not available} warning);
+  \item other \texttt{/usr/share/dbus-1/system-services/*.service} services
+        could not be started on demand.
+\end{itemize}
+\texttt{scripts/arch/runix-dbus-broker.sh} now starts the classic
+\texttt{dbus-daemon} instead:
+\begin{lstlisting}
+/usr/bin/dbus-daemon --system --nofork --nopidfile &
+# wait for /run/dbus/system_bus_socket, chmod 0666, systemd-notify --ready
+\end{lstlisting}
+The unit name \texttt{dbus-broker.service} and script path are kept for
+compatibility with existing installs. \texttt{dbus-daemon} performs activation
+directly from the service files and grants execution through
+\texttt{/usr/lib/dbus-daemon-launch-helper}, so the image builders restore that
+helper to mode \texttt{4110}, group \texttt{dbus}, after the final
+\texttt{chown -R 0:0} (a plain \texttt{chown} had reset its group and made
+activation fail with \texttt{Permission denied}).
+
+\subsection{NetworkManager, Bluetooth and wpa\_supplicant units}
+New native units:
+\begin{itemize}[nosep]
+  \item \texttt{scripts/arch/NetworkManager.service}: \texttt{Type=simple},
+        \texttt{After=dbus-broker.service udev-trigger.service},
+        \texttt{ExecStart=/usr/bin/NetworkManager --no-daemon};
+  \item \texttt{scripts/arch/bluetooth.service}: \texttt{Type=simple},
+        creates \texttt{/var/lib/bluetooth} (0700) and
+        \texttt{/etc/bluetooth} (0755), runs
+        \texttt{/usr/lib/bluetooth/bluetoothd};
+  \item \texttt{scripts/arch/wpa\_supplicant.service}: runs
+        \texttt{wpa\_supplicant -u -s -O /run/wpa\_supplicant} for Wi-Fi with
+        NetworkManager.
+\end{itemize}
+The image package set now includes \texttt{networkmanager}, \texttt{bluez} and
+\texttt{bluez-utils}; Arch splits BlueZ into \texttt{bluez-libs} (libraries),
+\texttt{bluez} (daemon) and \texttt{bluez-utils} (\texttt{bluetoothctl} etc.),
+so having only \texttt{bluez-libs} is not enough.
+
+Enabling NetworkManager replaces the dhcpcd unit:
+\begin{lstlisting}[language=bash]
+sudo runixctl stop network.service
+sudo runixctl disable network.service
+sudo runixctl enable wpa_supplicant.service
+sudo runixctl enable NetworkManager.service
+sudo reboot
+# after reboot: nmcli device status
+\end{lstlisting}
+Enabling Bluetooth:
+\begin{lstlisting}[language=bash]
+sudo runixctl enable bluetooth.service
+sudo reboot
+# after reboot: bluetoothctl power on; bluetoothctl scan on
+\end{lstlisting}
+Both units must exist in \texttt{/etc/runix/system/} (the patcher/installer
+installs them; the failure \texttt{unit not found} happens when the name is
+misspelled or the unit file is absent).
+
+\subsection{Completion for installed units}
+The bash, zsh, fish and nushell completions now list both currently loaded
+units (from \texttt{runixctl status}) and installed \texttt{*.service} files
+from the runix/systemd unit directories, filtering template units containing
+\texttt{@}. This means \texttt{runixctl enable Net<TAB>} can suggest
+\texttt{NetworkManager.service} before it is loaded.
+
+\subsection{Verification}
+\begin{lstlisting}
+KVM test with dbus-daemon + NetworkManager enabled:
+  nmcli general status: connected / full
+  nmcli device status: eth0 ethernet connected "Wired connection 1"
+  ip -4 addr show eth0: inet 10.0.2.15/24
+  running: NetworkManager, bluetoothd, wpa_supplicant, dbus-daemon
+./scripts/ci.sh                          -> 166 Rust tests, LOCAL CI PASSED
+./scripts/virsh-arch-interactive-test.sh -> 50 PASS lines, INTERACTIVE TEST PASSED
+./scripts/virsh-arch-bootloader-test.sh  -> 45 PASS lines, BOOTLOADER TEST PASSED
+\end{lstlisting}
+The interactive VM test now includes
+\texttt{INTERACTIVE\_TEST: dbus activation ok}, which activates
+\texttt{org.freedesktop.Accounts} through the system bus without an
+accounts-daemon unit enabled.
+
+\section{Follow-up: NetworkManager polkit authorization and kitty memory}
+\subsection{NetworkManager: Not authorized to control networking}
+On the real laptop, DMS showed the Wi-Fi networks and failed to connect with
+\texttt{Failed to connect: Not authorized to control networking}.
+NetworkManager's polkit policy has
+\texttt{allow\_active=yes} for
+\texttt{org.freedesktop.NetworkManager.network-control},
+\texttt{wifi.scan} and \texttt{enable-disable-network}, but
+\texttt{settings.modify.system} is \texttt{auth\_admin\_keep}, and the
+upstream \texttt{org.freedesktop.NetworkManager.rules} only grants
+\texttt{settings.modify.system} to local \texttt{wheel} users. A VM test
+with a real tty1 login session (active on seat0, vc1) showed polkit still
+returned \texttt{auth\_admin} for \texttt{network-control} and rejected
+\texttt{enable-disable-network} / \texttt{nmcli networking off} because no
+active-session authorization was being applied and no polkit authentication
+agent was running in the niri session.
+Fix: install a wheel rule at
+\texttt{/usr/share/polkit-1/rules.d/49-runix-wheel-network.rules}:
+\begin{lstlisting}
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0 &&
+        subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});
+\end{lstlisting}
+This matches the existing upstream rule's intent (wheel users are already
+administrators via sudo) and does not require a graphical agent.
+Verified in a VM tty1 session with that rule installed:
+\texttt{pkcheck --action-id
+org.freedesktop.NetworkManager.enable-disable-network} and
+\texttt{network-control} both returned
+\texttt{polkit.result=yes} (exit 0).
+The image builders now also restore \texttt{/etc/polkit-1/rules.d} to group
+\texttt{polkitd} mode 0750 after the final \texttt{chown -R 0:0}
+(polkitd had logged \texttt{Permission denied} opening that directory).
+The rule is installed by the build script, installer and in-place patcher.
+
+\subsection{Kitty memory: 132 MiB across four processes}
+The System Monitor screenshot showed \texttt{kitty (4)} with 132.3\,MiB.
+The process tree is:
+\begin{lstlisting}
+kitty (4) 132.3 MiB
+  kitty  49.5 MiB   main GUI process
+  kitten 34.0 MiB   /usr/bin/kitten __atexit__     (boss.py Atexit worker)
+  fish   16.3 MiB   login shell
+  kitten 32.5 MiB   /usr/bin/kitten __watch_conf__ (boss.py config watcher)
+\end{lstlisting}
+Arch's kitty 0.51 splits \texttt{/usr/bin/kitty} (100\,KB Python launcher) and
+\texttt{/usr/bin/kitten} (31.5\,MB Go binary).
+Kitty unconditionally starts \texttt{kitten \_\_atexit\_\_} for cleanup and, with
+the default \texttt{auto\_reload\_config 0.1}, starts
+\texttt{kitten \_\_watch\_conf\_\_ <pid> <ms> <config paths...>} to auto-reload
+config changes. Each Go process maps its runtime and embedded data, so each
+\texttt{kitten} shows roughly 32--34\,MiB RSS.
+This is kitty's own package/runtime behavior, not a runix or Arch bug.
+To remove the config-watcher child (about 32\,MiB), add to
+\texttt{\textasciitilde/.config/kitty/kitty.conf}:
+\begin{lstlisting}
+auto_reload_config -1
+\end{lstlisting}
+The \texttt{\_\_atexit\_\_} helper and the main kitty/fish processes remain.
+Using \texttt{foot} (already installed) or another terminal would use less
+memory.
+
+\subsection{Verification and p6 files}
+\begin{itemize}[nosep]
+  \item \texttt{scripts/ci.sh}: 166 Rust tests, LOCAL CI PASSED.
+  \item VM polkit test (tty1 autologin as \texttt{arch}, active seat0/vc1):
+        without the rule \texttt{pkcheck network-control} returned
+        \texttt{auth\_admin} and \texttt{nmcli networking off} failed with
+        \texttt{Not authorized to enable/disable networking}; with the rule
+        both \texttt{pkcheck} actions returned \texttt{yes} (exit 0).
+  \item Rebuilt \texttt{target/arch/runix-desktop-interactive.qcow2}; verified
+        \texttt{/usr/share/polkit-1/rules.d/49-runix-wheel-network.rules} is
+        present inside the image.
+  \item Updated \texttt{/home/arch/runix/} on p6 with the rule, units,
+        helpers, offline package files and README, then unmounted p6.
+\end{itemize}
+
+\section{Real-hardware p6 log audit and PR \#4 review fixes}
+After booting the patched \texttt{p6} partition on real hardware, an audit of
+\texttt{/home/arch/latest.log}, tty1 photographs and
+\texttt{/home/arch/issues-screenshot/} surfaced three runix-side items and one
+browser-profile issue:
+\begin{itemize}[nosep]
+  \item \textbf{I-092 (\texttt{Type=dbus} ordering race):}
+        \texttt{power-profiles-daemon.service} was symlinked directly to the
+        upstream Arch unit (\texttt{Type=dbus},
+        \texttt{After=multi-user.target display-manager.target}). Because it
+        had no \texttt{After=dbus-broker.service}, it started alongside
+        \texttt{dbus-broker.service}, exited~1 before \texttt{READY=1}, and
+        auto-restarted 100\,ms later once the bus was ready. Instead of
+        patching the upstream unit, \texttt{runix-core} now records
+        \texttt{ServiceSection.is\_dbus} and \texttt{Supervisor} automatically
+        orders \texttt{Type=dbus} units \texttt{After=} the loaded system
+        D-Bus bus unit (\texttt{dbus.service}, \texttt{dbus-broker.service}, or
+        \texttt{dbus-daemon.service}) without introducing cycles against
+        explicit \texttt{Before=}/\texttt{After=}.
+  \item \textbf{I-093 (quiet \texttt{ignored directive} logging and tty1):}
+        The transient \texttt{power-profiles-daemon} failure overwrote the
+        \texttt{runix-arch login:} prompt on tty1 (same class as I-068), and
+        \texttt{runix.log\_level=warn} printed 30+ \texttt{ignored directive}
+        parser warnings on console. \texttt{Supervisor::log\_unit\_warnings}
+        now logs \texttt{ignored directive} lines at \texttt{info} so they
+        stay recorded in \texttt{/run/runix/runix.log} while keeping tty1
+        quiet at \texttt{runix.log\_level=warn}.
+  \item \textbf{I-094 (\texttt{vconsole} and D-Bus stub noise):}
+        Stock Arch \texttt{/usr/lib/udev/rules.d/90-vconsole.rules} invokes
+        \texttt{systemctl --no-block restart systemd-vconsole-setup.service}
+        for \texttt{vtcon0}/\texttt{vtcon1}, and \texttt{mkinitcpio} warned
+        that \texttt{consolefont} had no \texttt{FONT=} configured. The Arch
+        build, installer and patcher scripts now mask
+        \texttt{/etc/udev/rules.d/90-vconsole.rules} to \texttt{/dev/null},
+        and \texttt{build-arch-desktop.sh} drops the unused
+        \texttt{consolefont} hook. Non-fatal D-Bus activation attempts for
+        absent systemd daemons (\texttt{systemd1}, \texttt{hostname1},
+        \texttt{home1}, \texttt{resolve1}, \texttt{locale1}) are expected and
+        harmless.
+  \item \textbf{I-095 (\texttt{Brave-Origin} search, non-runix):}
+        The normal \texttt{Brave-Origin} profile stalled on
+        \texttt{google.com/search} while a private window and Firefox both
+        worked; no custom DNS, proxy or third-party extensions were present in
+        the profile config, pointing to stale site data/cache/service worker in
+        \texttt{\textasciitilde/.config/BraveSoftware/Brave-Origin/Default/}.
+  \item \textbf{PR \#4 review fixes:}
+        \texttt{runixctl} now honours \texttt{NO\_COLOR} via
+        \texttt{should\_use\_color} and avoids double \texttt{strip\_ansi} for
+        \texttt{StatusUnit}. \texttt{Supervisor::fail\_start} now accepts
+        \texttt{Option<ChildExit>} so \texttt{ExecStartPre} failures preserve
+        their exit code/signal while spawn errors and timeouts continue passing
+        \texttt{None} (avoiding stale exit codes from prior runs). Positional
+        parsing in \texttt{render\_status\_unit} is logged as backlog item
+        I-096.
+\end{itemize}
+
 \section{Remaining gaps}
 \begin{itemize}[nosep]
-  \item \texttt{.socket} activation is still not implemented (D-027), so
-        Docker/containerd/sshd are still auto-started in the background rather
-        than lazily on first use. They now start after getty has been
-        dispatched, run quietly, and do not block the login prompt. On-demand
-        startup via \texttt{runixctl start} already works if a deployment
-        disables them.
+  \item Minimal \texttt{.socket} activation is now implemented (D-056,
+        \texttt{crates/runix/src/sockets.rs}), though Docker/containerd/sshd
+        are still enabled directly in the Arch desktop image rather than
+        switched to socket-activated boot. \texttt{.timer} units remain
+        deferred (I-003).
   \item The exact real-hardware getty loop could not be reproduced in QEMU
         (QEMU's agetty stayed alive); the fix removes the non-canonical
         \texttt{/dev/null} stdin setup and matches systemd's
@@ -880,6 +1323,6 @@ the unit again clears the previous retained output.
 \noindent Getty now runs on a real controlling tty with no daemon
 dependencies, and is the first unit dispatched. Background daemons run quietly
 and no longer flood the console. The login path was verified both by the
-automated 44-assertion VM test and by an actual \texttt{root}/\texttt{runix}
+automated 49-assertion VM test and by an actual \texttt{root}/\texttt{runix}
 login on tty1; the UEFI systemd-boot disk test still passes.
 \end{document}

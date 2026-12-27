@@ -96,6 +96,8 @@ Without
 arguments, if the enabled directory has entries those units are loaded;
 otherwise every concrete
 .B *.service
+and
+.B *.socket
 file in the unit search directories is loaded and started in graph order.
 .SH UNIT SEARCH PATH
 When
@@ -199,6 +201,24 @@ Service logs can also be discarded per unit with
 .B StandardOutput=null
 and
 .BR StandardError=null .
+.TP
+.B RUNIX_LOG_FILE
+Persistent log file path (default
+.I /run/runix/runix.log
+in PID 1 mode; disabled in subreaper mode unless set).
+The kernel command line option
+.B runix.log_file=
+overrides this value (set to
+.BR none ,
+.BR off ,
+or empty to disable).
+All messages at
+.B info
+and above (including service output) are appended even when console output is
+restricted to
+.BR warn .
+When the file exceeds 4 MiB it rotates to
+.IR <path>.1 .
 .SH FILES
 .TP
 .I /etc/runix/system
@@ -210,6 +230,11 @@ Directory of enabled-unit symlinks.
 .I /run/runix/control.sock
 Control socket served to
 .BR runixctl (1).
+.TP
+.I /run/runix/runix.log
+Default persistent log sink in PID 1 mode (rotates to
+.I /run/runix/runix.log.1
+at 4 MiB).
 .TP
 .I /run/runix/notify/<unit>.sock
 Per-unit NOTIFY_SOCKET datagram sockets (Type=notify units).

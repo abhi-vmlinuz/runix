@@ -114,7 +114,7 @@ require "BOOT_TEST: cgroup ok boot-demo.service"
 require "sent cgroup.kill to boot-demo.service"
 require "control socket listening: /run/runix/control.sock"
 require "BOOT_TEST: runixctl status ok"
-require "BOOT_TEST: status: boot-demo.service state=running pid="
+require "BOOT_TEST: status: boot-demo.service  running  "
 
 if [ "$missing" -ne 0 ]; then
     echo "== BOOT TEST FAILED" >&2

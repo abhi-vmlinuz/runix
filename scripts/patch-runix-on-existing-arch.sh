@@ -55,15 +55,25 @@ install -Dm0755 "$RUNIXCTL_BIN" "$TARGET/usr/bin/runixctl"
 "$ROOT_DIR/scripts/install-docs.sh" "$TARGET"
 
 echo "== updating runix units and helper scripts"
-for unit in journald dbus-broker modules-load sysctl udev udev-trigger elogind \
-    polkit control-socket-perms containerd docker network; do
+for unit in dbus-broker modules-load sysctl udev udev-trigger elogind \
+    accounts-daemon polkit control-socket-perms containerd docker network \
+    bluetooth wpa_supplicant; do
     install -m0644 "$ROOT_DIR/scripts/arch/$unit.service" "$SYSTEM_DIR/$unit.service"
 done
+# Remove obsolete journald symlink if present from an older install.
+rm -f "$TARGET/etc/runix/enabled/journald.service" "$SYSTEM_DIR/journald.service"
+install -m0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$SYSTEM_DIR/NetworkManager.service"
 install -m0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
 install -m0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$TARGET/usr/local/bin/runix-dbus-broker"
+install -m0755 "$ROOT_DIR/scripts/arch/runix-modules-load.sh" "$TARGET/usr/local/bin/runix-modules-load"
 install -m0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$TARGET/usr/local/bin/runix-network"
 install -m0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$TARGET/usr/local/bin/runix-sync-boot"
+install -m0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$TARGET/usr/local/bin/runix-niri-session"
 install -m0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$TARGET/etc/pacman.d/hooks/95-runix-esp-sync.hook"
+install -Dm0644 "$ROOT_DIR/scripts/arch/49-runix-wheel-network.rules" "$TARGET/usr/share/polkit-1/rules.d/49-runix-wheel-network.rules"
+mkdir -p "$TARGET/etc/udev/rules.d"
+# Mask systemd's vconsole udev rule so vtcon add events do not invoke systemctl.
+ln -sf /dev/null "$TARGET/etc/udev/rules.d/90-vconsole.rules"
 install -m0644 "$ROOT_DIR/scripts/arch/modules-dev.conf" "$TARGET/etc/modules-load.d/runix-dev.conf"
 printf 'uinput\n' > "$TARGET/etc/modules-load.d/runix-uinput.conf"
 
