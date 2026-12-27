@@ -1,0 +1,44 @@
+name = 'runix'
+forge = 'github'
+owner = 'abhi-vmlinuz'
+repo = 'runix'
+
+[build]
+adapter = 'generic'
+command = './scripts/build-musl.sh && cp target/x86_64-unknown-linux-musl/release/runix target/x86_64-unknown-linux-musl/release/runixctl "$OUT_DIR/"'
+asset = ''
+targets = ['linux/amd64']
+env = []
+bins = ['runix', 'runixctl']
+
+[version]
+ldflags = ''
+
+[[version.files]]
+path = 'crates/runix/Cargo.toml'
+pattern = 'version = "{{version}}"'
+section = 'package'
+
+[[version.files]]
+path = 'crates/runix-core/Cargo.toml'
+pattern = 'version = "{{version}}"'
+section = 'package'
+
+[[version.files]]
+path = 'crates/runixctl/Cargo.toml'
+pattern = 'version = "{{version}}"'
+section = 'package'
+
+[payload]
+files = ['README.md', 'docs/README.md', 'docs/CLI.md', 'man', 'completions']
+install = ''
+
+[sign]
+key = ''
+
+[package]
+formats = ['tar.gz']
+maintainer = 'Abhishek Vincent'
+description = 'Minimal static-musl Linux init system and service supervisor in Rust'
+license = ''
+homepage = 'https://github.com/abhi-vmlinuz/runix'
