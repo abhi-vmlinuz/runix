@@ -292,6 +292,13 @@ logs a warning and is treated as
 .B WantedBy=
 Target name recorded for enablement metadata (the enabled directory is the
 actual source of truth for what starts).
+.TP
+.B Also=
+Space-separated list of additional units enabled alongside this unit when
+running
+.BR "runixctl enable" .
+Supports specifier expansion inside template units (for example
+.BR Also=app@%i.socket ).
 .SH COMMAND EXPANSION
 .TP
 Specifiers

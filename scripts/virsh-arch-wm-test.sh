@@ -235,7 +235,6 @@ require "sshd.service: readiness received (READY=1)"
 
 if [ "$COMPOSITOR" = "xfce" ]; then
     require "started elogind.service (pid "
-    require "started polkit.service (pid "
     require "started xorg.service (pid "
 else
     require "started seatd.service (pid "

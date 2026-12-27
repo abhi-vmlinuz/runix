@@ -305,16 +305,21 @@ runixctl restart <UNIT>
 Required argument: one unit name. Requests stop followed by start
 (asynchronous). Response: `<unit>: restart requested`.
 
-### `runixctl enable <UNIT>`
+### `runixctl enable [--now] <UNIT>`
 
 ```
-runixctl enable <UNIT>
+runixctl enable [--now] <UNIT>
 ```
 
-Required argument: one unit name. Creates an enabled-unit symlink in the
-enabled directory pointing at the resolved unit file, and loads the unit into
-the running supervisor so it can be started immediately without rebooting.
-Response: `enabled <unit> -> <resolved path>`.
+Required argument: one unit name (including instantiated `@` templates such as
+`getty@tty2.service`; bare templates like `getty@.service` are rejected).
+Creates an enabled-unit symlink in the enabled directory pointing at the
+resolved unit file, loads the unit into the running supervisor, and recursively
+enables any concrete units listed in `[Install] Also=` (missing `Also=` units
+emit a warning line without failing the primary enable). Response: one
+`enabled <unit> -> <resolved path>` line per enabled unit.
+
+With `--now`, `runixctl` sends `START <UNIT>` immediately after enabling.
 
 ### `runixctl disable <UNIT>`
 

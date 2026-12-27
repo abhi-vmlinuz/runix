@@ -323,6 +323,8 @@ impl Default for ServiceSection {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InstallSection {
     pub wanted_by: Vec<String>,
+    /// Additional units enabled alongside this unit (`Also=`).
+    pub also: Vec<String>,
 }
 
 /// Errors from parsing a unit file.
@@ -627,6 +629,7 @@ struct RawUnit {
     saw_socket_section: bool,
     socket: SocketSection,
     wanted_by: Vec<String>,
+    also: Vec<String>,
     warnings: Vec<String>,
 }
 
@@ -674,6 +677,7 @@ impl RawUnit {
             saw_socket_section: false,
             socket: SocketSection::default(),
             wanted_by: Vec::new(),
+            also: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -960,6 +964,7 @@ impl RawUnit {
     ) -> Result<(), ParseError> {
         match key {
             "WantedBy" => apply_list(&mut self.wanted_by, value),
+            "Also" => apply_list(&mut self.also, value),
             other => self
                 .warnings
                 .push(format!("ignored directive [Install] {other}")),
@@ -1064,6 +1069,7 @@ impl RawUnit {
         let requires = compile_unit_list(&self.requires, &specs);
         let wants = compile_unit_list(&self.wants, &specs);
         let wanted_by = compile_unit_list(&self.wanted_by, &specs);
+        let also = compile_unit_list(&self.also, &specs);
         let condition_path_exists = self
             .condition_path_exists
             .iter()
@@ -1159,7 +1165,7 @@ impl RawUnit {
                 tty_path: self.tty_path.map(|v| specs.expand(&v)),
             },
             socket,
-            install: InstallSection { wanted_by },
+            install: InstallSection { wanted_by, also },
             warnings,
         })
     }
@@ -1830,5 +1836,16 @@ Accept=yes
                 .iter()
                 .any(|w| w.contains("Accept=yes is not supported"))
         );
+    }
+
+    #[test]
+    fn install_also_parses_expands_and_resets() {
+        let unit = parse_unit(
+            "demo@foo.service",
+            "[Service]\nExecStart=/bin/true\n[Install]\nAlso=old.socket\nAlso=\nAlso=demo@%i.socket helper.service\n",
+        )
+        .unwrap();
+        assert_eq!(unit.install.also, vec!["demo@foo.socket", "helper.service"]);
+        assert!(unit.warnings.is_empty(), "{:?}", unit.warnings);
     }
 }

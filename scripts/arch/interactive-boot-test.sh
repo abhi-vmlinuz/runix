@@ -467,6 +467,52 @@ else
 fi
 rm -f /etc/runix/system/runix-reloadtest.service /tmp/runix-reload.pid
 
+# Verify runixctl enable --now, @ template instantiation, and [Install] Also=.
+cat > /etc/runix/system/runix-tmpl@.service <<'EOF'
+[Unit]
+Description=Template enable test %i
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo %i > /tmp/runix-tmpl-instance'
+
+[Install]
+Also=runix-tmpl-companion@%i.service
+EOF
+cat > /etc/runix/system/runix-tmpl-companion@.service <<'EOF'
+[Unit]
+Description=Template Also companion %i
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+EOF
+rm -f /tmp/runix-tmpl-instance /etc/runix/enabled/runix-tmpl@probe.service /etc/runix/enabled/runix-tmpl-companion@probe.service
+if ! /bin/runixctl enable runix-tmpl@.service >/dev/null 2>&1 \
+    && /bin/runixctl enable --now runix-tmpl@probe.service >/tmp/tmpl-enable.log 2>&1; then
+    i=0
+    while [ "$i" -lt 30 ] && [ ! -s /tmp/runix-tmpl-instance ]; do
+        i=$((i + 1))
+        sleep 0.1
+    done
+    if [ -L /etc/runix/enabled/runix-tmpl@probe.service ] \
+        && [ -L /etc/runix/enabled/runix-tmpl-companion@probe.service ] \
+        && [ "$(cat /tmp/runix-tmpl-instance 2>/dev/null || true)" = "probe" ]; then
+        echo "INTERACTIVE_TEST: enable --now/template/also ok"
+    else
+        echo "INTERACTIVE_TEST: enable --now/template/also FAILED"
+        cat /tmp/tmpl-enable.log 2>/dev/null | sed 's/^/INTERACTIVE_TEST: tmpl: /'
+        status=1
+    fi
+else
+    echo "INTERACTIVE_TEST: enable --now/template/also FAILED (command)"
+    cat /tmp/tmpl-enable.log 2>/dev/null | sed 's/^/INTERACTIVE_TEST: tmpl: /'
+    status=1
+fi
+/bin/runixctl disable runix-tmpl@probe.service >/dev/null 2>&1 || true
+/bin/runixctl disable runix-tmpl-companion@probe.service >/dev/null 2>&1 || true
+rm -f /etc/runix/system/runix-tmpl@.service /etc/runix/system/runix-tmpl-companion@.service /tmp/runix-tmpl-instance /tmp/tmpl-enable.log
+
 if [ "$status" -eq 0 ]; then
     echo "INTERACTIVE_TEST: PASSED"
 else

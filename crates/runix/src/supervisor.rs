@@ -1073,12 +1073,14 @@ impl Supervisor {
                 }
             }
             Request::Enable(unit) => {
-                let name = runix_core::units::normalize_unit_name(unit);
-                let Some(path) = self.loader.find_unit_file(&name) else {
-                    return Response::Err(format!("unit not found: {name}"));
-                };
-                if let Err(err) = self.ensure_unit_loaded(&name) {
-                    return Response::Err(err);
+                let primary = runix_core::units::normalize_unit_name(unit);
+                if is_bare_template_name(&primary) {
+                    return Response::Err(format!(
+                        "cannot enable template unit {primary} without an instance name"
+                    ));
+                }
+                if self.loader.find_unit_file(&primary).is_none() {
+                    return Response::Err(format!("unit not found: {primary}"));
                 }
                 if let Err(err) = std::fs::create_dir_all(&self.enabled_dir) {
                     return Response::Err(format!(
@@ -1086,13 +1088,61 @@ impl Supervisor {
                         self.enabled_dir.display()
                     ));
                 }
-                let link = self.enabled_dir.join(&name);
-                let _ = std::fs::remove_file(&link);
-                let target = std::fs::canonicalize(&path).unwrap_or(path);
-                match symlink(&target, &link) {
-                    Ok(()) => Response::Ok(vec![format!("enabled {name} -> {}", target.display())]),
-                    Err(err) => Response::Err(format!("cannot enable {name}: {err}")),
+                let mut queue = VecDeque::from([primary.clone()]);
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                while let Some(name) = queue.pop_front() {
+                    if !seen.insert(name.clone()) {
+                        continue;
+                    }
+                    if is_bare_template_name(&name) {
+                        log::warn(format_args!(
+                            "{primary}: skipping bare template in Also=: {name}"
+                        ));
+                        out.push(format!("warning: Also= bare template skipped: {name}"));
+                        continue;
+                    }
+                    let Some(path) = self.loader.find_unit_file(&name) else {
+                        if name == primary {
+                            return Response::Err(format!("unit not found: {name}"));
+                        }
+                        log::warn(format_args!("{primary}: Also= unit not found: {name}"));
+                        out.push(format!("warning: Also= unit not found: {name}"));
+                        continue;
+                    };
+                    if let Err(err) = self.ensure_unit_loaded(&name) {
+                        if name == primary {
+                            return Response::Err(err);
+                        }
+                        log::warn(format_args!("{primary}: cannot load Also= {name}: {err}"));
+                        out.push(format!("warning: cannot load Also= {name}: {err}"));
+                        continue;
+                    }
+                    let link = self.enabled_dir.join(&name);
+                    let _ = std::fs::remove_file(&link);
+                    let target = std::fs::canonicalize(&path).unwrap_or(path);
+                    match symlink(&target, &link) {
+                        Ok(()) => {
+                            out.push(format!("enabled {name} -> {}", target.display()));
+                            if let Some(svc) = self.services.get(&name) {
+                                for also in &svc.unit.install.also {
+                                    let dep = runix_core::units::normalize_unit_name(also);
+                                    if !seen.contains(&dep) {
+                                        queue.push_back(dep);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if name == primary {
+                                return Response::Err(format!("cannot enable {name}: {err}"));
+                            }
+                            log::warn(format_args!("{primary}: cannot enable Also= {name}: {err}"));
+                            out.push(format!("warning: cannot enable Also= {name}: {err}"));
+                        }
+                    }
                 }
+                Response::Ok(out)
             }
             Request::Disable(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);
@@ -2382,6 +2432,12 @@ fn handle_service_exit(service: &mut Service, now: Instant, successful: bool) {
     }
 }
 
+/// True when `name` is a template unit without an instance (`foo@.service`,
+/// `foo@.socket`).
+fn is_bare_template_name(name: &str) -> bool {
+    name.ends_with("@.service") || name.ends_with("@.socket")
+}
+
 /// Log unit parse warnings. Unknown/ignored directives are sent at `info` so
 /// they stay in `/run/runix/runix.log` without flooding `tty1` at
 /// `runix.log_level=warn`; semantic mapping warnings remain at `warn`.
@@ -3182,5 +3238,99 @@ mod tests {
         assert_eq!(service.state, ServiceState::Failed);
         assert_eq!(service.last_exit, Some(ChildExit::Exited(23)));
         assert!(service.last_exit_at.is_some());
+    }
+
+    #[test]
+    fn enable_handles_templates_also_and_rejects_bare_template() {
+        let base = std::env::temp_dir().join(format!(
+            "runix-enable-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let unit_dir = base.join("units");
+        let enabled_dir = base.join("enabled");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::write(
+            unit_dir.join("app@.service"),
+            "[Service]\nExecStart=/bin/echo %i\n[Install]\nAlso=app@%i.socket missing.service\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unit_dir.join("app@.socket"),
+            "[Socket]\nListenStream=/run/app-%i.sock\n[Install]\nAlso=app@%i.service\n",
+        )
+        .unwrap();
+
+        let loader = UnitLoader::new(vec![unit_dir.clone()]);
+        let mut sup = Supervisor::new(Vec::new(), None, loader, enabled_dir.clone()).unwrap();
+        let mut rt = Runtime {
+            children: ChildTable::new(),
+            logs: LogRegistry::new(),
+            epoll: rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC)
+                .unwrap(),
+            notify: NotifyRegistry::new(RunMode::Subreaper),
+            sockets: SocketRegistry::new(),
+            stop_grace: Duration::from_secs(1),
+        };
+
+        // Bare template without instance must fail.
+        let bare = sup.handle_request(
+            &Request::Enable("app@.service".into()),
+            &mut rt,
+            Instant::now(),
+        );
+        assert!(matches!(bare, Response::Err(_)), "{bare:?}");
+
+        // Concrete instance enables itself + expanded Also= socket without looping
+        // on the reciprocal Also=, and warns on missing Also=.
+        let resp = sup.handle_request(
+            &Request::Enable("app@demo.service".into()),
+            &mut rt,
+            Instant::now(),
+        );
+        let Response::Ok(lines) = resp else {
+            panic!("expected Ok, got {resp:?}");
+        };
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("enabled app@demo.service -> ")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("enabled app@demo.socket -> ")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Also= unit not found: missing.service")),
+            "{lines:?}"
+        );
+        assert!(enabled_dir.join("app@demo.service").is_symlink());
+        assert!(enabled_dir.join("app@demo.socket").is_symlink());
+
+        // Reloading via enabled_dir instantiates %i = demo cleanly.
+        let cfg = Config {
+            unit_dirs: vec![unit_dir.clone()],
+            enabled_dir: Some(enabled_dir.clone()),
+            ..Config::default()
+        };
+        let loaded = load_units(&UnitLoader::new(vec![unit_dir]), &cfg, &enabled_dir).unwrap();
+        let names: Vec<&str> = loaded.iter().map(|u| u.name.as_str()).collect();
+        assert!(names.contains(&"app@demo.service"), "{names:?}");
+        assert!(names.contains(&"app@demo.socket"), "{names:?}");
+        let sock = loaded.iter().find(|u| u.name == "app@demo.socket").unwrap();
+        assert_eq!(
+            sock.socket.as_ref().unwrap().listen_stream,
+            vec!["/run/app-demo.sock"]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
