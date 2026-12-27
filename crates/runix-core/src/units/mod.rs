@@ -100,6 +100,10 @@ pub struct SocketSection {
     pub service: Option<String>,
     /// Octal mode applied to created Unix sockets (e.g. `0o660`, `0o666`).
     pub socket_mode: Option<u32>,
+    /// Owner user applied to created Unix sockets (`SocketUser=`).
+    pub socket_user: Option<String>,
+    /// Owner group applied to created Unix sockets (`SocketGroup=`).
+    pub socket_group: Option<String>,
     /// Octal mode applied to created parent directories (default `0o755`).
     pub directory_mode: Option<u32>,
     /// Listen backlog for stream sockets (default `128`).
@@ -131,6 +135,8 @@ pub struct UnitSection {
     pub wants: Vec<String>,
     /// `ConditionPathExists=` preconditions (all must pass to start the unit).
     pub condition_path_exists: Vec<PathCondition>,
+    /// `ConditionPathIsDirectory=` preconditions (all must pass to start the unit).
+    pub condition_path_is_directory: Vec<PathCondition>,
     /// `StartLimitBurst=` override (defaults to `runix_core::state::START_LIMIT_BURST`).
     pub start_limit_burst: Option<usize>,
     /// `StartLimitIntervalSec=` override (defaults to
@@ -595,6 +601,7 @@ struct RawUnit {
     requires: Vec<String>,
     wants: Vec<String>,
     condition_path_exists: Vec<String>,
+    condition_path_is_directory: Vec<String>,
     start_limit_burst: Option<usize>,
     start_limit_interval: Option<Duration>,
     service_type: ServiceType,
@@ -643,6 +650,7 @@ impl RawUnit {
             requires: Vec::new(),
             wants: Vec::new(),
             condition_path_exists: Vec::new(),
+            condition_path_is_directory: Vec::new(),
             start_limit_burst: None,
             start_limit_interval: None,
             service_type: ServiceType::Simple,
@@ -700,6 +708,13 @@ impl RawUnit {
                     self.condition_path_exists.clear();
                 } else {
                     self.condition_path_exists.push(value.to_string());
+                }
+            }
+            "ConditionPathIsDirectory" => {
+                if value.is_empty() {
+                    self.condition_path_is_directory.clear();
+                } else {
+                    self.condition_path_is_directory.push(value.to_string());
                 }
             }
             "StartLimitBurst" => {
@@ -814,6 +829,8 @@ impl RawUnit {
             "TimeoutStartSec" => {
                 self.timeout_start = if value.is_empty() {
                     None
+                } else if value.eq_ignore_ascii_case("infinity") {
+                    Some(Duration::ZERO)
                 } else {
                     Some(
                         parse_timespan(value).map_err(|_| ParseError::InvalidTimeout {
@@ -827,6 +844,8 @@ impl RawUnit {
             "TimeoutStopSec" => {
                 self.timeout_stop = if value.is_empty() {
                     None
+                } else if value.eq_ignore_ascii_case("infinity") {
+                    Some(Duration::ZERO)
                 } else {
                     Some(
                         parse_timespan(value).map_err(|_| ParseError::InvalidTimeout {
@@ -949,6 +968,8 @@ impl RawUnit {
                 }
             }
             "FileDescriptorName" => self.socket.file_descriptor_name = non_empty(value),
+            "SocketUser" => self.socket.socket_user = non_empty(value),
+            "SocketGroup" => self.socket.socket_group = non_empty(value),
             other => self
                 .warnings
                 .push(format!("ignored directive [Socket] {other}")),
@@ -1070,31 +1091,9 @@ impl RawUnit {
         let wants = compile_unit_list(&self.wants, &specs);
         let wanted_by = compile_unit_list(&self.wanted_by, &specs);
         let also = compile_unit_list(&self.also, &specs);
-        let condition_path_exists = self
-            .condition_path_exists
-            .iter()
-            .filter_map(|raw| {
-                let expanded = specs.expand(raw);
-                let trimmed = expanded.trim();
-                let (trigger, rest) = match trimmed.strip_prefix('|') {
-                    Some(rest) => (true, rest.trim()),
-                    None => (false, trimmed),
-                };
-                let (negated, path) = match rest.strip_prefix('!') {
-                    Some(rest) => (true, rest.trim()),
-                    None => (false, rest),
-                };
-                if path.is_empty() {
-                    None
-                } else {
-                    Some(PathCondition {
-                        path: path.to_string(),
-                        negated,
-                        trigger,
-                    })
-                }
-            })
-            .collect();
+        let condition_path_exists = compile_path_conditions(&self.condition_path_exists, &specs);
+        let condition_path_is_directory =
+            compile_path_conditions(&self.condition_path_is_directory, &specs);
         let socket = if self.saw_socket_section || self.name.ends_with(".socket") {
             let mut s = self.socket;
             s.listen_stream = s
@@ -1108,6 +1107,8 @@ impl RawUnit {
                 .map(|v| specs.expand(&v))
                 .collect();
             s.service = s.service.map(|v| specs.expand(&v));
+            s.socket_user = s.socket_user.map(|v| specs.expand(&v));
+            s.socket_group = s.socket_group.map(|v| specs.expand(&v));
             s.file_descriptor_name = s.file_descriptor_name.map(|v| specs.expand(&v));
             Some(s)
         } else {
@@ -1130,6 +1131,7 @@ impl RawUnit {
                 requires,
                 wants,
                 condition_path_exists,
+                condition_path_is_directory,
                 start_limit_burst: self.start_limit_burst,
                 start_limit_interval: self.start_limit_interval,
             },
@@ -1169,6 +1171,33 @@ impl RawUnit {
             warnings,
         })
     }
+}
+
+fn compile_path_conditions(raw_list: &[String], specs: &Specifiers) -> Vec<PathCondition> {
+    raw_list
+        .iter()
+        .filter_map(|raw| {
+            let expanded = specs.expand(raw);
+            let trimmed = expanded.trim();
+            let (trigger, rest) = match trimmed.strip_prefix('|') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, trimmed),
+            };
+            let (negated, path) = match rest.strip_prefix('!') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, rest),
+            };
+            if path.is_empty() {
+                None
+            } else {
+                Some(PathCondition {
+                    path: path.to_string(),
+                    negated,
+                    trigger,
+                })
+            }
+        })
+        .collect()
 }
 
 fn expand_string_list(items: &[String], specs: &Specifiers) -> Vec<String> {
@@ -1847,5 +1876,33 @@ Accept=yes
         .unwrap();
         assert_eq!(unit.install.also, vec!["demo@foo.socket", "helper.service"]);
         assert!(unit.warnings.is_empty(), "{:?}", unit.warnings);
+    }
+
+    #[test]
+    fn upstream_docker_bluetooth_directives_parse() {
+        let sock = parse_unit(
+            "docker.socket",
+            "[Socket]\nListenStream=/run/docker.sock\nSocketMode=0660\nSocketUser=root\nSocketGroup=docker\n",
+        )
+        .unwrap();
+        let s = sock.socket.as_ref().unwrap();
+        assert_eq!(s.socket_user.as_deref(), Some("root"));
+        assert_eq!(s.socket_group.as_deref(), Some("docker"));
+        assert_eq!(s.socket_mode, Some(0o660));
+        assert!(sock.warnings.is_empty(), "{:?}", sock.warnings);
+
+        let svc = parse_unit(
+            "docker.service",
+            "[Unit]\nConditionPathIsDirectory=/sys/class/bluetooth\n[Service]\nTimeoutStartSec=0\nTimeoutStopSec=infinity\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        assert_eq!(svc.unit.condition_path_is_directory.len(), 1);
+        assert_eq!(
+            svc.unit.condition_path_is_directory[0].path,
+            "/sys/class/bluetooth"
+        );
+        assert_eq!(svc.service.timeout_start, Some(Duration::ZERO));
+        assert_eq!(svc.service.timeout_stop, Some(Duration::ZERO));
+        assert!(svc.warnings.is_empty(), "{:?}", svc.warnings);
     }
 }

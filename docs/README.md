@@ -122,9 +122,9 @@ Each init system optimizes for a different set of constraints. The table compare
 
 On Arch Linux, `runix` runs upstream package units directly wherever possible:
 
-- **Running directly from `/usr/lib/systemd/system/`:** `power-profiles-daemon.service`, `sshd.service`, `sshdgenkeys.service`, `keyd.service`.
+- **Running directly from `/usr/lib/systemd/system/`:** `power-profiles-daemon.service`, `sshd.service`, `sshdgenkeys.service`, `keyd.service`, `containerd.service`, `docker.service`, `docker.socket`, and `bluetooth.service`.
 - **D-Bus activated on demand (no unit enabled in `runix`):** `polkitd`, `accounts-daemon`, `upowerd`, `nm-dispatcher`.
-- **Minimal distro glue in `scripts/arch/`:** `dbus-broker.service` (classic `dbus-daemon`), `elogind.service`, `udev.service`, `udev-trigger.service`, `modules-load.service` (`runix-modules-load.sh`), `sysctl.service`, `user-runtime-dir.service`, `control-socket-perms.service`, `getty-tty1.service`, and fallback `network.service` (when NetworkManager is not used).
+- **Minimal distro glue in `scripts/arch/`:** `dbus-broker.service` (classic `dbus-daemon`), `elogind.service`, `udev.service`, `udev-trigger.service`, `modules-load.service` (`runix-modules-load.sh`), `sysctl.service`, `user-runtime-dir.service`, `control-socket-perms.service`, `getty-tty1.service`, `NetworkManager.service` (upstream unit also lists `Also=NetworkManager-wait-online.service`, which waits for `nm-online`; `Also=NetworkManager-dispatcher.service` is automatically skipped by `runixctl enable` because it has a direct D-Bus launcher), `wpa_supplicant.service`, and fallback `network.service` (when NetworkManager is not used).
 
 ## Known gaps
 

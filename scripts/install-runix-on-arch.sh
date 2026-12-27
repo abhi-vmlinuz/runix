@@ -106,8 +106,6 @@ install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$SYSTEM_DIR/udev.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$SYSTEM_DIR/udev-trigger.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$SYSTEM_DIR/elogind.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$SYSTEM_DIR/control-socket-perms.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/containerd.service" "$SYSTEM_DIR/containerd.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/docker.service" "$SYSTEM_DIR/docker.service"
 install -m 0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$SYSTEM_DIR/getty-tty1.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$SYSTEM_DIR/network.service"
@@ -158,7 +156,6 @@ ExecStart=/usr/lib/iwd/iwd
 EOF
 
 install -m 0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$SYSTEM_DIR/NetworkManager.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/bluetooth.service" "$SYSTEM_DIR/bluetooth.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/wpa_supplicant.service" "$SYSTEM_DIR/wpa_supplicant.service"
 install -Dm0644 "$ROOT_DIR/scripts/arch/49-runix-wheel-network.rules" "$(in_target /usr/share/polkit-1/rules.d/49-runix-wheel-network.rules)"
 
@@ -209,7 +206,7 @@ EOF
 
 echo "== configuring enabled units in $ENABLED_DIR"
 # Remove only runix-managed entries, then recreate the selected set.
-MANAGED_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service network.service iwd.service NetworkManager.service wpa_supplicant.service bluetooth.service containerd.service docker.service niri.service sway.service getty-tty1.service sshdgenkeys.service sshd.service"
+MANAGED_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service network.service iwd.service NetworkManager.service wpa_supplicant.service bluetooth.service containerd.service docker.service docker.socket niri.service sway.service getty-tty1.service sshdgenkeys.service sshd.service"
 for unit in $MANAGED_UNITS; do
     rm -f "$ENABLED_DIR/$unit"
 done
@@ -241,8 +238,11 @@ if [ -f "$(in_target /usr/lib/systemd/system/sshd.service)" ] || [ -f "$(in_targ
     ln -sfn "/usr/lib/systemd/system/sshdgenkeys.service" "$ENABLED_DIR/sshdgenkeys.service"
 fi
 if [ -x "$(in_target /usr/bin/dockerd)" ] && [ -x "$(in_target /usr/bin/containerd)" ]; then
-    enable_unit containerd.service
-    enable_unit docker.service
+    ln -sfn "/usr/lib/systemd/system/containerd.service" "$ENABLED_DIR/containerd.service"
+    ln -sfn "/usr/lib/systemd/system/docker.service" "$ENABLED_DIR/docker.service"
+    if [ -f "$(in_target /usr/lib/systemd/system/docker.socket)" ]; then
+        ln -sfn "/usr/lib/systemd/system/docker.socket" "$ENABLED_DIR/docker.socket"
+    fi
 fi
 if [ -x "$(in_target /usr/sbin/niri)" ] || [ -x "$(in_target /usr/bin/niri)" ]; then
     enable_unit niri.service

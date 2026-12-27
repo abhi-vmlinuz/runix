@@ -103,7 +103,14 @@ expanded to the running main PID (response is
 Create an enabled-unit symlink in the enabled directory pointing at the
 resolved unit file, load the unit into the running supervisor, and recursively
 enable any concrete units listed in
-.B [Install] Also=.
+.B [Install] Also=
+(skipping
+.B Also=
+companions that already have a direct
+.B Exec=
+D-Bus activation file under
+.IR /usr/share/dbus-1/system-services/ ,
+and warning if such a unit is enabled directly).
 Instantiated
 .B @
 templates (for example
