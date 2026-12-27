@@ -61,6 +61,7 @@ VM tests require KVM and libvirt (`qemu:///session`). Arch scripts under `script
 ## Docs
 
 - [docs/README.md](docs/README.md): responsibilities, process handling, unit search flow, and comparison with `systemd`, `runit`, `dinit`, `s6`/`s6-rc`, and `OpenRC`.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): bare-metal `runix` vs `systemd` memory, CPU, fd, and CLI latency measurements from `scripts/bench-init.sh`.
 - [docs/CLI.md](docs/CLI.md): CLI reference and control socket protocol.
 - `docs/milestone1.tex` through `docs/milestone15.tex` (with PDFs): chronological build notes.
 - `Overview.md`: original design specification.

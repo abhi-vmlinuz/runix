@@ -2,7 +2,7 @@
 
 This document defines what `runix` owns as PID 1 and service supervisor, what it deliberately leaves to external tools, how it handles processes and unit files, and how its design compares to `systemd`, `runit`, `dinit`, `s6`/`s6-rc`, and `OpenRC`.
 
-For CLI flags and wire protocol details, see [CLI.md](CLI.md) and the man pages (`man/runix.8`, `man/runixctl.1`, `man/runix.service.5`).
+For CLI flags and wire protocol details, see [CLI.md](CLI.md) and the man pages (`man/runix.8`, `man/runixctl.1`, `man/runix.service.5`). For measured bare-metal numbers against `systemd`, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Scope and responsibilities
 
