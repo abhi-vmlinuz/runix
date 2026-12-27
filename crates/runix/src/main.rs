@@ -109,8 +109,17 @@ fn main() -> ExitCode {
 fn exit_or_park_in_pid1(mode: RunMode, code: u8) -> ExitCode {
     if mode == RunMode::Pid1 {
         log::error(format_args!(
-            "fatal error in PID 1; refusing to exit (parking forever instead of panicking the kernel)"
+            "fatal error in PID 1; syncing and rebooting in 5s"
         ));
+        unsafe {
+            libc::sync();
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if let Err(err) = rustix::system::reboot(rustix::system::RebootCommand::Restart) {
+            log::error(format_args!(
+                "emergency reboot failed ({err}); parking forever instead of panicking the kernel"
+            ));
+        }
         loop {
             std::thread::park();
         }

@@ -56,10 +56,19 @@ install -Dm0755 "$RUNIXCTL_BIN" "$TARGET/usr/bin/runixctl"
 
 echo "== updating runix units and helper scripts"
 for unit in dbus-broker modules-load sysctl udev udev-trigger elogind \
-    control-socket-perms containerd docker network \
-    bluetooth wpa_supplicant; do
+    control-socket-perms network wpa_supplicant; do
     install -m0644 "$ROOT_DIR/scripts/arch/$unit.service" "$SYSTEM_DIR/$unit.service"
 done
+# Switch previously enabled custom units to unmodified upstream systemd units.
+for unit in containerd.service docker.service bluetooth.service; do
+    rm -f "$SYSTEM_DIR/$unit"
+    if [ -L "$TARGET/etc/runix/enabled/$unit" ] && [ -f "$TARGET/usr/lib/systemd/system/$unit" ]; then
+        ln -sfn "/usr/lib/systemd/system/$unit" "$TARGET/etc/runix/enabled/$unit"
+    fi
+done
+if [ -L "$TARGET/etc/runix/enabled/docker.service" ] && [ -f "$TARGET/usr/lib/systemd/system/docker.socket" ]; then
+    ln -sfn "/usr/lib/systemd/system/docker.socket" "$TARGET/etc/runix/enabled/docker.socket"
+fi
 # Remove obsolete journald, polkit, and accounts-daemon units (polkitd and
 # accounts-daemon are D-Bus activated on demand).
 rm -f "$TARGET/etc/runix/enabled/journald.service" "$SYSTEM_DIR/journald.service" \

@@ -328,6 +328,15 @@ fn bind_socket(
             Err(err) => return Err(err),
         }
         let fd = bind_unix(path.as_os_str().as_bytes(), false, kind, backlog)?;
+        if section.socket_user.is_some() || section.socket_group.is_some() {
+            let identity = crate::users::resolve_identity(
+                section.socket_user.as_deref(),
+                section.socket_group.as_deref(),
+            )
+            .map_err(|err| io::Error::new(io::ErrorKind::NotFound, err))?;
+            // chown before chmod so ownership changes do not clear mode bits.
+            chown_path(path, identity.uid, identity.gid)?;
+        }
         if let Some(mode) = section.socket_mode {
             set_mode(path, mode)?;
         }
@@ -340,6 +349,17 @@ fn bind_socket(
     let addr = parse_ip_listen(spec)?;
     let fd = bind_ip(addr, kind, backlog)?;
     Ok((fd, None))
+}
+
+fn chown_path(path: &Path, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in socket path"))?;
+    let raw_uid = uid.unwrap_or(u32::MAX);
+    let raw_gid = gid.unwrap_or(u32::MAX);
+    if unsafe { libc::chown(cpath.as_ptr(), raw_uid, raw_gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn set_mode(path: &Path, mode: u32) -> io::Result<()> {

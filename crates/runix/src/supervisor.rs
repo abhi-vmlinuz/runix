@@ -174,11 +174,13 @@ impl Service {
         }
     }
 
-    fn start_timeout(&self) -> Duration {
-        self.unit
-            .service
-            .timeout_start
-            .unwrap_or(DEFAULT_TIMEOUT_START)
+    fn start_timeout(&self) -> Option<Duration> {
+        match self.unit.service.timeout_start {
+            // In systemd, TimeoutStartSec=0 or infinity disables the timeout.
+            Some(d) if d.is_zero() => None,
+            Some(d) => Some(d),
+            None => Some(DEFAULT_TIMEOUT_START),
+        }
     }
 
     fn stop_timeout(&self, default_grace: Duration) -> Duration {
@@ -208,6 +210,7 @@ pub struct Supervisor {
     loader: UnitLoader,
     enabled_dir: PathBuf,
     dir_roots: DirRoots,
+    dbus_service_dirs: Vec<PathBuf>,
 }
 
 impl Supervisor {
@@ -271,6 +274,7 @@ impl Supervisor {
             loader,
             enabled_dir,
             dir_roots: DirRoots::for_mode(mode),
+            dbus_service_dirs: vec![PathBuf::from("/usr/share/dbus-1/system-services")],
         })
     }
 
@@ -1102,6 +1106,24 @@ impl Supervisor {
                         out.push(format!("warning: Also= bare template skipped: {name}"));
                         continue;
                     }
+                    if let Some(dbus_file) = dbus_activated_by(&name, &self.dbus_service_dirs) {
+                        if name == primary {
+                            log::warn(format_args!(
+                                "{name}: also D-Bus activated via {dbus_file}; enabling may cause a duplicate-daemon race"
+                            ));
+                            out.push(format!(
+                                "warning: {name} is D-Bus activated via {dbus_file}; enabling may cause a duplicate-daemon race"
+                            ));
+                        } else {
+                            log::info(format_args!(
+                                "{primary}: skipping Also= {name} (D-Bus activated via {dbus_file})"
+                            ));
+                            out.push(format!(
+                                "skipped Also= {name} (D-Bus activated via {dbus_file})"
+                            ));
+                            continue;
+                        }
+                    }
                     let Some(path) = self.loader.find_unit_file(&name) else {
                         if name == primary {
                             return Response::Err(format!("unit not found: {name}"));
@@ -1715,7 +1737,7 @@ impl Supervisor {
         service.stop_exec_pid = None;
         service.stop_phase = None;
         service.restart_after_stop = false;
-        service.start_deadline = Some(now + service.start_timeout());
+        service.start_deadline = service.start_timeout().map(|t| now + t);
         service.identity = identity.clone();
         service.env = unit.service.environment.clone();
         set_state(service, ServiceState::Starting);
@@ -2180,7 +2202,10 @@ impl Supervisor {
             let (timeout_ms, pid, pre_pid) = {
                 let service = self.services.get(&name).unwrap();
                 (
-                    service.start_timeout().as_millis(),
+                    service
+                        .start_timeout()
+                        .unwrap_or(DEFAULT_TIMEOUT_START)
+                        .as_millis(),
                     service.pid,
                     service.pre_pid,
                 )
@@ -2436,6 +2461,44 @@ fn handle_service_exit(service: &mut Service, now: Instant, successful: bool) {
 /// `foo@.socket`).
 fn is_bare_template_name(name: &str) -> bool {
     name.ends_with("@.service") || name.ends_with("@.socket")
+}
+
+/// If a D-Bus system service file under `dirs` maps `SystemdService=<unit>`
+/// with a direct `Exec=` (not empty and not `/bin/false`), return its filename.
+fn dbus_activated_by(unit: &str, dirs: &[PathBuf]) -> Option<String> {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("service") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut matches_unit = false;
+            let mut has_direct_exec = false;
+            for raw in text.lines() {
+                let line = raw.trim();
+                if let Some(val) = line.strip_prefix("SystemdService=") {
+                    if runix_core::units::normalize_unit_name(val.trim()) == unit {
+                        matches_unit = true;
+                    }
+                } else if let Some(val) = line.strip_prefix("Exec=") {
+                    let exec = val.trim();
+                    if !exec.is_empty() && exec != "/bin/false" {
+                        has_direct_exec = true;
+                    }
+                }
+            }
+            if matches_unit && has_direct_exec {
+                return Some(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Log unit parse warnings. Unknown/ignored directives are sent at `info` so
@@ -2754,15 +2817,34 @@ pub fn load_units(
 /// conditions exist, at least one of them must pass (OR). Returns a short
 /// reason if the unit should be skipped, or `None` when it should start.
 fn failed_path_condition(unit: &Unit) -> Option<String> {
+    if let Some(reason) = eval_path_conditions(
+        "ConditionPathExists",
+        &unit.unit.condition_path_exists,
+        |p| p.exists(),
+    ) {
+        return Some(reason);
+    }
+    eval_path_conditions(
+        "ConditionPathIsDirectory",
+        &unit.unit.condition_path_is_directory,
+        |p| p.is_dir(),
+    )
+}
+
+fn eval_path_conditions(
+    key: &str,
+    conditions: &[runix_core::units::PathCondition],
+    check: impl Fn(&Path) -> bool,
+) -> Option<String> {
     let mut saw_trigger = false;
     let mut trigger_passed = false;
     let mut first_trigger_fail: Option<String> = None;
 
-    for cond in &unit.unit.condition_path_exists {
-        let exists = Path::new(&cond.path).exists();
-        let passed = if cond.negated { !exists } else { exists };
+    for cond in conditions {
+        let matched = check(Path::new(&cond.path));
+        let passed = if cond.negated { !matched } else { matched };
         let desc = format!(
-            "condition failed: ConditionPathExists={}{}{}",
+            "condition failed: {key}={}{}{}",
             if cond.trigger { "|" } else { "" },
             if cond.negated { "!" } else { "" },
             cond.path
@@ -3330,6 +3412,111 @@ mod tests {
             sock.socket.as_ref().unwrap().listen_stream,
             vec!["/run/app-demo.sock"]
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn enable_skips_dbus_activated_also_and_warns_direct() {
+        let base = std::env::temp_dir().join(format!(
+            "runix-dbus-enable-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let unit_dir = base.join("units");
+        let enabled_dir = base.join("enabled");
+        let dbus_dir = base.join("dbus");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::create_dir_all(&dbus_dir).unwrap();
+        std::fs::write(
+            unit_dir.join("nm.service"),
+            "[Service]\nExecStart=/bin/true\n[Install]\nAlso=nm-disp.service stub.service\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unit_dir.join("nm-disp.service"),
+            "[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unit_dir.join("stub.service"),
+            "[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dbus_dir.join("org.freedesktop.nm_dispatcher.service"),
+            "[D-BUS Service]\nName=org.freedesktop.nm_dispatcher\nExec=/usr/lib/nm-dispatcher\nSystemdService=nm-disp.service\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dbus_dir.join("org.freedesktop.stub.service"),
+            "[D-BUS Service]\nName=org.freedesktop.stub\nExec=/bin/false\nSystemdService=stub.service\n",
+        )
+        .unwrap();
+
+        let loader = UnitLoader::new(vec![unit_dir]);
+        let mut sup = Supervisor::new(Vec::new(), None, loader, enabled_dir.clone()).unwrap();
+        sup.dbus_service_dirs = vec![dbus_dir];
+        let mut rt = Runtime {
+            children: ChildTable::new(),
+            logs: LogRegistry::new(),
+            epoll: rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC)
+                .unwrap(),
+            notify: NotifyRegistry::new(RunMode::Subreaper),
+            sockets: SocketRegistry::new(),
+            stop_grace: Duration::from_secs(1),
+        };
+
+        let resp = sup.handle_request(
+            &Request::Enable("nm.service".into()),
+            &mut rt,
+            Instant::now(),
+        );
+        let Response::Ok(lines) = resp else {
+            panic!("expected Ok, got {resp:?}");
+        };
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("enabled nm.service -> ")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("enabled stub.service -> ")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("skipped Also= nm-disp.service")
+                    && l.contains("org.freedesktop.nm_dispatcher.service")),
+            "{lines:?}"
+        );
+        assert!(enabled_dir.join("nm.service").is_symlink());
+        assert!(enabled_dir.join("stub.service").is_symlink());
+        assert!(!enabled_dir.join("nm-disp.service").is_symlink());
+
+        // Direct enable still succeeds, with a duplicate-daemon warning.
+        let direct = sup.handle_request(
+            &Request::Enable("nm-disp.service".into()),
+            &mut rt,
+            Instant::now(),
+        );
+        let Response::Ok(dlines) = direct else {
+            panic!("expected Ok, got {direct:?}");
+        };
+        assert!(
+            dlines
+                .iter()
+                .any(|l| l.starts_with("warning: nm-disp.service is D-Bus activated")),
+            "{dlines:?}"
+        );
+        assert!(enabled_dir.join("nm-disp.service").is_symlink());
 
         let _ = std::fs::remove_dir_all(&base);
     }

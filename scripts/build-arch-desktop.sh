@@ -218,10 +218,7 @@ install -m 0644 "$ROOT_DIR/scripts/arch/modules-load.service" "$ROOTFS_DIR/etc/r
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$ROOTFS_DIR/etc/runix/system/sysctl.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$ROOTFS_DIR/etc/runix/system/udev.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$ROOTFS_DIR/etc/runix/system/udev-trigger.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/containerd.service" "$ROOTFS_DIR/etc/runix/system/containerd.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/docker.service" "$ROOTFS_DIR/etc/runix/system/docker.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$ROOTFS_DIR/etc/runix/system/NetworkManager.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/bluetooth.service" "$ROOTFS_DIR/etc/runix/system/bluetooth.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/wpa_supplicant.service" "$ROOTFS_DIR/etc/runix/system/wpa_supplicant.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/49-runix-wheel-network.rules" "$ROOTFS_DIR/usr/share/polkit-1/rules.d/49-runix-wheel-network.rules"
 mkdir -p "$ROOTFS_DIR/etc/udev/rules.d"
@@ -245,8 +242,14 @@ if [ "$WM_COMPOSITOR" = "xfce" ]; then
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 elif [ "$WM_COMPOSITOR" = "interactive" ]; then
-    for unit in user-runtime-dir.service dbus-broker.service elogind.service control-socket-perms.service modules-load.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service containerd.service docker.service; do
+    for unit in user-runtime-dir.service dbus-broker.service elogind.service control-socket-perms.service modules-load.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
+    done
+    # Use unmodified upstream containerd and socket-activated docker units.
+    for unit in containerd.service docker.service docker.socket; do
+        if [ -f "$ROOTFS_DIR/usr/lib/systemd/system/$unit" ]; then
+            ln -sfn "/usr/lib/systemd/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
+        fi
     done
 else
     for unit in user-runtime-dir.service dbus-broker.service seatd.service drm.service drm-perms.service control-socket-perms.service "${WM_COMPOSITOR}.service"; do
