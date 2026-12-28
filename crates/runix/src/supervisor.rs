@@ -131,6 +131,10 @@ pub struct Service {
     consecutive_restarts: u32,
     restart_deadline: Option<Instant>,
     started_at: Option<Instant>,
+    /// When the current (or most recent) activation attempt began.
+    activation_started_at: Option<Instant>,
+    /// How long the most recent completed activation took.
+    activation_duration: Option<Duration>,
     stop_requested: bool,
     started_once: bool,
     /// True after a `ConditionPathExists=` check skipped starting this unit
@@ -168,6 +172,8 @@ impl Service {
             consecutive_restarts: 0,
             restart_deadline: None,
             started_at: None,
+            activation_started_at: None,
+            activation_duration: None,
             stop_requested: false,
             started_once: false,
             condition_skipped: false,
@@ -567,6 +573,38 @@ impl Supervisor {
                     .unwrap_or_else(|| "no exit status (see boot log)".to_string());
                 lines.push(format!("Failed: {name}: {cause}"));
             }
+        }
+        lines
+    }
+
+    /// Activation durations sorted slowest-first (`runixctl blame`).
+    ///
+    /// Returns plain columns so piped callers stay grep-friendly; `runixctl`
+    /// adds bold headers, a rule border, and duration colors on interactive TTYs.
+    fn blame_lines(&self) -> Vec<String> {
+        let mut entries: Vec<(Duration, &str)> = self
+            .services
+            .iter()
+            .filter_map(|(name, svc)| svc.activation_duration.map(|d| (d, name.as_str())))
+            .collect();
+        if entries.is_empty() {
+            return vec!["no activation timings recorded yet".to_string()];
+        }
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let formatted: Vec<(String, &str)> = entries
+            .into_iter()
+            .map(|(d, name)| (format_blame_duration(d), name))
+            .collect();
+        let time_w = formatted
+            .iter()
+            .map(|(t, _)| t.len())
+            .chain(std::iter::once("TIME".len()))
+            .max()
+            .unwrap_or(4);
+        let mut lines = Vec::with_capacity(formatted.len() + 1);
+        lines.push(format!("{:>time_w$}  UNIT", "TIME"));
+        for (time, name) in formatted {
+            lines.push(format!("{time:>time_w$}  {name}"));
         }
         lines
     }
@@ -1080,7 +1118,7 @@ impl Supervisor {
         name: &str,
         pairs: &[(String, String)],
         rt: &mut Runtime,
-        _now: Instant,
+        now: Instant,
     ) {
         let cgroups = self.cgroups.clone();
         let Some(service) = self.services.get_mut(name) else {
@@ -1094,6 +1132,7 @@ impl Supervisor {
                             if service.state == ServiceState::Starting {
                                 set_state(service, ServiceState::Running);
                                 service.start_deadline = None;
+                                record_activation_done(service, now);
                                 log::info(format_args!("{name}: readiness received (READY=1)"));
                             } else {
                                 log::info(format_args!(
@@ -1161,6 +1200,7 @@ impl Supervisor {
         let grace = rt.stop_grace;
         match request {
             Request::Status => Response::Ok(self.status_overview_lines(now)),
+            Request::Blame => Response::Ok(self.blame_lines()),
             Request::StatusUnit(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);
                 if let Err(err) = self.ensure_unit_loaded(&name) {
@@ -1687,6 +1727,7 @@ impl Supervisor {
                                 if alive {
                                     service.pid = Some(daemon_pid);
                                     service.started_at = Some(now);
+                                    record_activation_done(service, now);
                                     rt.children.relabel(daemon_pid, &name);
                                     log::info(format_args!(
                                         "{name}: forking parent exited 0; main pid from PIDFile {pid_file}: {daemon_pid}"
@@ -1739,7 +1780,9 @@ impl Supervisor {
                             "{name}: forking parent exited 0; service stays running (cgroup managed, no PIDFile)"
                         ));
                     }
-                    self.services.get_mut(&name).unwrap().started_at = Some(now);
+                    let service = self.services.get_mut(&name).unwrap();
+                    service.started_at = Some(now);
+                    record_activation_done(service, now);
                     return;
                 }
 
@@ -1817,6 +1860,12 @@ impl Supervisor {
                 }
                 {
                     let service = self.services.get_mut(&name).unwrap();
+                    if successful
+                        && !service.stop_requested
+                        && service.unit.service.service_type == ServiceType::Oneshot
+                    {
+                        record_activation_done(service, now);
+                    }
                     handle_service_exit(service, now, successful);
                 }
                 let _ = rt.notify.unregister(&rt.epoll, &name);
@@ -1867,11 +1916,14 @@ impl Supervisor {
             service.last_exit = None;
             service.last_exit_at = None;
             service.start_deadline = None;
+            service.activation_started_at = Some(now);
             set_state(service, ServiceState::Starting);
             match rt.sockets.activate(&rt.epoll, &unit) {
                 Ok(()) => {
-                    service.started_at = Some(now);
+                    let done_at = Instant::now();
+                    service.started_at = Some(done_at);
                     service.started_once = true;
+                    record_activation_done(service, done_at);
                     set_state(service, ServiceState::Running);
                 }
                 Err(err) => {
@@ -1949,6 +2001,7 @@ impl Supervisor {
         service.stop_phase = None;
         service.restart_after_stop = false;
         service.start_deadline = service.start_timeout().map(|t| now + t);
+        service.activation_started_at = Some(now);
         service.identity = identity.clone();
         service.env = unit.service.environment.clone();
         set_state(service, ServiceState::Starting);
@@ -2088,6 +2141,7 @@ impl Supervisor {
                     ServiceType::Simple => {
                         set_state(service, ServiceState::Running);
                         service.start_deadline = None;
+                        record_activation_done(service, Instant::now());
                     }
                     ServiceType::Oneshot => {
                         set_state(service, ServiceState::Running);
@@ -2894,6 +2948,25 @@ fn format_state_summary(service: &Service, now: Instant) -> String {
             };
             format!("failed{reason}{ago}")
         }
+    }
+}
+
+fn record_activation_done(service: &mut Service, now: Instant) {
+    if let Some(started) = service.activation_started_at.take() {
+        service.activation_duration = Some(now.saturating_duration_since(started));
+    }
+}
+
+fn format_blame_duration(duration: Duration) -> String {
+    let secs = duration.as_secs_f64();
+    if secs >= 60.0 {
+        let mins = duration.as_secs() / 60;
+        let rem = secs - (mins as f64 * 60.0);
+        format!("{mins}m {rem:.2}s")
+    } else if secs >= 1.0 {
+        format!("{secs:.2}s")
+    } else {
+        format!("{:.1}ms", secs * 1000.0)
     }
 }
 
