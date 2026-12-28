@@ -32,6 +32,8 @@ COMMANDS:
     override <UNIT>    Copy the resolved unit into the native override directory
     poweroff            Power off the machine (PID 1) or exit the supervisor (subreaper)
     reboot              Reboot the machine (PID 1) or exit the supervisor (subreaper)
+    halt                Alias for poweroff (multi-call applet)
+    shutdown [OPTS]     Immediate shutdown (-h/-P/-H poweroff, -r reboot; now/+0)
     notify [OPTS] [K=V] Send sd_notify datagram to $NOTIFY_SOCKET
     -h, --help          Show this help and exit
     -V, --version       Show version and exit
@@ -67,6 +69,23 @@ impl Cli {
     where
         I: IntoIterator<Item = String>,
     {
+        Self::parse_with_argv0("runixctl", args)
+    }
+
+    pub fn parse_with_argv0<I>(argv0: &str, args: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let applet = Path::new(argv0)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(argv0);
+        match applet {
+            "poweroff" | "reboot" | "halt" | "shutdown" => {
+                return parse_power_applet(applet, args);
+            }
+            _ => {}
+        }
         let mut socket = PathBuf::from(paths::CONTROL_SOCKET);
         let mut help = false;
         let mut version = false;
@@ -75,6 +94,14 @@ impl Cli {
         let mut positionals: Vec<String> = Vec::new();
         let mut it = args.into_iter().peekable();
         while let Some(arg) = it.next() {
+            if positionals.is_empty() && arg.eq_ignore_ascii_case("shutdown") {
+                return parse_power_applet("shutdown", it).map(|mut cli| {
+                    if socket != Path::new(paths::CONTROL_SOCKET) {
+                        cli.socket = socket;
+                    }
+                    cli
+                });
+            }
             if positionals.is_empty() && arg.eq_ignore_ascii_case("notify") {
                 let mut pairs = Vec::new();
                 for narg in it {
@@ -164,11 +191,16 @@ impl Cli {
                 1 => Request::StatusUnit(positionals[0].clone()),
                 _ => return Err("STATUS accepts at most one unit name".to_string()),
             },
-            "POWEROFF" | "REBOOT" => {
+            "POWEROFF" | "REBOOT" | "HALT" => {
                 if !positionals.is_empty() {
                     return Err(format!("{command} takes no arguments"));
                 }
-                Request::parse(&command)?
+                let wire = if command == "HALT" {
+                    "POWEROFF"
+                } else {
+                    command.as_str()
+                };
+                Request::parse(wire)?
             }
             "START" | "STOP" | "RESTART" | "RELOAD" | "ENABLE" | "DISABLE" | "CAT" | "OVERRIDE" => {
                 if positionals.len() != 1 {
@@ -580,13 +612,85 @@ fn should_use_color(is_tty: bool, no_color: Option<&OsStr>) -> bool {
     is_tty && no_color.is_none_or(|v| v.is_empty())
 }
 
+fn parse_power_applet<I>(applet: &str, args: I) -> Result<Cli, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut socket = PathBuf::from(paths::CONTROL_SOCKET);
+    let mut request = match applet {
+        "reboot" => Request::Reboot,
+        _ => Request::PowerOff,
+    };
+    let mut help = false;
+    let mut version = false;
+    let mut time_seen = false;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--socket" => {
+                let value = it.next().ok_or("--socket requires a path")?;
+                if value.is_empty() {
+                    return Err("--socket requires a non-empty path".to_string());
+                }
+                socket = PathBuf::from(value);
+            }
+            "--help" => help = true,
+            "-V" | "--version" => version = true,
+            "--no-wall" | "-f" | "--force" | "-n" => {}
+            "-r" | "--reboot" if applet == "shutdown" => request = Request::Reboot,
+            "-h" | "-P" | "--poweroff" | "-H" | "--halt" if applet == "shutdown" => {
+                request = Request::PowerOff;
+            }
+            "-h" => help = true,
+            "-c" if applet == "shutdown" => {
+                return Err("cancelling a scheduled shutdown is not supported".to_string());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option for {applet}: {other}"));
+            }
+            other if applet == "shutdown" => {
+                if !time_seen {
+                    time_seen = true;
+                    if other != "now" && other != "+0" {
+                        return Err(format!(
+                            "delayed shutdown '{other}' is not supported; use 'now' or '+0'"
+                        ));
+                    }
+                }
+                // Trailing arguments after the time spec are wall messages; ignored.
+            }
+            other => {
+                return Err(format!("{applet} takes no arguments (got '{other}')"));
+            }
+        }
+    }
+    Ok(Cli {
+        socket,
+        request: if help || version { None } else { Some(request) },
+        notify: None,
+        help,
+        version,
+        all: false,
+        now: false,
+    })
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let cli = match Cli::parse(args) {
+    let mut raw_args = std::env::args();
+    let argv0 = raw_args.next().unwrap_or_else(|| "runixctl".to_string());
+    let applet = Path::new(&argv0)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("runixctl")
+        .to_string();
+    let args: Vec<String> = raw_args.collect();
+    let cli = match Cli::parse_with_argv0(&argv0, args) {
         Ok(cli) => cli,
         Err(err) => {
-            eprintln!("runixctl: {err}");
-            eprint!("{USAGE}");
+            eprintln!("{applet}: {err}");
+            if applet == "runixctl" {
+                eprint!("{USAGE}");
+            }
             return ExitCode::from(2);
         }
     };
@@ -994,5 +1098,60 @@ mod tests {
         // Exact column preservation after stripping ANSI.
         assert_eq!(stripped[5], format!("● {}", lines[2]));
         assert_eq!(stripped[6], format!("✗ {}", lines[3]));
+    }
+
+    #[test]
+    fn multicall_power_applets() {
+        assert_eq!(
+            Cli::parse_with_argv0("/sbin/poweroff", args(&[]))
+                .unwrap()
+                .request,
+            Some(Request::PowerOff)
+        );
+        assert_eq!(
+            Cli::parse_with_argv0("/usr/bin/reboot", args(&["-f"]))
+                .unwrap()
+                .request,
+            Some(Request::Reboot)
+        );
+        assert_eq!(
+            Cli::parse_with_argv0("halt", args(&[])).unwrap().request,
+            Some(Request::PowerOff)
+        );
+        assert_eq!(
+            Cli::parse_with_argv0("/sbin/shutdown", args(&["-h", "now"]))
+                .unwrap()
+                .request,
+            Some(Request::PowerOff)
+        );
+        assert_eq!(
+            Cli::parse_with_argv0("shutdown", args(&["-r", "+0", "maintenance"]))
+                .unwrap()
+                .request,
+            Some(Request::Reboot)
+        );
+        assert_eq!(
+            Cli::parse_with_argv0("shutdown", args(&["--no-wall", "-P", "now"]))
+                .unwrap()
+                .request,
+            Some(Request::PowerOff)
+        );
+        assert!(Cli::parse_with_argv0("shutdown", args(&["+5"])).is_err());
+        assert!(Cli::parse_with_argv0("shutdown", args(&["-c"])).is_err());
+        assert!(Cli::parse_with_argv0("reboot", args(&["unexpected"])).is_err());
+        assert_eq!(
+            Cli::parse(args(&["halt"])).unwrap().request,
+            Some(Request::PowerOff)
+        );
+        assert_eq!(
+            Cli::parse(args(&["shutdown", "-r", "now"]))
+                .unwrap()
+                .request,
+            Some(Request::Reboot)
+        );
+        let sock_cli =
+            Cli::parse_with_argv0("reboot", args(&["--socket", "/tmp/test.sock"])).unwrap();
+        assert_eq!(sock_cli.socket, PathBuf::from("/tmp/test.sock"));
+        assert_eq!(sock_cli.request, Some(Request::Reboot));
     }
 }

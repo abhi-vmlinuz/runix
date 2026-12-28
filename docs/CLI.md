@@ -372,6 +372,21 @@ runixctl reboot
 No arguments. Asks `runix` to shut down and reboot (in subreaper mode, exits
 cleanly). Response: `reboot requested`.
 
+### `runixctl halt` and `runixctl shutdown` (and multi-call symlinks)
+
+`runixctl` dispatches on `argv[0]` when symlinked as `poweroff`, `reboot`,
+`halt`, or `shutdown` (used by `runix-init` to replace `systemd-sysvcompat`):
+
+- `poweroff` / `halt` — sends `POWEROFF` (`halt` aliases `poweroff`).
+- `reboot` — sends `REBOOT`.
+- `shutdown [-h|-P|-H|-r] [--no-wall] [now|+0] [MSG...]` — immediate poweroff
+  (default, `-h`/`-P`/`-H`) or reboot (`-r`). Delayed shutdown times and `-c`
+  are rejected explicitly rather than executing immediately.
+- Common harmless flags (`-f`, `--force`, `-n`, `--no-wall`) are accepted, and
+  `--socket <PATH>` works for testing against a non-default control socket.
+
+Note: `shutdown -h` means halt/poweroff; use `shutdown --help` for usage.
+
 ## Wire protocol (control socket)
 
 One request per connection, one line terminated by `\n`:

@@ -1,0 +1,84 @@
+# Maintainer: Abhishek Vincent <https://github.com/abhi-vmlinuz/runix>
+pkgbase=runix
+pkgname=('runix' 'runix-init')
+pkgver=0.1.0beta.1
+_tag=v0.1.0-beta.1
+pkgrel=1
+pkgdesc='Minimal static-musl Linux init system and service supervisor in Rust'
+arch=('x86_64')
+url='https://github.com/abhi-vmlinuz/runix'
+# License is not yet decided upstream; see README.md.
+license=('unknown')
+makedepends=('cargo' 'musl')
+options=('!strip' '!lto')
+source=("${pkgbase}-${_tag}.tar.gz::${url}/archive/refs/tags/${_tag}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "${srcdir}/${pkgbase}-${_tag#v}"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target x86_64-unknown-linux-musl
+}
+
+build() {
+    cd "${srcdir}/${pkgbase}-${_tag#v}"
+    export RUSTUP_TOOLCHAIN=stable
+    ./scripts/build-musl.sh
+}
+
+check() {
+    cd "${srcdir}/${pkgbase}-${_tag#v}"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo test --workspace --locked
+}
+
+package_runix() {
+    cd "${srcdir}/${pkgbase}-${_tag#v}"
+    install -Dm0755 target/x86_64-unknown-linux-musl/release/runix "$pkgdir/usr/bin/runix"
+    install -Dm0755 target/x86_64-unknown-linux-musl/release/runixctl "$pkgdir/usr/bin/runixctl"
+
+    ./scripts/install-docs.sh "$pkgdir"
+
+    install -dm0755 "$pkgdir/etc/runix/system" "$pkgdir/etc/runix/enabled"
+
+    # Reference Arch glue units and helper scripts (not enabled automatically).
+    install -dm0755 "$pkgdir/usr/share/runix/arch"
+    install -m0644 \
+        scripts/arch/dbus-broker.service \
+        scripts/arch/elogind.service \
+        scripts/arch/udev.service \
+        scripts/arch/udev-trigger.service \
+        scripts/arch/modules-load.service \
+        scripts/arch/sysctl.service \
+        scripts/arch/user-runtime-dir.service \
+        scripts/arch/control-socket-perms.service \
+        scripts/arch/getty-tty1.service \
+        scripts/arch/NetworkManager.service \
+        scripts/arch/wpa_supplicant.service \
+        scripts/arch/network.service \
+        scripts/arch/modules-dev.conf \
+        scripts/arch/sysctl-dev.conf \
+        scripts/arch/49-runix-wheel-network.rules \
+        "$pkgdir/usr/share/runix/arch/"
+    install -m0755 \
+        scripts/arch/runix-dbus-broker.sh \
+        scripts/arch/runix-modules-load.sh \
+        scripts/arch/runix-network.sh \
+        "$pkgdir/usr/share/runix/arch/"
+}
+
+package_runix-init() {
+    pkgdesc='Default /sbin/init symlink and sysvcompat power commands for runix'
+    # Keep systemd installed for systemd-udevd, libsystemd, and pacman hooks.
+    depends=("runix=${pkgver}-${pkgrel}" 'systemd')
+    provides=('systemd-sysvcompat' 'init')
+    conflicts=('systemd-sysvcompat' 'runit-init' 'openrc-init')
+    install=runix-init.install
+
+    install -dm0755 "$pkgdir/usr/bin"
+    ln -s runix "$pkgdir/usr/bin/init"
+    ln -s runixctl "$pkgdir/usr/bin/poweroff"
+    ln -s runixctl "$pkgdir/usr/bin/reboot"
+    ln -s runixctl "$pkgdir/usr/bin/halt"
+    ln -s runixctl "$pkgdir/usr/bin/shutdown"
+}
