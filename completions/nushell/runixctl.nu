@@ -29,7 +29,7 @@ def "nu-complete runixctl external" [spans: list<string>] {
     } else if ($spans | any {|s| $s in ["status" "start" "stop" "restart" "enable" "disable" "cat" "override"] }) {
         nu-complete runixctl units
     } else if ($spans | length) <= 1 or ($cmd | str starts-with "runixctl") {
-        [status start stop restart enable disable cat override poweroff reboot]
+        [status blame start stop restart enable disable cat override poweroff reboot halt shutdown]
     } else {
         []
     }

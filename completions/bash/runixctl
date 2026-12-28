@@ -18,7 +18,7 @@ _runixctl() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     opts="-h --help -V --version --all --now --socket"
-    commands="status start stop restart enable disable cat override poweroff reboot"
+    commands="status blame start stop restart enable disable cat override poweroff reboot halt shutdown"
 
     if [[ "$prev" == "--socket" ]]; then
         COMPREPLY=( $(compgen -f -- "$cur") )

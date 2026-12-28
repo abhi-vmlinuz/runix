@@ -3,7 +3,7 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-On `main` (PR #4–#14 merged; `v0.1.1-beta` published and verified `signature ok`). Added Apache-2.0 `LICENSE`, updated Cargo/`ship.toml`/`PKGBUILD` license metadata, refined `README.md` in a minimal `dinit`-style layout, and set GitHub repo description and topics. Verified: `bash -n packaging/arch/PKGBUILD`, `make fmt`, `cargo test --workspace` (192 tests), and `README.md` em-dash check. `p6` untouched.
+On branch `feat/runixctl-blame` from `main` at `12297e7` (PR #4–#15 merged; `v0.1.1-beta` published). Added `runixctl blame` / `BLAME` protocol (`D-065`) tracking activation duration across all 5 unit types (socket, simple, notify, forking, oneshot) and rendering slowest-first. Verified: `./scripts/ci.sh` PASSED (**194 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); Arch interactive VM overlay **55/55 PASS** (`56ms` parallel stop); end-to-end subreaper `runixctl blame` returned `368.6ms slow.service` / `14.4ms fast.service`. `p6` untouched.
 
 ## Current task
 - Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.

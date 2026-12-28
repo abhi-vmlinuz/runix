@@ -1223,4 +1223,36 @@ mod tests {
         assert_eq!(sock_cli.socket, PathBuf::from("/tmp/test.sock"));
         assert_eq!(sock_cli.request, Some(Request::Reboot));
     }
+
+    #[test]
+    fn renders_blame_tty_and_plain() {
+        assert_eq!(
+            Cli::parse(args(&["blame"])).unwrap().request,
+            Some(Request::Blame)
+        );
+        assert!(Cli::parse(args(&["blame", "extra"])).is_err());
+
+        let lines = vec![
+            "   TIME  UNIT".to_string(),
+            "  1.42s  udev-trigger.service".to_string(),
+            "318.4ms  docker.service".to_string(),
+            " 42.1ms  elogind.service".to_string(),
+            "  0.8ms  docker.socket".to_string(),
+        ];
+        let plain = render_blame(&lines, false);
+        assert_eq!(plain, lines);
+        assert!(plain.iter().all(|l| !l.contains('\x1b')));
+
+        let tty = render_blame(&lines, true);
+        let stripped: Vec<String> = tty.iter().map(|l| strip_ansi(l)).collect();
+        assert_eq!(stripped[0], lines[0]);
+        assert!(stripped[1].starts_with("──"));
+        assert_eq!(stripped[2], lines[1]);
+        assert!(tty[2].contains("\x1b[91m"));
+        assert!(tty[3].contains("\x1b[93m"));
+        assert!(tty[5].contains("\x1b[2m"));
+
+        let empty = vec!["no activation timings recorded yet".to_string()];
+        assert_eq!(render_blame(&empty, true), empty);
+    }
 }

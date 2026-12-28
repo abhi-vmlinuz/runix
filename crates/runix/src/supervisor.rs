@@ -3861,4 +3861,56 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn blame_lines_sorts_slowest_first_and_handles_empty() {
+        let units = vec![
+            unit("fast.service", "[Service]\nExecStart=/bin/true\n"),
+            unit("slow.service", "[Service]\nExecStart=/bin/true\n"),
+            unit("mid.service", "[Service]\nExecStart=/bin/true\n"),
+            unit("never.service", "[Service]\nExecStart=/bin/true\n"),
+        ];
+        let mut sup = Supervisor::new(
+            units,
+            None,
+            loader(),
+            PathBuf::from("/nonexistent/runix-enabled"),
+        )
+        .unwrap();
+        assert_eq!(
+            sup.blame_lines(),
+            vec!["no activation timings recorded yet".to_string()]
+        );
+        sup.services
+            .get_mut("fast.service")
+            .unwrap()
+            .activation_duration = Some(Duration::from_millis(5));
+        sup.services
+            .get_mut("mid.service")
+            .unwrap()
+            .activation_duration = Some(Duration::from_millis(320));
+        sup.services
+            .get_mut("slow.service")
+            .unwrap()
+            .activation_duration = Some(Duration::from_millis(1450));
+        let lines = sup.blame_lines();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines[0].contains("TIME") && lines[0].contains("UNIT"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].ends_with("slow.service") && lines[1].contains("1.45s"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].ends_with("mid.service") && lines[2].contains("320.0ms"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[3].ends_with("fast.service") && lines[3].contains("5.0ms"),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("never.service")));
+    }
 }

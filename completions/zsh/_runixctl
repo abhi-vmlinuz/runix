@@ -18,6 +18,7 @@ _runixctl() {
     local -a commands
     commands=(
         'status:Show all units or detailed status for one unit'
+        'blame:Show unit activation times, slowest first'
         'start:Start a unit'
         'stop:Stop a unit'
         'restart:Stop then start a unit'

@@ -67,6 +67,16 @@ when console logging is suppressed).
 If the unit is installed but not loaded yet, it is loaded from the unit
 directories on demand.
 .TP
+.B blame
+List units that have completed activation, sorted slowest first, with monotonic
+activation duration (including
+.B ExecStartPre=
+hooks and readiness wait).
+On interactive terminals (without
+.BR NO_COLOR ),
+durations are colored (>=1s red, >=250ms yellow, <20ms dim) with a bold header
+and thin rule border.
+.TP
 .B start " UNIT"
 Request that a unit be started (it is queued behind its dependency ordering).
 An installed unit that was not loaded at boot is loaded from the unit

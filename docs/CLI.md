@@ -274,6 +274,19 @@ Unit: /usr/lib/systemd/system/keyd.service (enabled)
     │ open uinput: No such file or directory
 ```
 
+### `runixctl blame`
+
+```
+runixctl blame
+```
+
+No arguments. Lists units that have completed activation, sorted slowest first,
+with monotonic activation time (including `ExecStartPre=` hooks, socket bind,
+`NOTIFY_SOCKET` `READY=1` wait, forking parent exit, or oneshot completion). On
+interactive TTYs (without `NO_COLOR`), durations are colored (`>=1s` red,
+`>=250ms` yellow, `<20ms` dim) with a bold header and thin rule border. Piped
+output stays plain and right-aligned.
+
 ### `runixctl start <UNIT>`
 
 ```
@@ -395,6 +408,7 @@ One request per connection, one line terminated by `\n`:
 |---|---|
 | `status` | `STATUS` |
 | `status [--all] <UNIT>` | `STATUS <unit>` |
+| `blame` | `BLAME` |
 | `start <UNIT>` | `START <unit>` |
 | `stop <UNIT>` | `STOP <unit>` |
 | `restart <UNIT>` | `RESTART <unit>` |
