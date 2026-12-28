@@ -498,7 +498,19 @@ fn run_loop(
     }
     control_conns.cleanup(&rt.epoll);
     let _ = rt.logs.drain_all(&rt.epoll);
-    for child in rt.children.terminate_all(CHILD_STOP_GRACE) {
+    let children_start = Instant::now();
+    let reaped_children = rt.children.terminate_all(CHILD_STOP_GRACE);
+    if !reaped_children.is_empty() {
+        let elapsed = children_start.elapsed();
+        if elapsed >= Duration::from_millis(200) {
+            log::info(format_args!(
+                "stopped {} remaining child(ren) in {}ms",
+                reaped_children.len(),
+                elapsed.as_millis()
+            ));
+        }
+    }
+    for child in reaped_children {
         log::info(format_args!("{}", child.describe()));
     }
     let _ = rt.logs.drain_all(&rt.epoll);
@@ -523,9 +535,14 @@ fn run_loop(
         RunMode::Pid1 => {
             log::info(format_args!("unmounting early filesystems"));
             mounts::unmount_early();
+            let sync_start = Instant::now();
             unsafe {
                 libc::sync();
             }
+            log::info(format_args!(
+                "sync completed in {}ms",
+                sync_start.elapsed().as_millis()
+            ));
             let cmd = match action {
                 Action::PowerOff => RebootCommand::PowerOff,
                 Action::Reboot => RebootCommand::Restart,

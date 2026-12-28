@@ -1257,3 +1257,139 @@ fn unknown_unit_name_is_fatal() {
     assert!(stderr.contains("nope.service"), "{stderr}");
     assert!(stderr.contains("unit not found"), "{stderr}");
 }
+
+#[test]
+fn parallel_shutdown_stops_independent_units_concurrently() {
+    let units = TempUnits::new("parstop");
+    let order_log = units.dir.join("stop-order.log");
+    units.write(
+        "base.service",
+        &format!(
+            r#"
+[Service]
+Type=simple
+Restart=no
+ExecStart=/bin/sh -c 'trap "echo base >> {}; exit 0" TERM; while true; do sleep 0.2; done'
+"#,
+            order_log.display()
+        ),
+    );
+    for idx in 1..=3 {
+        units.write(
+            &format!("slow{idx}.service"),
+            &format!(
+                r#"
+[Unit]
+After=base.service
+Requires=base.service
+[Service]
+Type=simple
+Restart=no
+ExecStart=/bin/sh -c 'trap "sleep 0.4; echo slow{idx} >> {}; exit 0" TERM; while true; do sleep 0.2; done'
+"#,
+                order_log.display()
+            ),
+        );
+    }
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "2000", "--unit-dir"])
+        .arg(&units.dir)
+        .args([
+            "base.service",
+            "slow1.service",
+            "slow2.service",
+            "slow3.service",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    let pid = child.id() as i32;
+    sleep(Duration::from_millis(500));
+    let shutdown_at = std::time::Instant::now();
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let elapsed = shutdown_at.elapsed();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(
+        elapsed < Duration::from_millis(1100),
+        "3 independent 400ms stops should run in parallel (<1.1s), took {elapsed:?}:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("stopped all services in "),
+        "expected shutdown summary in stderr:\n{stderr}"
+    );
+    let stopped = fs::read_to_string(&order_log).unwrap_or_default();
+    let lines: Vec<&str> = stopped.lines().collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected 4 stop records, got {lines:?}\n{stderr}"
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some("base"),
+        "base.service must stop after all dependents, got {lines:?}\n{stderr}"
+    );
+}
+
+#[test]
+fn exec_stop_timeout_kills_hung_hook() {
+    let units = TempUnits::new("execstoptimeout");
+    units.write(
+        "hungstop.service",
+        r#"
+[Service]
+Type=simple
+Restart=no
+TimeoutStopSec=150ms
+ExecStart=/bin/sh -c 'sleep 30'
+ExecStop=/bin/sh -c 'sleep 30'
+"#,
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "2000", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("hungstop.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    let pid = child.id() as i32;
+    sleep(Duration::from_millis(300));
+    let shutdown_at = std::time::Instant::now();
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let elapsed = shutdown_at.elapsed();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "hung ExecStop should be killed at TimeoutStopSec=150ms, took {elapsed:?}:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("ExecStop timed out"),
+        "expected ExecStop timeout log:\n{stderr}"
+    );
+}

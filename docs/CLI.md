@@ -110,7 +110,7 @@ demand).
 | Signal | Behavior |
 |---|---|
 | `SIGCHLD` | Reap children (including adopted orphans) and advance service state. |
-| `SIGTERM`, `SIGPWR` | Clean shutdown in reverse order, then power off in PID 1 (`reboot(RB_POWER_OFF)`) or exit 0 in subreaper mode. |
+| `SIGTERM`, `SIGPWR` | Clean parallel reverse-dependency shutdown, then power off in PID 1 (`reboot(RB_POWER_OFF)`) or exit 0 in subreaper mode. |
 | `SIGINT`, `SIGQUIT` | Clean shutdown followed by reboot in PID 1 (`reboot(RB_AUTOBOOT)`) or exit 0 in subreaper mode. |
 
 ## Exit status for runix
@@ -118,7 +118,8 @@ demand).
 - `0` — clean shutdown (subreaper), or `--help`/`--version`.
 - `1` — fatal startup error (missing unit, dependency cycle, parse error,
   cgroup failure in PID 1, event-loop error). In PID 1 mode fatal errors are
-  logged and the process parks forever instead of exiting.
+  logged, synced, held for 5s, and trigger an emergency reboot (falling back to
+  parking only if `reboot(2)` fails).
 - `2` — command-line usage error.
 
 ---
