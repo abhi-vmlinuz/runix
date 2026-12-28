@@ -3,7 +3,7 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-On `main` (PR #4–#13 merged; `v0.1.1-beta` published and verified `signature ok`). Added GNU `Makefile` (`help`, `build`, `build-musl`, `test`, `lint`, `fmt`, `check`, `install`, `uninstall`, `clean`), minimal `docs/assets/runix-logo.svg`, and refreshed `README.md` for `v0.1.1-beta`. Verified: `make install`/`uninstall` symmetric for both `PREFIX` and `DESTDIR`, SVG XML valid, `make fmt`, and `./scripts/ci.sh` (**192 Rust tests**, static musl). `p6` untouched.
+On `main` (PR #4–#14 merged; `v0.1.1-beta` published and verified `signature ok`). Added Apache-2.0 `LICENSE`, updated Cargo/`ship.toml`/`PKGBUILD` license metadata, refined `README.md` in a minimal `dinit`-style layout, and set GitHub repo description and topics. Verified: `bash -n packaging/arch/PKGBUILD`, `make fmt`, `cargo test --workspace` (192 tests), and `README.md` em-dash check. `p6` untouched.
 
 ## Current task
 - Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.

@@ -30,7 +30,7 @@ pattern = 'version = "{{version}}"'
 section = 'package'
 
 [payload]
-files = ['README.md', 'docs/README.md', 'docs/CLI.md', 'man', 'completions']
+files = ['README.md', 'LICENSE', 'docs/README.md', 'docs/CLI.md', 'man', 'completions']
 install = ''
 
 [sign]
@@ -40,5 +40,5 @@ key = ''
 formats = ['tar.gz']
 maintainer = 'Abhishek Vincent'
 description = 'Minimal static-musl Linux init system and service supervisor in Rust'
-license = ''
+license = 'Apache-2.0'
 homepage = 'https://github.com/abhi-vmlinuz/runix'

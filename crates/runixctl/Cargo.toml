@@ -2,6 +2,7 @@
 name = "runixctl"
 version = "0.1.1-beta"
 edition = "2024"
+license = "Apache-2.0"
 
 [dependencies]
 runix-core = { path = "../runix-core" }

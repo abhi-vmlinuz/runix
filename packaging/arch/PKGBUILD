@@ -7,8 +7,7 @@ pkgrel=1
 pkgdesc='Minimal static-musl Linux init system and service supervisor in Rust'
 arch=('x86_64')
 url='https://github.com/abhi-vmlinuz/runix'
-# License is not yet decided upstream; see README.md.
-license=('unknown')
+license=('Apache-2.0')
 makedepends=('cargo' 'musl')
 options=('!strip' '!lto')
 source=("${pkgbase}-${_tag}.tar.gz::${url}/archive/refs/tags/${_tag}.tar.gz")
@@ -38,6 +37,7 @@ package_runix() {
     install -Dm0755 target/x86_64-unknown-linux-musl/release/runixctl "$pkgdir/usr/bin/runixctl"
 
     ./scripts/install-docs.sh "$pkgdir"
+    install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/runix/LICENSE"
 
     install -dm0755 "$pkgdir/etc/runix/system" "$pkgdir/etc/runix/enabled"
 
