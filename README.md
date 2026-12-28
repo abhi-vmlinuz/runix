@@ -1,70 +1,90 @@
-# runix
+<img src="docs/assets/runix-logo.svg" alt="runix" width="176" height="56">
 
-A minimal Linux init system and service supervisor in Rust. It reads systemd `.service` and `.socket` files directly, compiles to static musl binaries (`runix` ~865 KiB, `runixctl` ~410 KiB), and runs PID 1 without D-Bus, a binary journal, or an async runtime.
+`runix` is a minimal Linux init system and service supervisor written in Rust. It reads systemd `.service` and `.socket` unit files directly, compiles to static musl binaries (`runix` ~865 KiB, `runixctl` ~410 KiB), and runs PID 1 without D-Bus, a binary journal, or an async runtime.
 
-I started this to learn Linux properly while maintaining something real. It boots my laptop into a niri + DMS session and runs Docker on Arch. It is a personal project rather than a systemd replacement pitch.
+I built this to learn Linux internals while running something real every day. It boots my Acer laptop into Arch Linux with niri, DMS, NetworkManager, keyd, Bluetooth, and Docker.
 
-See [docs/README.md](docs/README.md) for architecture boundaries, process lifecycle details, and comparisons with `systemd`, `runit`, `dinit`, `s6`/`s6-rc`, and `OpenRC`.
+## Highlights
 
-## What it does
+- **Upstream unit compatibility:** reads `.service` and `.socket` files (`Type=simple|oneshot|forking|notify`, `idle`/`exec`/`dbus`/`notify-reload` mappings, `ExecStart/Pre/Stop/Reload`, `Restart=` with backoff and start limits, `User/Group`, `Environment/EnvironmentFile`, `WorkingDirectory`, `PIDFile`, `ConditionPathExists=`/`ConditionPathIsDirectory=`, `RuntimeDirectory`/`StateDirectory`/`CacheDirectory`/`LogsDirectory`, `UMask`, tty stdio, `[Install] Also=`, and `@` template instances).
+- **Dependency DAG and parallel teardown:** resolves `After`/`Before`/`Requires`/`Wants` with cycle detection, implicit `Type=dbus` ordering after the loaded D-Bus bus unit, and parallel reverse-dependency shutdown with per-unit (`>=200ms`), total, and `sync()` timing logs.
+- **Cgroups v2 and readiness:** supervises each unit in its own cgroup under `/sys/fs/cgroup/runix/`, tears down via `cgroup.kill`, supports `NOTIFY_SOCKET` (`READY=1`, `STATUS=`, `MAINPID=`), and handles minimal `.socket` activation (`LISTEN_FDS`/`LISTEN_PID`/`LISTEN_FDNAMES`).
+- **Logging and event loop:** single-threaded `epoll` + `signalfd` + `timerfd` loop; captures stdout/stderr through non-blocking pipes with bounded buffers and rotates persistent logs at 4 MiB in `/run/runix/runix.log`.
+- **Control CLI (`runixctl`):** `status [--all] [UNIT]` (with `UPTIME`, `MEM`, and `SYSTEM`/`USER` grouping), `start`, `stop`, `restart`, `reload`, `enable [--now]`, `disable`, `cat`, `override`, `poweroff`, `reboot`, `halt`, `shutdown`, and `notify`. Supports `argv[0]` multi-call dispatch when symlinked as `poweroff`, `reboot`, `halt`, or `shutdown`, and honours `NO_COLOR`.
+- **Dual mode:** runs as PID 1 for early mounts, reaping, and shutdown, or as an unprivileged child subreaper (`PR_SET_CHILD_SUBREAPER`) for host tests without root or a reboot.
 
-- Parses `.service` and `.socket` units (`Type=simple|oneshot|forking|notify`, with `idle`/`exec`/`dbus`/`notify-reload` mappings, `ExecStart/Pre/Stop/Reload`, `Restart=` with backoff and start limits, `User/Group` with supplementary groups, `Environment/EnvironmentFile`, `WorkingDirectory`, `PIDFile`, `ConditionPathExists=` with `!` and `|`, `RuntimeDirectory`/`StateDirectory`/`CacheDirectory`/`LogsDirectory`, `UMask`, and tty stdio via `StandardInput/Output/Error=` and `TTYPath=`).
-- Resolves dependencies as a DAG (`After/Before/Requires/Wants`) with a deterministic state machine (`Stopped`, `Starting`, `Running`, `Stopping`, `Failed`), transitive `Requires=`/`Wants=` handling, and implicit `After=` ordering of `Type=dbus` units after the loaded system D-Bus bus unit.
-- Supervises services in cgroups v2 under `/sys/fs/cgroup/runix/`, cleaning up with `cgroup.kill` instead of guessing from PID files.
-- Supports `NOTIFY_SOCKET` readiness (`READY=1`, `STATUS=`, `MAINPID=`) and minimal `.socket` activation (`ListenStream=`, `ListenDatagram=`, `Accept=no`, `SocketMode=`, `DirectoryMode=`, `Backlog=`, `FileDescriptorName=`, `LISTEN_FDS`/`LISTEN_PID`/`LISTEN_FDNAMES`).
-- Captures stdout/stderr through non-blocking pipes with a bounded buffer and dropped-byte counter, rotates persistent logs at 4 MiB in `/run/runix/runix.log` (`info` and above), and logs `ignored directive` lines at `info` so `tty1` stays quiet at `runix.log_level=warn`.
-- Runs a single-threaded `epoll` + `signalfd` + `timerfd` event loop.
-- Provides `runixctl` over `/run/runix/control.sock`: `status [--all] [UNIT]`, `start`, `stop`, `restart`, `reload`, `enable [--now]` (with `@` template instantiation and `[Install] Also=`), `disable`, `cat`, `override`, `poweroff`, `reboot`, plus client-side `notify`. Honours `NO_COLOR`.
-- Supports dual mode: PID 1 performs early mounts, reaping, and shutdown; subreaper mode uses `PR_SET_CHILD_SUBREAPER` so tests run on a host without root or a reboot.
+Networking, seats, sessions, D-Bus, and authorization stay in standalone daemons: `NetworkManager`/`dhcpcd`, `seatd`, `elogind`, classic `dbus-daemon`, and on-demand D-Bus-activated `polkitd`/`accounts-daemon`.
 
-Networking, seats, sessions, D-Bus, and authorization are delegated to standalone tools: `dhcpcd`/`NetworkManager`, `seatd`, `elogind`, classic `dbus-daemon`, and on-demand D-Bus-activated `polkitd`/`accounts-daemon`.
+## Benchmarks (bare metal)
+
+Measured on the same Arch partition (`nvme0n1p6`, Acer Aspire 7, kernel `7.3.11-arch1-2`, 60s idle sample). Full methodology and caveats are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+| Metric | `runix` | `systemd` |
+|---|---|---|
+| PID 1 `VmRSS` | 828 KiB | 16,692 KiB |
+| PID 1 `PSS` | 820 KiB | 6,741 KiB |
+| PID 1 `Private_Dirty` | 176 KiB | 4,536 KiB |
+| PID 1 open fds | 32 | 185 |
+| PID 1 idle CPU (60s) | 10.0 ms | 50.0 ms |
+| Init stack total `PSS` | 16.1 MiB | 22.2 MiB |
+| Status CLI median (`n=20`) | 3.22 ms | 9.57 ms |
+
+## Building and installing
+
+Requires Rust (with `x86_64-unknown-linux-musl` target and `musl-gcc` for static builds) and GNU Make.
+
+```sh
+make help          # list available targets
+make build-musl    # static x86_64-unknown-linux-musl binaries
+make test          # workspace unit and integration tests
+make check         # fmt, clippy -D warnings, tests, musl build, docs
+make install       # installs to PREFIX (default ~/.local), supports DESTDIR
+```
+
+On Arch Linux, [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) builds two split packages:
+
+- `runix`: installs `/usr/bin/runix`, `/usr/bin/runixctl`, man pages, shell completions, and reference glue under `/usr/share/runix/arch/` without changing `/sbin/init`.
+- `runix-init`: replaces `systemd-sysvcompat` (`depends=('runix')`, with `systemd` and `eudev` as `optdepends`), symlinks `/usr/bin/init -> runix`, and links `poweroff`, `reboot`, `halt`, and `shutdown` to `runixctl`. No `init=/sbin/runix` flag is needed in GRUB, `systemd-boot`, or `os-prober`; `/usr/lib/systemd/systemd` remains available via `init=/usr/lib/systemd/systemd` as a rescue fallback.
+
+VM tests require KVM and libvirt (`qemu:///session`):
+
+```sh
+./scripts/virsh-test.sh                   # Tier 2 initramfs VM test (21/21)
+./scripts/virsh-arch-interactive-test.sh  # Arch interactive VM test (55/55)
+./scripts/virsh-arch-bootloader-test.sh   # UEFI systemd-boot disk test (49/49)
+```
 
 ## Status
 
-Verified across VMs and real hardware:
-
-- **Arch Linux on real hardware (p6):** UEFI/GRUB boot to instant `tty1` getty, niri + DMS session, Docker, `keyd`, `NetworkManager`, `power-profiles-daemon` starting cleanly on try #1 (`Type=dbus` ordering), quiet `tty1` with persistent `/run/runix/runix.log`, `udev` initramfs (no `systemd` hook, no `journald.service`).
-- **Arch VM tests:** interactive test (54 assertions covering `.socket` activation, `reload`, `StateDirectory=`+`UMask=`, persistent log, D-Bus activation, Docker `hello-world`, pacman, sudo, uinput, completions, `boot sync`, clean poweroff) and UEFI `systemd-boot` disk test (50 assertions).
-- **Tier 2 initramfs VM test:** 21/21 pass.
-- **Void Linux rootfs:** booted nginx, sshd, chronyd, niri (virgl), and sway (pixman); full re-validation against current `main` is the next milestone after Arch confirmation.
-- **Host CI:** 184 Rust tests, `clippy -D warnings`, `cargo fmt --check`, static musl build, man pages, shell completions.
-
-Key open gaps (full list in [.continuity/ISSUES.md](.continuity/ISSUES.md)): `.timer` units (`I-003`, deferred), sandboxing directive enforcement (`I-009`), and GRUB VM boot test (`I-060`). `/etc/runix/enabled/` is intentionally the single explicit directory for enabled units (matching `runit`).
+- **Latest release:** [`v0.1.1-beta`](https://github.com/abhi-vmlinuz/runix/releases/tag/v0.1.1-beta) (signed static-musl tarball, `checksums.txt`, `checksums.txt.minisig`).
+- **Host CI:** 192 Rust tests, `clippy -D warnings`, `cargo fmt --check`, static musl build, man pages, shell completions.
+- **Arch Linux:** daily-driven on real hardware (`p6`), running unmodified upstream `power-profiles-daemon`, `sshd`, `sshdgenkeys`, `keyd`, `containerd`, `docker`, `docker.socket`, and `bluetooth` units; VM overlay verified booting with `/usr/bin/init -> runix` and no `init=` flag (`shutdown -h now`: 62 ms teardown, 15 ms sync).
+- **Void Linux:** previously booted nginx, sshd, chronyd, niri (virgl), and sway (pixman).
+- **Key open gaps:** `.timer` units (`I-003`, deferred), sandboxing enforcement (`I-009`), and GRUB VM boot test (`I-060`). See [.continuity/ISSUES.md](.continuity/ISSUES.md).
 
 ## Layout
 
-```
+```text
 crates/
-  runix-core/   .service/.socket parser, dependency DAG, state machine (no syscalls)
+  runix-core/   .service/.socket parser, DAG, state machine (no syscalls)
   runix/        PID 1 and supervisor daemon (including socket activation)
-  runixctl/     CLI client for the control socket + notify helper
+  runixctl/     control client + multi-call power applets + notify helper
+packaging/arch/ split PKGBUILD (runix, runix-init)
 units/          sample .service files
-scripts/        musl build, initramfs/rootfs builders, virsh VM tests, Arch helpers
+scripts/        musl build, installers, rootfs builders, virsh VM tests, bench-init.sh
 man/            runix(8), runixctl(1), runix.service(5)
 completions/    bash, zsh, fish, nushell
-docs/           README.md (architecture & init comparison), CLI.md, milestone1..15 (.tex/.pdf)
-Overview.md     original architecture spec
+docs/           README.md, BENCHMARKS.md, CLI.md, assets/, milestone1..15 (.tex/.pdf)
 ```
 
-## Building and testing
+## Documentation
 
-```bash
-cargo test --workspace
-./scripts/ci.sh            # fmt, clippy -D warnings, tests, static musl build
-./scripts/build-musl.sh    # static x86_64-unknown-linux-musl binaries
-./scripts/virsh-test.sh    # Tier 2 initramfs VM boot test
-./scripts/virsh-live.sh    # live Void VM for virt-manager
-```
-
-VM tests require KVM and libvirt (`qemu:///session`). Arch scripts under `scripts/` build desktop/dev images and install `runix` alongside stock `/sbin/init` as a rescue fallback.
-
-## Docs
-
-- [docs/README.md](docs/README.md): responsibilities, process handling, unit search flow, and comparison with `systemd`, `runit`, `dinit`, `s6`/`s6-rc`, and `OpenRC`.
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): bare-metal `runix` vs `systemd` memory, CPU, fd, and CLI latency measurements from `scripts/bench-init.sh`.
-- [docs/CLI.md](docs/CLI.md): CLI reference and control socket protocol.
+- [docs/README.md](docs/README.md): architecture boundaries, process lifecycle, Arch unit layout, and comparison with `systemd`, `runit`, `dinit`, `s6`/`s6-rc`, and `OpenRC`.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): bare-metal `runix` vs `systemd` measurements from `scripts/bench-init.sh`.
+- [docs/CLI.md](docs/CLI.md): CLI reference, multi-call applets, and control socket protocol.
+- [packaging/arch/README.md](packaging/arch/README.md): Arch packaging and rescue fallback notes.
 - `docs/milestone1.tex` through `docs/milestone15.tex` (with PDFs): chronological build notes.
-- `Overview.md`: original design specification.
+- [Overview.md](Overview.md): original architecture specification.
 - Man pages: `man/runix.8`, `man/runixctl.1`, `man/runix.service.5`.
 
 ## License
