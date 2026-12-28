@@ -3,7 +3,7 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-On `main` at `49b2d20` (`v0.1.0-beta` released at `111382d`; PR #4 `fa5c7e6`, PR #5 `d654873`, PR #6 `d3c854c`, PR #7 `49b2d20` merged). Adding `scripts/bench-init.sh` + bare-metal `docs/BENCHMARKS.md` (`runix` vs `systemd` on `p6`: PID 1 `820` vs `6,741` KiB PSS, `176` vs `4,536` KiB Private_Dirty, `32` vs `185` fds, `10` vs `50` ms CPU/60s, init stack `16.1` vs `22.2` MiB PSS, CLI `3.22` vs `9.57` ms). Verified before docs PR: `./scripts/ci.sh` PASSED (**188 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); clean Arch rebuild (1m06s); `virsh-arch-interactive-test.sh` (**55/55**); `virsh-arch-bootloader-test.sh` (**49/49**).
+On branch `fix/parallel-shutdown` from `main` at `1d613ed` (`v0.1.0-beta.1` released; PR #4–#8 merged). Fixed slow reboot (`I-098`, `D-063`): `stop_all_blocking` now stops services in parallel reverse-DAG waves, `StopPhase::ExecStop` enforces a deadline, `TimeoutStopSec=0`/`infinity` falls back to `default_grace`, and shutdown logs slow unit stops (>=200ms), total teardown, and `sync()` duration. Verified: `./scripts/ci.sh` PASSED (**190 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); Arch interactive VM overlay test **55/55 PASS** (`stopped all services in 79ms`, `sync completed in 12ms`). Bare-metal `docs/BENCHMARKS.md` published in PR #8 (`58b5326`).
 
 ## Current task
 - Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.

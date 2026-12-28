@@ -93,7 +93,7 @@ pub struct Runtime {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopPhase {
     /// Waiting for the current `ExecStop=` hook to exit.
-    ExecStop,
+    ExecStop { deadline: Instant },
     /// SIGTERM was sent; waiting until `deadline` before killing.
     Terminate { deadline: Instant },
     /// `cgroup.kill`/SIGKILL was sent; waiting until `deadline` for reaping.
@@ -184,7 +184,13 @@ impl Service {
     }
 
     fn stop_timeout(&self, default_grace: Duration) -> Duration {
-        self.unit.service.timeout_stop.unwrap_or(default_grace)
+        match self.unit.service.timeout_stop {
+            // In systemd, TimeoutStopSec=0 or infinity disables the timeout;
+            // fall back to default_grace so shutdown can never stall forever.
+            Some(d) if d.is_zero() => default_grace,
+            Some(d) => d,
+            None => default_grace,
+        }
     }
 }
 
@@ -577,10 +583,10 @@ impl Supervisor {
         let mut best: Option<Instant> = None;
         for service in self.services.values() {
             let stop_deadline = match &service.stop_phase {
-                Some(StopPhase::Terminate { deadline }) | Some(StopPhase::Kill { deadline }) => {
-                    Some(*deadline)
-                }
-                _ => None,
+                Some(StopPhase::ExecStop { deadline })
+                | Some(StopPhase::Terminate { deadline })
+                | Some(StopPhase::Kill { deadline }) => Some(*deadline),
+                None => None,
             };
             for candidate in [
                 service.restart_deadline,
@@ -755,35 +761,125 @@ impl Supervisor {
         }
     }
 
-    /// Initiate a stop for every service, in reverse start order, and wait
-    /// until each stop completes. Used during shutdown, when blocking until
-    /// services are down is expected.
+    /// Initiate a stop for every service in parallel reverse-dependency waves
+    /// and wait until all stops complete. Used during shutdown so independent
+    /// services tear down concurrently instead of summing each service's grace
+    /// period sequentially.
     pub fn stop_all_blocking(&mut self, rt: &mut Runtime, grace: Duration) {
-        let reverse: Vec<String> = self.order.iter().rev().cloned().collect();
-        for name in reverse {
-            self.begin_stop(&name, rt, grace, Instant::now());
-            let hard_deadline = Instant::now() + grace + Duration::from_secs(20);
-            while self
-                .services
-                .get(&name)
-                .is_some_and(|service| service.state != ServiceState::Stopped)
-                && Instant::now() < hard_deadline
-            {
-                let now = Instant::now();
-                reap_and_dispatch(Some(self), rt, now);
-                self.advance_stops(rt, now, grace);
-                let _ = rt.logs.drain_all(&rt.epoll);
+        let total_start = Instant::now();
+        let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (unit, preds) in &self.predecessors {
+            for pred in preds {
+                dependents
+                    .entry(pred.clone())
+                    .or_default()
+                    .push(unit.clone());
+            }
+        }
+        let mut remaining: BTreeSet<String> = self.order.iter().cloned().collect();
+        for name in self.services.keys() {
+            remaining.insert(name.clone());
+        }
+        let mut started: BTreeMap<String, (Instant, Instant)> = BTreeMap::new();
+
+        while !remaining.is_empty() {
+            let now = Instant::now();
+            let mut ready: Vec<String> = remaining
+                .iter()
+                .filter(|name| {
+                    !started.contains_key(*name)
+                        && dependents
+                            .get(*name)
+                            .is_none_or(|deps| deps.iter().all(|d| !remaining.contains(d)))
+                })
+                .cloned()
+                .collect();
+
+            // Safety fallback: if no unit is currently stopping and none are
+            // ready (should not happen without a cycle), pick the last unit in
+            // start order so shutdown always makes progress.
+            if ready.is_empty() && started.is_empty() {
+                if let Some(name) = self.order.iter().rev().find(|n| remaining.contains(*n)) {
+                    ready.push(name.clone());
+                } else if let Some(name) = remaining.iter().next() {
+                    ready.push(name.clone());
+                }
+            }
+
+            let mut progressed = false;
+            for name in ready {
+                let Some(service) = self.services.get(&name) else {
+                    remaining.remove(&name);
+                    progressed = true;
+                    continue;
+                };
+                let timeout = service.stop_timeout(grace).min(Duration::from_secs(20));
+                let exec_budget = if service.unit.service.exec_stop.is_empty() {
+                    Duration::ZERO
+                } else {
+                    timeout
+                };
+                let hard_deadline = now + exec_budget + timeout + Duration::from_secs(3);
+                started.insert(name.clone(), (now, hard_deadline));
+                self.begin_stop(&name, rt, grace, now);
                 if self
                     .services
                     .get(&name)
-                    .is_some_and(|service| service.state == ServiceState::Stopped)
+                    .is_some_and(|s| s.state == ServiceState::Stopped)
                 {
-                    break;
+                    started.remove(&name);
+                    remaining.remove(&name);
+                    progressed = true;
                 }
+            }
+
+            let now = Instant::now();
+            reap_and_dispatch(Some(self), rt, now);
+            self.advance_stops(rt, now, grace);
+            let _ = rt.logs.drain_all(&rt.epoll);
+
+            let finished: Vec<(String, Instant, bool)> = started
+                .iter()
+                .filter_map(|(name, (stop_start, hard_deadline))| {
+                    let is_stopped = self
+                        .services
+                        .get(name)
+                        .is_none_or(|s| s.state == ServiceState::Stopped);
+                    if is_stopped {
+                        Some((name.clone(), *stop_start, false))
+                    } else if now >= *hard_deadline {
+                        Some((name.clone(), *stop_start, true))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            for (name, stop_start, timed_out) in finished {
+                if timed_out {
+                    log::warn(format_args!(
+                        "{name}: shutdown hard deadline reached; forcing stop"
+                    ));
+                    self.finalize_stop(&name, rt, now);
+                }
+                let elapsed = stop_start.elapsed();
+                if elapsed >= Duration::from_millis(200) {
+                    log::info(format_args!("{name}: stopped in {}ms", elapsed.as_millis()));
+                }
+                started.remove(&name);
+                remaining.remove(&name);
+                progressed = true;
+            }
+
+            if !remaining.is_empty() && !progressed {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let _ = rt.logs.drain_all(&rt.epoll);
         }
+        let _ = rt.logs.drain_all(&rt.epoll);
+        log::info(format_args!(
+            "stopped all services in {}ms",
+            total_start.elapsed().as_millis()
+        ));
     }
 
     /// Collect `root` and all loaded transitive `Requires=` / `Wants=`
@@ -2000,7 +2096,10 @@ impl Supervisor {
                 Ok(pid) => {
                     let service = self.services.get_mut(name).unwrap();
                     service.stop_exec_pid = Some(pid);
-                    service.stop_phase = Some(StopPhase::ExecStop);
+                    let timeout = service.stop_timeout(grace);
+                    service.stop_phase = Some(StopPhase::ExecStop {
+                        deadline: now + timeout,
+                    });
                     log::info(format_args!("{name}: started ExecStop (pid {pid})"));
                     return;
                 }
@@ -2073,7 +2172,20 @@ impl Supervisor {
         let Some(service) = self.services.get(name) else {
             return;
         };
-        if service.stop_exec_pid.is_some() {
+        if let Some(exec_pid) = service.stop_exec_pid {
+            if let Some(StopPhase::ExecStop { deadline }) = service.stop_phase
+                && now >= deadline
+            {
+                log::warn(format_args!(
+                    "{name}: ExecStop timed out; killing pid {exec_pid}"
+                ));
+                unsafe {
+                    libc::kill(exec_pid as i32, libc::SIGKILL);
+                }
+                let service = self.services.get_mut(name).unwrap();
+                service.stop_exec_pid = None;
+                self.enter_terminate_phase(name, rt, grace, now);
+            }
             return;
         }
         let phase = match service.stop_phase {
@@ -2087,7 +2199,7 @@ impl Supervisor {
         let main_gone = service.pid.is_none();
 
         match phase {
-            StopPhase::ExecStop => {
+            StopPhase::ExecStop { .. } => {
                 self.enter_terminate_phase(name, rt, grace, now);
             }
             StopPhase::Terminate { deadline } => {
