@@ -131,7 +131,7 @@ On Arch Linux, `runix` runs upstream package units directly wherever possible:
 [../packaging/arch/PKGBUILD](../packaging/arch/PKGBUILD) builds two split packages for Arch Linux:
 
 - `runix`: installs `/usr/bin/runix`, `/usr/bin/runixctl`, man pages, completions, empty `/etc/runix/{system,enabled}`, and reference Arch glue under `/usr/share/runix/arch/` without modifying `/sbin/init`.
-- `runix-init`: replaces `systemd-sysvcompat` (`provides=('systemd-sysvcompat' 'init')`) while keeping `systemd` installed for `systemd-udevd`, `libsystemd`, and pacman hooks. Symlinks `/usr/bin/init` (and `/sbin/init`) to `runix`, and `poweroff`/`reboot`/`halt`/`shutdown` to `runixctl`. Bootloaders need no `init=/sbin/runix` flag; `/usr/lib/systemd/systemd` remains available via `init=/usr/lib/systemd/systemd` as a rescue fallback.
+- `runix-init`: replaces `systemd-sysvcompat` (`provides=('systemd-sysvcompat' 'init')`) with only `depends=('runix')` (`systemd` and `eudev` are `optdepends`). Symlinks `/usr/bin/init` (and `/sbin/init`) to `runix`, and `poweroff`/`reboot`/`halt`/`shutdown` to `runixctl`. Bootloaders need no `init=/sbin/runix` flag; on stock Arch, `/usr/lib/systemd/systemd` remains available via `init=/usr/lib/systemd/systemd` as a rescue fallback.
 
 ## Known gaps
 
