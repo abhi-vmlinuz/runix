@@ -25,6 +25,7 @@ ROOT_DEV="${1:-/dev/nvme0n1p6}"
 ESP_DEV="${2:-/dev/nvme0n1p5}"
 GRUB_CFG="${GRUB_CFG:-/boot/grub2/grub.cfg}"
 ENTRY_FILE="${GRUB_ENTRY_FILE:-/etc/grub.d/41_arch}"
+RUNIX_LOG_FILE="${RUNIX_LOG_FILE-/var/log/runix.log}"
 
 uuid_of() {
     local dev="$1" value=""
@@ -47,6 +48,10 @@ if [ -z "$ESP_UUID" ]; then
 fi
 
 generate_entry() {
+    local log_opt=""
+    if [ -n "$RUNIX_LOG_FILE" ]; then
+        log_opt=" runix.log_file=$RUNIX_LOG_FILE"
+    fi
     cat <<EOF
 #!/bin/sh
 exec tail -n +3 \$0
@@ -56,7 +61,7 @@ exec tail -n +3 \$0
 
 menuentry 'runix on Arch Linux' --class arch --class gnu-linux --class gnu --class os \$menuentry_id_option 'runix-arch' {
     search --no-floppy --fs-uuid --set=root $ESP_UUID
-    linux /vmlinuz-linux root=UUID=$ROOT_UUID rw init=/sbin/runix console=ttyS0 console=tty0 quiet loglevel=0 runix.log_level=warn net.ifnames=0
+    linux /vmlinuz-linux root=UUID=$ROOT_UUID rw init=/sbin/runix console=ttyS0 console=tty0 quiet loglevel=0 runix.log_level=warn${log_opt} net.ifnames=0
     initrd /initramfs-linux.img
 }
 EOF
