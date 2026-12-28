@@ -100,9 +100,11 @@ demand).
 
 | Name | Source | Description |
 |---|---|---|
-| `RUNIX_LOG_LEVEL` | environment | Console log level: `debug`, `info` (default), `warn`, `error` or `quiet`. At `warn` and above, lifecycle info lines and forwarded service output are suppressed; warnings/errors remain. |
+| `RUNIX_LOG_LEVEL` | environment | Console log level: `debug` (`0`), `info` (`1`, default), `warn` (`2`), `error` (`3`) or `quiet` (`4`). At `warn` and above, lifecycle info lines and forwarded service output are suppressed on the console; warnings/errors remain. |
+| `RUNIX_LOG_FILE` | environment | Persistent log file path (default `/run/runix/runix.log` in PID 1; disabled in subreaper unless set). Captures `info` and above regardless of console level, rotating to `<path>.1` at 4 MiB. Set to `none`/`off`/empty to disable. |
 | `RUNIX_LOG_TICKS` | environment | When set, logs one `timer tick N` line per timer tick (debug/test only; off by default). |
 | `runix.log_level=<level>` | kernel command line | Overrides `RUNIX_LOG_LEVEL`; last occurrence wins. Generated Arch boot entries use `runix.log_level=warn`. |
+| `runix.log_file=<path>` | kernel command line | Overrides `RUNIX_LOG_FILE`. Use `runix.log_file=/var/log/runix.log` to persist logs across crashes and reboots instead of `tmpfs` `/run/runix/runix.log`. |
 | `runix.boot_test=1` | kernel command line | When `/etc/runix/boot-test.sh` exists, spawns it as an unmanaged test child. |
 
 ## Signals for runix

@@ -3,7 +3,7 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-On branch `feat/runixctl-blame` from `main` at `12297e7` (PR #4–#15 merged; `v0.1.1-beta` published). Added `runixctl blame` / `BLAME` protocol (`D-065`) tracking activation duration across all 5 unit types (socket, simple, notify, forking, oneshot) and rendering slowest-first. Verified: `./scripts/ci.sh` PASSED (**194 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); Arch interactive VM overlay **55/55 PASS** (`56ms` parallel stop); end-to-end subreaper `runixctl blame` returned `368.6ms slow.service` / `14.4ms fast.service`. `p6` untouched.
+On `main` (PR #4–#16 merged; `v0.1.1-beta` published; `p6` patched to `ca10e3d`). Documented `RUNIX_LOG_FILE`/`runix.log_file=` in `docs/CLI.md`, defaulted `scripts/add-arch-to-fedora-grub.sh` to `runix.log_file=/var/log/runix.log` so crash logs survive reboots, synced `I-099` (`openresolv`/`wg-quick` DNS) from `p6`, and logged `I-100` (lid-close/resume DRM error + reboot on `p6`, awaiting persistent log capture).
 
 ## Current task
 - Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.
