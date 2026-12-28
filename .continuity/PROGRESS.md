@@ -3,7 +3,7 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-On `main` (PR #4–#11 merged; `v0.1.0-beta.1` released). Added Level 1 native Arch init (`D-064`): `argv[0]` multi-call dispatch in `runixctl` (`poweroff`, `reboot`, `halt`, `shutdown`) and split `packaging/arch/PKGBUILD` (`runix` + `runix-init` providing/conflicting `systemd-sysvcompat` with `depends=('runix')` and `systemd`/`eudev` as `optdepends`). Verified: `./scripts/ci.sh` PASSED (**192 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); Arch VM overlay booted with `/usr/bin/init -> runix` and **no `init=` flag**, clean poweroff via bare `shutdown -h now` (`62ms` stop, `15ms` sync). `p6` untouched.
+On `main` (PR #4–#12 merged; preparing `v0.1.1-beta`). Added Level 1 native Arch init (`D-064`): `argv[0]` multi-call dispatch in `runixctl` (`poweroff`, `reboot`, `halt`, `shutdown`) and split `packaging/arch/PKGBUILD` (`runix` + `runix-init` providing/conflicting `systemd-sysvcompat` with `depends=('runix')` and `systemd`/`eudev` as `optdepends`). Verified: `./scripts/ci.sh` PASSED (**192 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); Arch VM overlay booted with `/usr/bin/init -> runix` and **no `init=` flag**, clean poweroff via bare `shutdown -h now` (`62ms` stop, `15ms` sync). `p6` untouched.
 
 ## Current task
 - Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.
