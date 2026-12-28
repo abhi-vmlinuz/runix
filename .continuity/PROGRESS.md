@@ -3,7 +3,7 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-On branch `polish/status-ui` from `main` at `562c8d9` (`v0.1.0-beta.1` released; PR #4–#9 merged). Reworked `runixctl status` overview: added `UPTIME`, `MEM`, and `SYSTEM`/`USER` grouping (by non-root `User=`), compact inline failed exit cause, and clean TTY rendering (top summary with no status banner, bold headers with thin rule borders, semantic foreground state colors; plain grep-friendly output when piped or `NO_COLOR`). Verified: `./scripts/ci.sh` PASSED (**191 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); Arch interactive VM overlay test **55/55 PASS**. Previous PR #9 (`562c8d9`) fixed slow reboot (`I-098`, `D-063`).
+On branch `feat/native-arch-init` from `main` at `cc15d54` (`v0.1.0-beta.1` released; PR #4–#10 merged). Added Level 1 native Arch init (`D-064`): `argv[0]` multi-call dispatch in `runixctl` (`poweroff`, `reboot`, `halt`, `shutdown`) and split `packaging/arch/PKGBUILD` (`runix` + `runix-init` providing/conflicting `systemd-sysvcompat`, keeping `systemd` for `systemd-udevd`/`libsystemd`/hooks). Verified: `./scripts/ci.sh` PASSED (**192 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); Arch VM overlay booted with `/usr/bin/init -> runix` and **no `init=` flag**, verified all applets and clean poweroff via bare `shutdown -h now` (`stopped all services in 62ms`, `sync completed in 15ms`). `p6` untouched.
 
 ## Current task
 - Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.

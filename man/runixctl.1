@@ -142,6 +142,39 @@ Ask
 .B runix
 to shut down and reboot (in subreaper mode, exit cleanly).
 .TP
+.B halt
+Alias for
+.BR poweroff .
+.TP
+.B shutdown " [-h|-P|-H|-r] [--no-wall] [now|+0] [MESSAGE ...]"
+Immediate poweroff (default,
+.BR -h / -P / -H )
+or reboot
+.RB ( -r ).
+Delayed times and
+.B -c
+are rejected with an error.
+.B runixctl
+also dispatches on
+.B argv[0]
+when symlinked as
+.BR poweroff ,
+.BR reboot ,
+.BR halt ,
+or
+.B shutdown
+(used by
+.B runix-init
+to replace
+.BR systemd-sysvcompat ).
+Use
+.B --help
+for usage under
+.BR shutdown ,
+since
+.B -h
+means halt/poweroff.
+.TP
 .B notify " [--ready] [--reloading] [--stopping] [--status=TEXT] [--mainpid=PID] [KEY=VALUE ...]"
 Send an
 .B sd_notify

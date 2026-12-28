@@ -126,6 +126,13 @@ On Arch Linux, `runix` runs upstream package units directly wherever possible:
 - **D-Bus activated on demand (no unit enabled in `runix`):** `polkitd`, `accounts-daemon`, `upowerd`, `nm-dispatcher`.
 - **Minimal distro glue in `scripts/arch/`:** `dbus-broker.service` (classic `dbus-daemon`), `elogind.service`, `udev.service`, `udev-trigger.service`, `modules-load.service` (`runix-modules-load.sh`), `sysctl.service`, `user-runtime-dir.service`, `control-socket-perms.service`, `getty-tty1.service`, `NetworkManager.service` (upstream unit also lists `Also=NetworkManager-wait-online.service`, which waits for `nm-online`; `Also=NetworkManager-dispatcher.service` is automatically skipped by `runixctl enable` because it has a direct D-Bus launcher), `wpa_supplicant.service`, and fallback `network.service` (when NetworkManager is not used).
 
+## Arch packaging (`runix` + `runix-init`)
+
+[../packaging/arch/PKGBUILD](../packaging/arch/PKGBUILD) builds two split packages for Arch Linux:
+
+- `runix`: installs `/usr/bin/runix`, `/usr/bin/runixctl`, man pages, completions, empty `/etc/runix/{system,enabled}`, and reference Arch glue under `/usr/share/runix/arch/` without modifying `/sbin/init`.
+- `runix-init`: replaces `systemd-sysvcompat` (`provides=('systemd-sysvcompat' 'init')`) while keeping `systemd` installed for `systemd-udevd`, `libsystemd`, and pacman hooks. Symlinks `/usr/bin/init` (and `/sbin/init`) to `runix`, and `poweroff`/`reboot`/`halt`/`shutdown` to `runixctl`. Bootloaders need no `init=/sbin/runix` flag; `/usr/lib/systemd/systemd` remains available via `init=/usr/lib/systemd/systemd` as a rescue fallback.
+
 ## Known gaps
 
 The full tracker lives in [../.continuity/ISSUES.md](../.continuity/ISSUES.md). Key open items:
@@ -133,7 +140,6 @@ The full tracker lives in [../.continuity/ISSUES.md](../.continuity/ISSUES.md). 
 - `I-003`: `.timer` units are not implemented (deferred).
 - `I-009`: systemd sandboxing/hardening directives are logged at `info` but not enforced.
 - `I-037`: `<target>.wants/` auto-discovery is intentionally not enabled so `/etc/runix/enabled/` stays the single explicit source of truth (matching `runit`'s `/var/service/` model).
-- `I-032`: fatal PID 1 startup error parks instead of syncing and attempting emergency reboot.
 - `I-002`: drop-in parse errors report line numbers from the concatenated text rather than the originating file.
 - `I-096`: `runixctl`'s `render_status_unit` parses formatted lines positionally rather than structured protocol output.
 - Void Linux validation against the latest `main` build (`target/rootfs.qcow2` rebuild and `getty` setup for `I-004`) is next after bare-metal Arch confirmation.

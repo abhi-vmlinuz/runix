@@ -1,0 +1,21 @@
+post_install() {
+    cat <<'EOF'
+==> runix-init installed:
+    /usr/bin/init (and /sbin/init) now point to runix.
+    poweroff, reboot, halt, and shutdown now dispatch through runixctl.
+    Bootloaders (GRUB, systemd-boot, os-prober) no longer need init=/sbin/runix.
+
+    Stock systemd remains at /usr/lib/systemd/systemd as a rescue fallback.
+    To boot into systemd once, pass:
+        init=/usr/lib/systemd/systemd
+EOF
+}
+
+post_remove() {
+    cat <<'EOF'
+==> runix-init removed:
+    Reinstall systemd-sysvcompat to restore /sbin/init -> /usr/lib/systemd/systemd
+    before rebooting:
+        pacman -S systemd-sysvcompat
+EOF
+}
