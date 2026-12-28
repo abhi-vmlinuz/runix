@@ -3,7 +3,7 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-On branch `fix/parallel-shutdown` from `main` at `1d613ed` (`v0.1.0-beta.1` released; PR #4–#8 merged). Fixed slow reboot (`I-098`, `D-063`): `stop_all_blocking` now stops services in parallel reverse-DAG waves, `StopPhase::ExecStop` enforces a deadline, `TimeoutStopSec=0`/`infinity` falls back to `default_grace`, and shutdown logs slow unit stops (>=200ms), total teardown, and `sync()` duration. Verified: `./scripts/ci.sh` PASSED (**190 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); Arch interactive VM overlay test **55/55 PASS** (`stopped all services in 79ms`, `sync completed in 12ms`). Bare-metal `docs/BENCHMARKS.md` published in PR #8 (`58b5326`).
+On branch `polish/status-ui` from `main` at `562c8d9` (`v0.1.0-beta.1` released; PR #4–#9 merged). Reworked `runixctl status` overview: added `UPTIME`, `MEM`, and `SYSTEM`/`USER` grouping (by non-root `User=`), compact inline failed exit cause, and clean TTY rendering (top summary with no status banner, bold headers with thin rule borders, semantic foreground state colors; plain grep-friendly output when piped or `NO_COLOR`). Verified: `./scripts/ci.sh` PASSED (**191 Rust tests**, clippy `-D warnings`, fmt, static musl builds, man/completions); Arch interactive VM overlay test **55/55 PASS**. Previous PR #9 (`562c8d9`) fixed slow reboot (`I-098`, `D-063`).
 
 ## Current task
 - Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.

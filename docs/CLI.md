@@ -160,11 +160,10 @@ Arguments: none.
 Shows the overview table of all loaded units, in start order:
 
 ```
-UNIT                      STATE     PID  DESCRIPTION
-getty-tty1.service      running   165  Getty on tty1 (interactive console login)
-journald.service        running   166  System journal (systemd-journald) for dbus-broker logging
-docker.service           stopped     -  Docker Application Container Engine
-Summary: 3 units (2 running, 1 stopped)
+UNIT                 STATE    PID  UPTIME  MEM       DESCRIPTION
+getty-tty1.service   running  165  8m 04s  1.4 MiB   Getty on tty1 (interactive console login)
+docker.service       stopped    -       -        -   Docker Application Container Engine
+Summary: 2 units (1 running, 1 stopped) · up 8m 05s · mem 820 KiB
 ```
 
 Columns:
@@ -172,11 +171,15 @@ Columns:
 - `UNIT` — unit name
 - `STATE` — `running`, `starting`, `stopping`, `stopped` or `failed`
 - `PID` — main process PID, or `-`
-- `DESCRIPTION` — unit `Description=`
+- `UPTIME` — active service uptime, or `-`
+- `MEM` — unit cgroup `memory.current`, or `-`
+- `DESCRIPTION` — unit `Description=` (or compact exit cause and age for failed units)
 
-Followed by:
+When non-root units (`User=` other than `root`/`0`) are loaded, the table groups rows under `SYSTEM` and `USER` (or `USER (<name>)` when all non-root units share one user).
 
-- `Summary: <N> unit(s) (<count> <state>, ...)` with per-state counts.
+On interactive TTYs (without `NO_COLOR`), `runixctl` moves the counts, uptime, and PID 1 RSS to a compact summary line at the top (no status banner), draws a thin border under the column header and between `SYSTEM`/`USER`, prepends semantic state glyphs (`●`, `◐`, `○`, `✗`), and hides the trailing `Summary:` and duplicate `Failed:` lines. Piped output keeps unit names at column 0 with zero ANSI escapes:
+
+- `Summary: <N> unit(s) (<count> <state>, ...) · up <dur> · mem <rss>`
 - `Failed: <unit>: <exit description>` for each failed unit, for example
   `Failed: keyd.service: exited with code 255` or
   `Failed: keyd.service: no exit status (see boot log)`.
