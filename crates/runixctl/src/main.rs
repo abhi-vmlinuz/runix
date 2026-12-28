@@ -22,6 +22,7 @@ USAGE:
 
 COMMANDS:
     status [--all] [UNIT]  Show all units, or detailed status for one unit
+    blame              Show unit activation times, slowest first
     start <UNIT>       Start a unit (loads an installed unit on demand)
     stop <UNIT>        Stop a unit (ExecStop, SIGTERM, grace, then cgroup.kill)
     restart <UNIT>     Stop then start a unit
@@ -191,6 +192,12 @@ impl Cli {
                 1 => Request::StatusUnit(positionals[0].clone()),
                 _ => return Err("STATUS accepts at most one unit name".to_string()),
             },
+            "BLAME" => {
+                if !positionals.is_empty() {
+                    return Err("BLAME takes no arguments".to_string());
+                }
+                Request::Blame
+            }
             "POWEROFF" | "REBOOT" | "HALT" => {
                 if !positionals.is_empty() {
                     return Err(format!("{command} takes no arguments"));
@@ -608,6 +615,67 @@ pub fn render_status_overview(lines: &[String], color: bool) -> Vec<String> {
     out
 }
 
+fn blame_duration_color(text: &str) -> &'static str {
+    if text.contains('m') && !text.ends_with("ms") {
+        return "\x1b[91m";
+    }
+    if let Some(secs) = text.strip_suffix('s') {
+        if let Some(ms_str) = secs.strip_suffix('m') {
+            if let Ok(ms) = ms_str.parse::<f64>() {
+                if ms >= 250.0 {
+                    return "\x1b[93m";
+                } else if ms < 20.0 {
+                    return "\x1b[2m";
+                }
+            }
+            return "";
+        }
+        if secs.parse::<f64>().is_ok_and(|s| s >= 1.0) {
+            return "\x1b[91m";
+        }
+    }
+    ""
+}
+
+/// Render a `BLAME` response.
+///
+/// Piped / `NO_COLOR` output stays plain and right-aligned. On interactive
+/// TTYs, bolds the header, draws a thin rule underneath, and colorizes slow
+/// activation durations (red >= 1s, yellow >= 250ms, dim < 20ms).
+pub fn render_blame(lines: &[String], color: bool) -> Vec<String> {
+    if !color {
+        return lines.iter().map(|line| strip_ansi(line)).collect();
+    }
+    let Some(header) = lines.first() else {
+        return Vec::new();
+    };
+    let Some(unit_start) = header.find("UNIT") else {
+        return lines.to_vec();
+    };
+    let max_w = lines
+        .iter()
+        .map(|l| l.len())
+        .max()
+        .unwrap_or(header.len())
+        .clamp(24, 78);
+    let rule = "─".repeat(max_w);
+    let mut out = Vec::with_capacity(lines.len() + 1);
+    out.push(format!("\x1b[1m{header}\x1b[0m"));
+    out.push(format!("\x1b[2m{rule}\x1b[0m"));
+    for line in &lines[1..] {
+        let split = unit_start.min(line.len());
+        let time_col = &line[..split];
+        let unit_col = &line[split..];
+        let c = blame_duration_color(time_col.trim());
+        if c.is_empty() {
+            out.push(line.clone());
+        } else {
+            out.push(format!("{c}{time_col}\x1b[0m{unit_col}"));
+        }
+    }
+    out
+}
+
 fn should_use_color(is_tty: bool, no_color: Option<&OsStr>) -> bool {
     is_tty && no_color.is_none_or(|v| v.is_empty())
 }
@@ -731,6 +799,7 @@ fn main() -> ExitCode {
             let lines = match request {
                 Request::Status => render_status_overview(&lines, color),
                 Request::StatusUnit(_) => render_status_unit(&lines, cli.all, color),
+                Request::Blame => render_blame(&lines, color),
                 _ if color => lines,
                 _ => lines.into_iter().map(|line| strip_ansi(&line)).collect(),
             };
@@ -1153,5 +1222,37 @@ mod tests {
             Cli::parse_with_argv0("reboot", args(&["--socket", "/tmp/test.sock"])).unwrap();
         assert_eq!(sock_cli.socket, PathBuf::from("/tmp/test.sock"));
         assert_eq!(sock_cli.request, Some(Request::Reboot));
+    }
+
+    #[test]
+    fn renders_blame_tty_and_plain() {
+        assert_eq!(
+            Cli::parse(args(&["blame"])).unwrap().request,
+            Some(Request::Blame)
+        );
+        assert!(Cli::parse(args(&["blame", "extra"])).is_err());
+
+        let lines = vec![
+            "   TIME  UNIT".to_string(),
+            "  1.42s  udev-trigger.service".to_string(),
+            "318.4ms  docker.service".to_string(),
+            " 42.1ms  elogind.service".to_string(),
+            "  0.8ms  docker.socket".to_string(),
+        ];
+        let plain = render_blame(&lines, false);
+        assert_eq!(plain, lines);
+        assert!(plain.iter().all(|l| !l.contains('\x1b')));
+
+        let tty = render_blame(&lines, true);
+        let stripped: Vec<String> = tty.iter().map(|l| strip_ansi(l)).collect();
+        assert_eq!(stripped[0], lines[0]);
+        assert!(stripped[1].starts_with("──"));
+        assert_eq!(stripped[2], lines[1]);
+        assert!(tty[2].contains("\x1b[91m"));
+        assert!(tty[3].contains("\x1b[93m"));
+        assert!(tty[5].contains("\x1b[2m"));
+
+        let empty = vec!["no activation timings recorded yet".to_string()];
+        assert_eq!(render_blame(&empty, true), empty);
     }
 }

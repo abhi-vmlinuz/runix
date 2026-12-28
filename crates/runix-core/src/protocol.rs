@@ -1,10 +1,10 @@
 //! Line protocol between `runixctl` and the `runix` control socket.
 //!
 //! One request per connection:
-//! * client sends a single line: `STATUS`, `STATUS <unit>`, `START <unit>`,
-//!   `STOP <unit>`, `RESTART <unit>`, `RELOAD <unit>`, `ENABLE <unit>`,
-//!   `DISABLE <unit>`, `CAT <unit>`, `OVERRIDE <unit>`, `POWEROFF` or `REBOOT`
-//!   followed by `\n`,
+//! * client sends a single line: `STATUS`, `STATUS <unit>`, `BLAME`,
+//!   `START <unit>`, `STOP <unit>`, `RESTART <unit>`, `RELOAD <unit>`,
+//!   `ENABLE <unit>`, `DISABLE <unit>`, `CAT <unit>`, `OVERRIDE <unit>`,
+//!   `POWEROFF` or `REBOOT` followed by `\n`,
 //! * server replies with `OK\n` optionally followed by payload lines, or
 //!   `ERR <message>\n`, then closes the connection (EOF frames the response).
 
@@ -21,6 +21,7 @@ pub const DEFAULT_SOCKET: &str = crate::paths::CONTROL_SOCKET;
 pub enum Request {
     Status,
     StatusUnit(String),
+    Blame,
     Start(String),
     Stop(String),
     Restart(String),
@@ -56,6 +57,13 @@ impl Request {
                 [unit] => Ok(Request::StatusUnit((*unit).to_string())),
                 _ => Err("STATUS accepts at most one unit name".to_string()),
             },
+            "BLAME" => {
+                if rest.is_empty() {
+                    Ok(Request::Blame)
+                } else {
+                    Err("BLAME takes no arguments".to_string())
+                }
+            }
             "POWEROFF" => {
                 if rest.is_empty() {
                     Ok(Request::PowerOff)
@@ -87,6 +95,7 @@ impl Request {
         match self {
             Request::Status => "STATUS".to_string(),
             Request::StatusUnit(unit) => format!("STATUS {unit}"),
+            Request::Blame => "BLAME".to_string(),
             Request::Start(unit) => format!("START {unit}"),
             Request::Stop(unit) => format!("STOP {unit}"),
             Request::Restart(unit) => format!("RESTART {unit}"),
@@ -178,6 +187,7 @@ mod tests {
         for request in [
             Request::Status,
             Request::StatusUnit("sshd.service".into()),
+            Request::Blame,
             Request::Start("sshd.service".into()),
             Request::Stop("sshd.service".into()),
             Request::Restart("getty@ttyS0.service".into()),
