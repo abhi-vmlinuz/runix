@@ -405,6 +405,177 @@ pub fn render_status_unit(lines: &[String], all: bool, color: bool) -> Vec<Strin
     out
 }
 
+fn state_glyph(state: &str) -> &'static str {
+    match state {
+        "running" | "starting" => "●",
+        "stopping" => "◐",
+        "stopped" => "○",
+        "failed" => "✗",
+        _ => " ",
+    }
+}
+
+fn format_overview_summary(summary_line: &str) -> String {
+    let body = summary_line
+        .strip_prefix("Summary: ")
+        .unwrap_or(summary_line);
+    let mut parts = body.split(" · ");
+    let first = parts.next().unwrap_or("");
+    let meta: Vec<&str> = parts.collect();
+
+    let count_segment = if let (Some(open), Some(close)) = (first.find('('), first.rfind(')'))
+        && close > open
+    {
+        let inner = &first[open + 1..close];
+        let styled: Vec<String> = inner
+            .split(", ")
+            .map(|item| {
+                let state = item.split_whitespace().nth(1).unwrap_or("");
+                let color = state_color(state);
+                if color.is_empty() {
+                    item.to_string()
+                } else {
+                    format!("{color}{item}\x1b[0m")
+                }
+            })
+            .collect();
+        styled.join(" \x1b[2m·\x1b[0m ")
+    } else {
+        first.to_string()
+    };
+
+    if meta.is_empty() {
+        count_segment
+    } else {
+        let meta_text: Vec<String> = meta
+            .into_iter()
+            .map(|m| {
+                if let Some((label, value)) = m.split_once(' ') {
+                    format!("\x1b[2m{label}\x1b[0m {value}")
+                } else {
+                    m.to_string()
+                }
+            })
+            .collect();
+        format!("{count_segment}   {}", meta_text.join("   "))
+    }
+}
+
+fn is_section_header(line: &str) -> bool {
+    line == "SYSTEM" || line == "USER" || (line.starts_with("USER (") && line.ends_with(')'))
+}
+
+fn style_overview_row(
+    line: &str,
+    state_start: usize,
+    col_ends: [usize; 3],
+    desc_start: usize,
+) -> String {
+    let [pid_end, up_end, mem_end] = col_ends;
+    let slice = |start: usize, end: usize| -> &str {
+        if start >= line.len() {
+            ""
+        } else {
+            &line[start..end.min(line.len())]
+        }
+    };
+    let unit_col = slice(0, state_start);
+    let pid_region = slice(state_start, pid_end);
+    let pid_trimmed = pid_region.trim_end();
+    let pid_split = pid_trimmed.rfind(' ').map(|i| i + 1).unwrap_or(0);
+    let state_col = &pid_region[..pid_split];
+    let pid_col = &pid_region[pid_split..];
+    let up_col = slice(pid_end, up_end);
+    let mem_col = slice(up_end, mem_end);
+    let sep_before_desc = slice(mem_end, desc_start);
+    let desc_col = slice(desc_start, line.len());
+
+    let state = state_col.trim();
+    let color = state_color(state);
+    let glyph = state_glyph(state);
+    let glyph_prefix = if color.is_empty() {
+        format!("{glyph} ")
+    } else {
+        format!("{color}{glyph}\x1b[0m ")
+    };
+    let styled_state = if color.is_empty() {
+        state_col.to_string()
+    } else {
+        format!("{color}{state_col}\x1b[0m")
+    };
+    let dim_dash = |s: &str| {
+        if s.trim() == "-" {
+            format!("\x1b[2m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    };
+    let styled_desc = if desc_col.is_empty() {
+        String::new()
+    } else if state == "failed" {
+        format!("\x1b[91m{desc_col}\x1b[0m")
+    } else {
+        format!("\x1b[2m{desc_col}\x1b[0m")
+    };
+
+    format!(
+        "{glyph_prefix}{unit_col}{styled_state}{}{}{}{sep_before_desc}{styled_desc}",
+        dim_dash(pid_col),
+        dim_dash(up_col),
+        dim_dash(mem_col),
+    )
+}
+
+/// Render a `STATUS` overview response.
+///
+/// When `color` is false (piped or `NO_COLOR`), keeps unit names at column 0
+/// with plain text and no ANSI escapes. On interactive TTYs, moves the summary
+/// to the top (without a `runix running` banner), adds semantic state glyphs
+/// and colors, and bolds column/section headers.
+pub fn render_status_overview(lines: &[String], color: bool) -> Vec<String> {
+    if !color {
+        return lines.iter().map(|line| strip_ansi(line)).collect();
+    }
+    let Some(header) = lines.first() else {
+        return Vec::new();
+    };
+    let (Some(state_start), Some(pid_idx), Some(up_idx), Some(mem_idx), Some(desc_start)) = (
+        header.find("STATE"),
+        header.find("PID"),
+        header.find("UPTIME"),
+        header.find("MEM"),
+        header.find("DESCRIPTION"),
+    ) else {
+        return lines.to_vec();
+    };
+    let col_ends = [
+        pid_idx + "PID".len(),
+        up_idx + "UPTIME".len(),
+        mem_idx + "MEM".len(),
+    ];
+    let rule = "─".repeat(header.len().clamp(40, 78));
+    let mut out = Vec::new();
+    if let Some(summary) = lines.iter().find(|l| l.starts_with("Summary: ")) {
+        out.push(format_overview_summary(summary));
+        out.push(String::new());
+    }
+    out.push(format!("\x1b[1m  {header}\x1b[0m"));
+    out.push(format!("\x1b[2m  {rule}\x1b[0m"));
+    for line in &lines[1..] {
+        if line.starts_with("Summary: ") || line.starts_with("Failed: ") {
+            continue;
+        }
+        if line.is_empty() {
+            out.push(format!("\x1b[2m  {rule}\x1b[0m"));
+        } else if is_section_header(line) {
+            out.push(format!("\x1b[1m{line}\x1b[0m"));
+        } else {
+            out.push(style_overview_row(line, state_start, col_ends, desc_start));
+        }
+    }
+    out
+}
+
 fn should_use_color(is_tty: bool, no_color: Option<&OsStr>) -> bool {
     is_tty && no_color.is_none_or(|v| v.is_empty())
 }
@@ -454,6 +625,7 @@ fn main() -> ExitCode {
                 std::env::var_os("NO_COLOR").as_deref(),
             );
             let lines = match request {
+                Request::Status => render_status_overview(&lines, color),
                 Request::StatusUnit(_) => render_status_unit(&lines, cli.all, color),
                 _ if color => lines,
                 _ => lines.into_iter().map(|line| strip_ansi(&line)).collect(),
@@ -776,5 +948,51 @@ mod tests {
             "READY=1\nSTATUS=up and running\nMAINPID=42\nCUSTOM=yes\n"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn renders_status_overview_tty_and_plain() {
+        let lines = vec![
+            "UNIT             STATE       PID  UPTIME  MEM       DESCRIPTION".to_string(),
+            "SYSTEM".to_string(),
+            "elogind.service  running   12345  8m 04s  2.7 MiB   User login management".to_string(),
+            "docker.service   failed        -       -        -   exit 1 (2m ago)".to_string(),
+            String::new(),
+            "USER (arch)".to_string(),
+            "niri.service     running     412  8m 01s  42.3 MiB  Niri compositor".to_string(),
+            "Summary: 3 units (2 running, 1 failed) · up 8m 05s · mem 820 KiB".to_string(),
+            "Failed: docker.service: exited with code 1".to_string(),
+        ];
+        let plain = render_status_overview(&lines, false);
+        assert_eq!(plain, lines);
+        assert!(plain.iter().all(|l| !l.contains('\x1b')));
+        assert!(plain[2].starts_with("elogind.service"));
+
+        let tty = render_status_overview(&lines, true);
+        let stripped: Vec<String> = tty.iter().map(|l| strip_ansi(l)).collect();
+        // Summary moves to top without any "runix running" status banner.
+        assert_eq!(
+            stripped[0],
+            "2 running · 1 failed   up 8m 05s   mem 820 KiB"
+        );
+        assert!(!stripped[0].contains("runix"));
+        assert!(stripped[1].is_empty());
+        assert!(stripped[2].starts_with("  UNIT"));
+        assert!(stripped[3].starts_with("  ──"));
+        assert_eq!(stripped[4], "SYSTEM");
+        assert!(stripped[5].starts_with("● elogind.service"));
+        assert!(stripped[6].starts_with("✗ docker.service"));
+        assert!(stripped[6].contains("exit 1 (2m ago)"));
+        assert!(stripped[7].starts_with("  ──"));
+        assert_eq!(stripped[8], "USER (arch)");
+        assert!(stripped[9].starts_with("● niri.service"));
+        assert!(tty[5].contains("\x1b[92mrunning"));
+        assert!(!tty[5].contains("\x1b[92mrunning   12345"));
+        assert!(tty[6].contains("\x1b[91mfailed"));
+        assert!(!stripped.iter().any(|l| l.starts_with("Summary: ")));
+        assert!(!stripped.iter().any(|l| l.starts_with("Failed: ")));
+        // Exact column preservation after stripping ANSI.
+        assert_eq!(stripped[5], format!("● {}", lines[2]));
+        assert_eq!(stripped[6], format!("✗ {}", lines[3]));
     }
 }

@@ -212,6 +212,8 @@ pub struct Supervisor {
     pending_starts: BTreeSet<String>,
     /// Power action requested via `runixctl`, consumed by the event loop.
     requested_action: Option<RequestedAction>,
+    /// When this supervisor instance started (for summary uptime).
+    started_at: Instant,
     cgroups: Option<CgroupManager>,
     loader: UnitLoader,
     enabled_dir: PathBuf,
@@ -276,6 +278,7 @@ impl Supervisor {
             predecessors,
             pending_starts: BTreeSet::new(),
             requested_action: None,
+            started_at: Instant::now(),
             cgroups,
             loader,
             enabled_dir,
@@ -365,57 +368,160 @@ impl Supervisor {
     }
 
     /// Overview table plus a state-count summary for `runixctl status`.
-    fn status_overview_lines(&self) -> Vec<String> {
-        let mut rows: Vec<(String, String, String, String)> = Vec::new();
+    ///
+    /// Keeps unit names at column 0 with plain state strings so piped callers
+    /// and shell tests can grep cleanly; `runixctl` adds glyphs, colors, and
+    /// moves the summary to the top on interactive TTYs.
+    fn status_overview_lines(&self, now: Instant) -> Vec<String> {
+        struct Row {
+            unit: String,
+            state: ServiceState,
+            state_text: String,
+            pid: String,
+            uptime: String,
+            mem: String,
+            description: String,
+            user: Option<String>,
+        }
+        let mut system_rows: Vec<Row> = Vec::new();
+        let mut user_rows: Vec<Row> = Vec::new();
         for name in &self.order {
             let Some(service) = self.services.get(name) else {
                 continue;
             };
-            let pid = service
-                .pid
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| "-".to_string());
-            let description = service.unit.unit.description.clone().unwrap_or_default();
-            rows.push((
-                service.unit.name.clone(),
-                service.state.to_string(),
+            let is_active_state = matches!(
+                service.state,
+                ServiceState::Running | ServiceState::Starting | ServiceState::Stopping
+            );
+            let pid = if is_active_state {
+                service
+                    .pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            } else {
+                "-".to_string()
+            };
+            let uptime = if is_active_state {
+                service
+                    .started_at
+                    .map(|started| format_duration_human(now.saturating_duration_since(started)))
+                    .unwrap_or_else(|| "-".to_string())
+            } else {
+                "-".to_string()
+            };
+            let mem = if is_active_state && service.cgroup_dir.is_some() {
+                read_cgroup_metrics(service)
+                    .0
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "-".to_string())
+            } else {
+                "-".to_string()
+            };
+            let description = if service.state == ServiceState::Failed {
+                let exit = service
+                    .last_exit
+                    .map(format_compact_exit)
+                    .unwrap_or_else(|| "failed".to_string());
+                match service.last_exit_at {
+                    Some(at) => format!(
+                        "{exit} ({} ago)",
+                        format_duration_human(now.saturating_duration_since(at))
+                    ),
+                    None => exit,
+                }
+            } else {
+                service.unit.unit.description.clone().unwrap_or_default()
+            };
+            let user = non_root_user(service.unit.service.user.as_deref()).map(str::to_string);
+            let row = Row {
+                unit: service.unit.name.clone(),
+                state: service.state,
+                state_text: service.state.to_string(),
                 pid,
+                uptime,
+                mem,
                 description,
-            ));
+                user,
+            };
+            if row.user.is_some() {
+                user_rows.push(row);
+            } else {
+                system_rows.push(row);
+            }
         }
-        let unit_w = rows
-            .iter()
-            .map(|(unit, _, _, _)| unit.len())
+        let all_rows = system_rows.iter().chain(user_rows.iter());
+        let unit_w = all_rows
+            .clone()
+            .map(|r| r.unit.len())
             .chain(std::iter::once("UNIT".len()))
             .max()
             .unwrap_or(4);
-        let state_w = rows
-            .iter()
-            .map(|(_, state, _, _)| state.len())
+        let state_w = all_rows
+            .clone()
+            .map(|r| r.state_text.len())
             .chain(std::iter::once("STATE".len()))
             .max()
             .unwrap_or(5);
-        let pid_w = rows
-            .iter()
-            .map(|(_, _, pid, _)| pid.len())
+        let pid_w = all_rows
+            .clone()
+            .map(|r| r.pid.len())
             .chain(std::iter::once("PID".len()))
             .max()
             .unwrap_or(3);
+        let up_w = all_rows
+            .clone()
+            .map(|r| r.uptime.len())
+            .chain(std::iter::once("UPTIME".len()))
+            .max()
+            .unwrap_or(6);
+        let mem_w = all_rows
+            .map(|r| r.mem.len())
+            .chain(std::iter::once("MEM".len()))
+            .max()
+            .unwrap_or(3);
+
+        let format_row = |r: &Row| {
+            format!(
+                "{:<unit_w$}  {:<state_w$}  {:>pid_w$}  {:>up_w$}  {:>mem_w$}  {}",
+                r.unit, r.state_text, r.pid, r.uptime, r.mem, r.description
+            )
+        };
+
         let mut lines = Vec::new();
         lines.push(format!(
-            "{:<unit_w$}  {:<state_w$}  {:>pid_w$}  DESCRIPTION",
-            "UNIT", "STATE", "PID"
+            "{:<unit_w$}  {:<state_w$}  {:>pid_w$}  {:>up_w$}  {:>mem_w$}  DESCRIPTION",
+            "UNIT", "STATE", "PID", "UPTIME", "MEM"
         ));
-        for (unit, state, pid, description) in &rows {
-            lines.push(format!(
-                "{unit:<unit_w$}  {state:<state_w$}  {pid:>pid_w$}  {description}"
-            ));
+        if !user_rows.is_empty() {
+            if !system_rows.is_empty() {
+                lines.push("SYSTEM".to_string());
+                for r in &system_rows {
+                    lines.push(format_row(r));
+                }
+                lines.push(String::new());
+            }
+            let distinct_users: BTreeSet<&str> =
+                user_rows.iter().filter_map(|r| r.user.as_deref()).collect();
+            let user_heading = if distinct_users.len() == 1 {
+                format!("USER ({})", distinct_users.into_iter().next().unwrap())
+            } else {
+                "USER".to_string()
+            };
+            lines.push(user_heading);
+            for r in &user_rows {
+                lines.push(format_row(r));
+            }
+        } else {
+            for r in &system_rows {
+                lines.push(format_row(r));
+            }
         }
+
         let count = |target: ServiceState| {
-            self.order
+            system_rows
                 .iter()
-                .filter_map(|name| self.services.get(name))
-                .filter(|service| service.state == target)
+                .chain(user_rows.iter())
+                .filter(|r| r.state == target)
                 .count()
         };
         let running = count(ServiceState::Running);
@@ -423,7 +529,7 @@ impl Supervisor {
         let stopping = count(ServiceState::Stopping);
         let stopped = count(ServiceState::Stopped);
         let failed = count(ServiceState::Failed);
-        let total = self.order.len();
+        let total = system_rows.len() + user_rows.len();
         let mut parts: Vec<String> = Vec::new();
         for (n, label) in [
             (running, "running"),
@@ -437,10 +543,19 @@ impl Supervisor {
             }
         }
         let noun = if total == 1 { "unit" } else { "units" };
+        let uptime_text = format_duration_human(now.saturating_duration_since(self.started_at));
+        let mem_suffix = read_self_rss_bytes()
+            .map(|b| format!(" · mem {}", format_bytes(b)))
+            .unwrap_or_default();
         if parts.is_empty() {
-            lines.push(format!("Summary: {total} {noun}"));
+            lines.push(format!(
+                "Summary: {total} {noun} · up {uptime_text}{mem_suffix}"
+            ));
         } else {
-            lines.push(format!("Summary: {total} {noun} ({})", parts.join(", ")));
+            lines.push(format!(
+                "Summary: {total} {noun} ({}) · up {uptime_text}{mem_suffix}",
+                parts.join(", ")
+            ));
         }
         for name in &self.order {
             if let Some(service) = self.services.get(name)
@@ -1045,7 +1160,7 @@ impl Supervisor {
     ) -> Response {
         let grace = rt.stop_grace;
         match request {
-            Request::Status => Response::Ok(self.status_overview_lines()),
+            Request::Status => Response::Ok(self.status_overview_lines(now)),
             Request::StatusUnit(unit) => {
                 let name = runix_core::units::normalize_unit_name(unit);
                 if let Err(err) = self.ensure_unit_loaded(&name) {
@@ -2782,11 +2897,37 @@ fn format_state_summary(service: &Service, now: Instant) -> String {
     }
 }
 
+fn non_root_user(user: Option<&str>) -> Option<&str> {
+    let user = user?.trim();
+    if user.is_empty() || user == "root" || user == "0" {
+        None
+    } else {
+        Some(user)
+    }
+}
+
+fn format_compact_exit(exit: ChildExit) -> String {
+    match exit {
+        ChildExit::Exited(code) => format!("exit {code}"),
+        ChildExit::Signaled(sig) => format!("signal {sig}"),
+    }
+}
+
+fn read_self_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
+}
+
 fn read_cgroup_metrics(service: &Service) -> (Option<u64>, Option<usize>) {
-    let dir = service
-        .cgroup_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup/runix").join(&service.unit.name));
+    let Some(dir) = service.cgroup_dir.as_ref() else {
+        return (None, None);
+    };
     let memory = std::fs::read_to_string(dir.join("memory.current"))
         .ok()
         .and_then(|text| text.trim().parse::<u64>().ok());
@@ -3168,10 +3309,16 @@ mod tests {
 
     #[test]
     fn status_overview_and_unit_details_format() {
-        let units = vec![unit(
-            "a.service",
-            "[Unit]\nDescription=Alpha service\n[Service]\nExecStart=/bin/true\n",
-        )];
+        let units = vec![
+            unit(
+                "a.service",
+                "[Unit]\nDescription=Alpha service\n[Service]\nExecStart=/bin/true\n",
+            ),
+            unit(
+                "niri.service",
+                "[Unit]\nDescription=Niri compositor\n[Service]\nUser=arch\nExecStart=/bin/true\n",
+            ),
+        ];
         let sup = Supervisor::new(
             units,
             None,
@@ -3179,11 +3326,18 @@ mod tests {
             PathBuf::from("/nonexistent/runix-enabled"),
         )
         .unwrap();
-        let overview = sup.status_overview_lines();
+        let overview = sup.status_overview_lines(Instant::now());
         assert!(overview[0].starts_with("UNIT"), "{overview:?}");
         assert!(overview[0].contains("STATE"), "{overview:?}");
         assert!(overview[0].contains("PID"), "{overview:?}");
+        assert!(overview[0].contains("UPTIME"), "{overview:?}");
+        assert!(overview[0].contains("MEM"), "{overview:?}");
         assert!(overview[0].contains("DESCRIPTION"), "{overview:?}");
+        assert!(overview.contains(&"SYSTEM".to_string()), "{overview:?}");
+        assert!(
+            overview.contains(&"USER (arch)".to_string()),
+            "{overview:?}"
+        );
         assert!(
             overview.iter().any(|line| line.starts_with("a.service")
                 && line.contains("stopped")
@@ -3191,7 +3345,9 @@ mod tests {
             "{overview:?}"
         );
         assert!(
-            overview.contains(&"Summary: 1 unit (1 stopped)".to_string()),
+            overview
+                .iter()
+                .any(|line| line.starts_with("Summary: 2 units (2 stopped)")),
             "{overview:?}"
         );
         let service = sup.services.get("a.service").unwrap();
