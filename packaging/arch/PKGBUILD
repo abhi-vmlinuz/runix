@@ -69,8 +69,11 @@ package_runix() {
 
 package_runix-init() {
     pkgdesc='Default /sbin/init symlink and sysvcompat power commands for runix'
-    # Keep systemd installed for systemd-udevd, libsystemd, and pacman hooks.
-    depends=("runix=${pkgver}-${pkgrel}" 'systemd')
+    depends=("runix=${pkgver}-${pkgrel}")
+    optdepends=(
+        'systemd: provides systemd-udevd and pacman hooks on stock Arch'
+        'eudev: alternative udev daemon on systemd-free systems'
+    )
     provides=('systemd-sysvcompat' 'init')
     conflicts=('systemd-sysvcompat' 'runit-init' 'openrc-init')
     install=runix-init.install

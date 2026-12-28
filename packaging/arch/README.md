@@ -3,7 +3,7 @@
 This directory contains a split `PKGBUILD` with two packages:
 
 - `runix`: installs `/usr/bin/runix`, `/usr/bin/runixctl`, man pages, shell completions, empty `/etc/runix/{system,enabled}` directories, and reference Arch glue under `/usr/share/runix/arch/`. Leaves `/sbin/init` untouched.
-- `runix-init`: replaces `systemd-sysvcompat` (`provides=('systemd-sysvcompat' 'init')`) while keeping `systemd` installed for `systemd-udevd`, `libsystemd`, and pacman hooks. Symlinks `/usr/bin/init` (and `/sbin/init` via usr-merge) to `runix`, and `poweroff`, `reboot`, `halt`, and `shutdown` to `runixctl`.
+- `runix-init`: replaces `systemd-sysvcompat` (`provides=('systemd-sysvcompat' 'init')`) without depending on `systemd` itself. On stock Arch, `base` still keeps `systemd` installed for `systemd-udevd`, `libsystemd`, and pacman hooks (listed in `optdepends` alongside `eudev`). Symlinks `/usr/bin/init` (and `/sbin/init` via usr-merge) to `runix`, and `poweroff`, `reboot`, `halt`, and `shutdown` to `runixctl`.
 
 ## Building
 
