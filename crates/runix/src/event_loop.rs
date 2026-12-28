@@ -16,6 +16,7 @@ use runix_core::units::{StandardInput, StandardOutput, UnitLoader};
 use rustix::buffer::spare_capacity;
 use rustix::event::Timespec;
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
+use rustix::io::Errno;
 use rustix::system::RebootCommand;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -402,7 +403,13 @@ fn run_loop(
         };
 
         // `ready` is the number of events written into `events`.
-        let ready = epoll::wait(&rt.epoll, spare_capacity(&mut events), timeout.as_ref())?;
+        // Suspend/resume freezes userspace and interrupts epoll_wait(2) with
+        // EINTR; retry instead of treating it as a fatal PID 1 error (I-100).
+        let ready = match epoll::wait(&rt.epoll, spare_capacity(&mut events), timeout.as_ref()) {
+            Ok(ready) => ready,
+            Err(Errno::INTR) => continue,
+            Err(err) => return Err(err.into()),
+        };
         for event in events.iter().take(ready) {
             match event.data.u64() {
                 TOKEN_SIGNAL => {

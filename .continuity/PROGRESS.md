@@ -3,7 +3,7 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-On `main` (PR #4–#16 merged; `v0.1.1-beta` published; `p6` patched to `ca10e3d`). Documented `RUNIX_LOG_FILE`/`runix.log_file=` in `docs/CLI.md`, defaulted `scripts/add-arch-to-fedora-grub.sh` to `runix.log_file=/var/log/runix.log` so crash logs survive reboots, synced `I-099` (`openresolv`/`wg-quick` DNS) from `p6`, and logged `I-100` (lid-close/resume DRM error + reboot on `p6`, awaiting persistent log capture).
+On branch `fix/epoll-eintr-suspend` from `main` at `91fbf2c` (PR #4–#17 merged; `v0.1.1-beta` published). Fixed critical lid-close/suspend PID 1 crash (`I-100`): `/mnt/archroot/var/log/runix.log` caught `fatal: Interrupted system call (os error 4)` from `epoll::wait(...)?` in `event_loop.rs` during suspend freeze; now retries on `Errno::INTR`. Logged `I-101` (`/var/log/runix.log` created `0666` under PID 1 `umask 0000`). `I-099` (`openresolv`/`wg-quick` DNS) remains open.
 
 ## Current task
 - Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.
