@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `feat/watch-event-stream` from `main` at `b40aa29` (PR #33 merged). Implemented bounded NDJSON event streaming (`WATCH` / `runixctl watch [--json]`, `D-076`) with `MAX_EVENTS=128`, `MAX_WATCHERS=8`, `MAX_WATCH_BUF=32 KiB` slow-client eviction, shell completions, and docs. Next: `./scripts/ci.sh` and open/merge PR #34.
+On branch `feat/protect-home-private-devices` from `main` at `56987d5` (PR #34 `runixctl watch --json` merged). Added `ProtectHome=` (`no`/`yes`/`read-only`/`tmpfs`) and `PrivateDevices=` enforcement (`D-077`) reusing the `D-069` private mount namespace, updated `README.md` / `docs/README.md` / `ISSUES.md` (`I-009`). Next: `./scripts/ci.sh`, real Arch PID 1 KVM boot test, PR #35, and daily-drive checklist for `p6`.
 
 ## Current task
 - Goal: merge PR #29 (`runixctl check` and `runixctl graph`), then build `runixctl why` and `runixctl diff`/`plan`.
