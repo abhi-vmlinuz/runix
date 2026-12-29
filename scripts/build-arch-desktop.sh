@@ -206,7 +206,6 @@ install -m 0644 "$ROOT_DIR/scripts/sway-config" "$ROOTFS_DIR/etc/runix/sway/conf
 install -m 0644 "$ROOT_DIR/scripts/arch/user-runtime-dir.service" "$ROOTFS_DIR/etc/runix/system/user-runtime-dir.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/dbus-broker.service" "$ROOTFS_DIR/etc/runix/system/dbus-broker.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/drm-perms.service" "$ROOTFS_DIR/etc/runix/system/drm-perms.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$ROOTFS_DIR/etc/runix/system/control-socket-perms.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/niri-capture.service" "$ROOTFS_DIR/etc/runix/system/niri-capture.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$ROOTFS_DIR/etc/runix/system/elogind.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/xorg.service" "$ROOTFS_DIR/etc/runix/system/xorg.service"
@@ -238,11 +237,11 @@ install -m 0644 "$ROOT_DIR/units/drm.service" "$ROOTFS_DIR/etc/runix/system/drm.
 
 # Enabled units: native runix units plus real Arch systemd units (sshd).
 if [ "$WM_COMPOSITOR" = "xfce" ]; then
-    for unit in user-runtime-dir.service dbus-broker.service elogind.service control-socket-perms.service xorg.service xfce.service session-check.service; do
+    for unit in user-runtime-dir.service dbus-broker.service elogind.service xorg.service xfce.service session-check.service; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 elif [ "$WM_COMPOSITOR" = "interactive" ]; then
-    for unit in user-runtime-dir.service dbus-broker.service elogind.service control-socket-perms.service modules-load.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service; do
+    for unit in user-runtime-dir.service dbus-broker.service elogind.service modules-load.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
     # Use unmodified upstream containerd and socket-activated docker units.
@@ -252,7 +251,7 @@ elif [ "$WM_COMPOSITOR" = "interactive" ]; then
         fi
     done
 else
-    for unit in user-runtime-dir.service dbus-broker.service seatd.service drm.service drm-perms.service control-socket-perms.service "${WM_COMPOSITOR}.service"; do
+    for unit in user-runtime-dir.service dbus-broker.service seatd.service drm.service drm-perms.service "${WM_COMPOSITOR}.service"; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
     if [ "$WM_COMPOSITOR" = "niri" ]; then

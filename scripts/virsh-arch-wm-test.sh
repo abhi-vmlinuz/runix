@@ -32,21 +32,21 @@ case "$COMPOSITOR" in
         DEFAULT_OVERLAY="$ROOT_DIR/target/arch/runix-desktop-sway-overlay.qcow2"
         DEFAULT_SERIAL_LOG="$ROOT_DIR/target/runix-arch-wm-serial.log"
         DEFAULT_SCREENSHOT="$ROOT_DIR/target/runix-arch-wm.png"
-        EXPECTED_UNITS=10
+        EXPECTED_UNITS=9
         ;;
     niri)
         DEFAULT_IMAGE="$ROOT_DIR/target/arch/runix-desktop-niri.qcow2"
         DEFAULT_OVERLAY="$ROOT_DIR/target/arch/runix-desktop-niri-overlay.qcow2"
         DEFAULT_SERIAL_LOG="$ROOT_DIR/target/runix-arch-niri-serial.log"
         DEFAULT_SCREENSHOT="$ROOT_DIR/target/runix-arch-niri.png"
-        EXPECTED_UNITS=11
+        EXPECTED_UNITS=10
         ;;
     xfce)
         DEFAULT_IMAGE="$ROOT_DIR/target/arch/runix-desktop-xfce.qcow2"
         DEFAULT_OVERLAY="$ROOT_DIR/target/arch/runix-desktop-xfce-overlay.qcow2"
         DEFAULT_SERIAL_LOG="$ROOT_DIR/target/runix-arch-xfce-serial.log"
         DEFAULT_SCREENSHOT="$ROOT_DIR/target/runix-arch-xfce.png"
-        EXPECTED_UNITS=11
+        EXPECTED_UNITS=10
         ;;
     *)
         echo "error: COMPOSITOR must be 'sway', 'niri' or 'xfce'" >&2
@@ -227,7 +227,6 @@ require "control socket listening: /run/runix/control.sock"
 require "loaded ${EXPECTED_UNITS} unit(s)"
 require "started user-runtime-dir.service (pid "
 require "started dbus-broker.service (pid "
-require "started control-socket-perms.service (pid "
 require "started ${COMPOSITOR}.service (pid "
 require "started sshdgenkeys.service (pid "
 require "started sshd.service (pid "

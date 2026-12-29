@@ -51,7 +51,6 @@ package_runix() {
         scripts/arch/modules-load.service \
         scripts/arch/sysctl.service \
         scripts/arch/user-runtime-dir.service \
-        scripts/arch/control-socket-perms.service \
         scripts/arch/getty-tty1.service \
         scripts/arch/NetworkManager.service \
         scripts/arch/wpa_supplicant.service \

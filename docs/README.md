@@ -17,7 +17,7 @@ For CLI flags and wire protocol details, see [CLI.md](CLI.md) and the man pages 
 - **Process lifecycle and containment:** place each service in its own cgroup v2 directory under `/sys/fs/cgroup/runix/<unit>`, run `ExecStartPre=`, `ExecStart=`, `ExecReload=`, and `ExecStop=`, enforce `TimeoutStartSec=`/`TimeoutStopSec=` and restart backoff with start limits, track readiness via `NOTIFY_SOCKET` (`READY=1`, `STATUS=`, `MAINPID=`), and clean up process trees with `cgroup.kill`.
 - **Socket activation:** bind Unix stream/datagram (filesystem and `@abstract`) and TCP/UDP listeners declared in `.socket` units, disarm on activity, pass fds starting at fd 3 with `LISTEN_FDS`, `LISTEN_PID`, and `LISTEN_FDNAMES`, and re-arm when the target service stops.
 - **Logging:** capture service stdout/stderr through non-blocking pipes with a bounded per-line buffer and dropped-byte counter, retain the last 20 lines per unit for `runixctl status <unit>`, print to `/dev/console` according to `runix.log_level=`, and append `info` and above to `/run/runix/runix.log` (rotating to `<path>.1` at 4 MiB). Unit parse lines for `ignored directive` log at `info` so `tty1` stays quiet at `runix.log_level=warn`.
-- **Control plane:** serve line-based requests on `/run/runix/control.sock` (`status`, `start`, `stop`, `restart`, `reload`, `enable`, `disable`, `cat`, `override`, `poweroff`, `reboot`) plus client-side `runixctl notify` for shell wrappers.
+- **Control plane:** serve line-based requests on `/run/runix/control.sock` (`status`, `start`, `stop`, `restart`, `reload`, `enable`, `disable`, `cat`, `override`, `poweroff`, `reboot`) plus client-side `runixctl notify` for shell wrappers. PID 1 creates the socket at `0666` in a `0755 root:root` directory and uses `SO_PEERCRED` to allow non-root read-only `status`/`blame` only; subreaper uses a private `0700` directory and `0600` socket.
 - **Shutdown:** stop services in reverse dependency order with graceful `SIGTERM` + `TimeoutStopSec=` escalation to `cgroup.kill`, unmount early filesystems, and call `reboot(2)`.
 
 ### What `runix` deliberately leaves out
@@ -47,7 +47,7 @@ Keeping these outside PID 1 keeps the binary small, testable without root, and d
 3. `Type=dbus` units are automatically ordered `After=` the loaded system D-Bus bus unit when one exists (unless an explicit `Before=`/`After=` would create a cycle). Because `dbus-broker.service` on Arch runs as `Type=notify`, waiting D-Bus clients launch in parallel the moment `dbus-daemon` binds `/run/dbus/system_bus_socket`.
 4. `Type=oneshot` units remain blocking to dependents until their final `ExecStart=` line exits with code 0.
 5. `Type=forking` units validate `PIDFile=` liveness (`kill(pid, 0)`) when the parent exits, relabel the tracked PID, preserve `started_at` for uptime, and check cgroup emptiness when no `PIDFile=` is given.
-6. `MAINPID=` datagrams are accepted only when the PID is positive, alive, and inside the unit's cgroup (when cgroups are active).
+6. `NOTIFY_SOCKET` senders are authenticated with kernel credentials; `MAINPID=` and `PIDFile=` PIDs are accepted only when they are positive, alive, and belong to the unit (its cgroup, or its process tree when cgroups are unavailable). Notifications from outside the unit are ignored.
 
 ### Unit discovery and package installs
 
@@ -124,7 +124,7 @@ On Arch Linux, `runix` runs upstream package units directly wherever possible:
 
 - **Running directly from `/usr/lib/systemd/system/`:** `power-profiles-daemon.service`, `sshd.service`, `sshdgenkeys.service`, `keyd.service`, `containerd.service`, `docker.service`, `docker.socket`, and `bluetooth.service`.
 - **D-Bus activated on demand (no unit enabled in `runix`):** `polkitd`, `accounts-daemon`, `upowerd`, `nm-dispatcher`.
-- **Minimal distro glue in `scripts/arch/`:** `dbus-broker.service` (classic `dbus-daemon`), `elogind.service`, `udev.service`, `udev-trigger.service`, `modules-load.service` (`runix-modules-load.sh`), `sysctl.service`, `user-runtime-dir.service`, `control-socket-perms.service`, `getty-tty1.service`, `NetworkManager.service` (upstream unit also lists `Also=NetworkManager-wait-online.service`, which waits for `nm-online`; `Also=NetworkManager-dispatcher.service` is automatically skipped by `runixctl enable` because it has a direct D-Bus launcher), `wpa_supplicant.service`, and fallback `network.service` (when NetworkManager is not used).
+- **Minimal distro glue in `scripts/arch/`:** `dbus-broker.service` (classic `dbus-daemon`), `elogind.service`, `udev.service`, `udev-trigger.service`, `modules-load.service` (`runix-modules-load.sh`), `sysctl.service`, `user-runtime-dir.service`, `getty-tty1.service`, `NetworkManager.service` (upstream unit also lists `Also=NetworkManager-wait-online.service`, which waits for `nm-online`; `Also=NetworkManager-dispatcher.service` is automatically skipped by `runixctl enable` because it has a direct D-Bus launcher), `wpa_supplicant.service`, and fallback `network.service` (when NetworkManager is not used).
 
 ## Arch packaging (`runix` + `runix-init`)
 

@@ -21,7 +21,8 @@ Companion documentation:
 - **Unit names** may be written with or without the `.service` suffix.
   `runixctl start keyd` is normalized to `keyd.service`.
 - **Control socket** default: `/run/runix/control.sock` in PID 1 mode. In
-  subreaper mode the default is `$TMPDIR/runix-control-<pid>.sock`.
+  subreaper mode the default is `$TMPDIR/runix-<pid>/control.sock` (0700
+  directory, 0600 socket).
 - **Enabled directory** default: `/etc/runix/enabled` in PID 1 mode. In
   subreaper mode the default is `$TMPDIR/runix-enabled-<pid>`.
 - **Time spans** in units use systemd-like syntax (`100ms`, `2s`, `1min`, `2h`,
@@ -59,7 +60,7 @@ current process when writable, and exits cleanly on shutdown signals.
 | `--stop-grace-ms <N>` | positive integer ms | `2000` | Time after `SIGTERM` before `cgroup.kill` when stopping a service. A unit's `TimeoutStopSec=` overrides this. |
 | `--unit-dir <DIR>` | directory; repeatable | system search path | Unit search directory; earlier occurrences have higher priority. Using this option replaces the default list. |
 | `--enabled-dir <DIR>` | directory | PID 1: `/etc/runix/enabled`; subreaper: `$TMPDIR/runix-enabled-<pid>` | Directory of enabled-unit symlinks. |
-| `--control-socket <PATH>` | path | PID 1: `/run/runix/control.sock`; subreaper: `$TMPDIR/runix-control-<pid>.sock` | Control socket path. |
+| `--control-socket <PATH>` | path | PID 1: `/run/runix/control.sock`; subreaper: `$TMPDIR/runix-<pid>/control.sock` | Control socket path. In PID 1, `/run/runix` is `0755 root:root` and the socket is `0666`; `SO_PEERCRED` restricts non-root clients to read-only `status`/`blame`. Subreaper directories/sockets are `0700`/`0600` and accept only the daemon's effective UID. |
 | `-- COMMAND [ARGS...]` | command and args | — | Development/test helper: spawn one command under supervision. Cannot be combined with positional `UNIT` arguments. |
 
 Default unit search order (highest priority first):
@@ -427,6 +428,15 @@ payload is always the full plain-text report (all dependency keys included,
 `Recent Output` capped at 10 lines, `│ ` border); `runixctl` is what hides empty
 dependency keys unless `--all` is passed and what applies terminal colors.
 `STATUS` with no unit returns the overview table, summary and failure lines.
+
+### Control access
+
+The server checks `SO_PEERCRED` on every connection before dispatching a request.
+In PID 1 mode UID 0 has full access.
+Other UIDs may only request `STATUS` (overview), `STATUS <unit>` for an already-loaded unit (it never loads a unit or reads unit files on their behalf), and `BLAME`.
+Every other request, including `CAT` and all mutating/power commands, returns `permission denied: root required`.
+Subreaper mode accepts only the daemon's effective UID.
+Connections are limited in lifetime, size and per-UID count, and a stalled or flooding client cannot block supervision.
 
 ## Exit status for runixctl
 

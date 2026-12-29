@@ -181,6 +181,52 @@ else
     status=1
 fi
 
+# Unprivileged callers may query status/blame, but may not load units or
+# mutate the system. The socket is 0666 in a 0755 root-owned directory and
+# authorization is enforced by runix with SO_PEERCRED.
+cat > /etc/runix/system/runix-access-probe.service <<'EOF'
+[Unit]
+Description=Unprivileged access probe
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+EOF
+control_dir_mode="$(stat -c '%a %U:%G' /run/runix 2>/dev/null || true)"
+control_sock_mode="$(stat -c '%a %U:%G' /run/runix/control.sock 2>/dev/null || true)"
+access_ok=1
+[ "$control_dir_mode" = "755 root:root" ] || access_ok=0
+[ "$control_sock_mode" = "666 root:root" ] || access_ok=0
+if su -s /bin/sh arch -c '/bin/runixctl status' >/tmp/arch-access-status.log 2>&1 \
+    && grep -q 'getty-tty1.service' /tmp/arch-access-status.log \
+    && su -s /bin/sh arch -c '/bin/runixctl blame' >/tmp/arch-access-blame.log 2>&1 \
+    && su -s /bin/sh arch -c '/bin/runixctl status getty-tty1.service' >/tmp/arch-access-unit.log 2>&1 \
+    && grep -q 'getty-tty1.service' /tmp/arch-access-unit.log; then
+    :
+else
+    access_ok=0
+fi
+if su -s /bin/sh arch -c '/bin/runixctl status runix-access-probe.service' >/tmp/arch-access-unloaded.log 2>&1 \
+    || ! grep -q 'unit not loaded: runix-access-probe.service' /tmp/arch-access-unloaded.log; then
+    access_ok=0
+fi
+for req in "start runix-access-probe.service" "stop getty-tty1.service" \
+    "restart getty-tty1.service" "reload getty-tty1.service" \
+    "enable runix-access-probe.service" "disable runix-access-probe.service" \
+    "override runix-access-probe.service" "poweroff" "reboot"; do
+    if su -s /bin/sh arch -c "/bin/runixctl $req" >/tmp/arch-access-denied.log 2>&1 \
+        || ! grep -q 'permission denied: root required' /tmp/arch-access-denied.log; then
+        access_ok=0
+        echo "INTERACTIVE_TEST: unprivileged command not denied: $req"
+    fi
+done
+rm -f /etc/runix/system/runix-access-probe.service /tmp/arch-access-*.log
+if [ "$access_ok" -eq 1 ]; then
+    echo "INTERACTIVE_TEST: unprivileged access ok"
+else
+    echo "INTERACTIVE_TEST: unprivileged access FAILED (dir=$control_dir_mode sock=$control_sock_mode)"
+    status=1
+fi
+
 # keyd (and other input remappers) need /dev/uinput; the uinput module is in
 # modules-load.d/runix-dev.conf.
 if [ -c /dev/uinput ]; then
