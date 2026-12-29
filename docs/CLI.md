@@ -304,11 +304,13 @@ output stays plain and right-aligned.
 runixctl why [--failed] [--json] [UNIT]
 ```
 
-Explains why loaded units are in their current state (failed exit/signal, start
-limit reached, condition skipped, blocked by a missing or failed `Requires=`
-dependency, or stopped/restarted by control request). `--failed` filters to
-failed, blocked, or skipped units; `--json` emits a JSON array. Allowed for
-non-root callers using in-memory supervisor state only.
+Explains why loaded units are in their current state (start origin such as boot,
+control request, or socket activation plus activation time; oneshot completion
+duration; failed exit/signal; start limit reached; condition skipped; blocked by
+a missing or failed `Requires=` dependency; or stopped/restarted by control
+request). `--failed` filters to failed, blocked, or skipped units; `--json`
+emits a JSON array. Allowed for non-root callers using in-memory supervisor
+state only.
 
 ### `runixctl check`
 
