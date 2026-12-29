@@ -507,6 +507,7 @@ fn run_loop(
                 _ => {}
             }
         }
+        control_conns.broadcast_events(&rt.epoll);
         events.clear();
     }
 

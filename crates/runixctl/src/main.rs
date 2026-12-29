@@ -27,6 +27,7 @@ COMMANDS:
     status [--all] [UNIT]  Show all units, or detailed status for one unit
     blame              Show unit activation times, slowest first
     why [--failed] [--json] [UNIT] Explain why units started, failed, skipped, or are blocked
+    watch [--json]     Stream live unit state transitions (NDJSON with --json)
     check [OPTS]       Validate enabled units, binaries, and graph offline (--json)
     graph [OPTS] [UNIT] Export dependency graph (ascii, dot, mermaid, json)
     start <UNIT>       Start a unit (loads an installed unit on demand)
@@ -266,8 +267,11 @@ impl Cli {
         if now && command != "ENABLE" {
             return Err("--now is only valid with enable".to_string());
         }
-        if (failed || json) && command != "WHY" {
-            return Err("--failed/--json are only valid with why".to_string());
+        if failed && command != "WHY" {
+            return Err("--failed is only valid with why".to_string());
+        }
+        if json && command != "WHY" && command != "WATCH" {
+            return Err("--json is only valid with why, watch, or check".to_string());
         }
         let request = match command.as_str() {
             "STATUS" => match positionals.len() {
@@ -286,6 +290,12 @@ impl Cli {
                 1 => Request::Why(Some(positionals[0].clone())),
                 _ => return Err("WHY accepts at most one unit name".to_string()),
             },
+            "WATCH" => {
+                if !positionals.is_empty() {
+                    return Err("WATCH takes no arguments".to_string());
+                }
+                Request::Watch
+            }
             "POWEROFF" | "REBOOT" | "HALT" => {
                 if !positionals.is_empty() {
                     return Err(format!("{command} takes no arguments"));
@@ -918,6 +928,111 @@ fn render_why(
     out
 }
 
+fn run_watch(socket: &Path, json: bool) -> ExitCode {
+    use std::io::{BufRead, BufReader};
+    let mut stream = match UnixStream::connect(socket) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("runixctl: cannot connect to {}: {err}", socket.display());
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(err) = stream.write_all(b"WATCH\n") {
+        eprintln!("runixctl: write failed: {err}");
+        return ExitCode::from(1);
+    }
+    let mut reader = BufReader::new(stream);
+    let mut first = String::new();
+    match reader.read_line(&mut first) {
+        Ok(0) => {
+            eprintln!("runixctl: server closed connection");
+            return ExitCode::from(1);
+        }
+        Ok(_) => {
+            let trimmed = first.trim_end_matches(['\r', '\n']);
+            if let Some(msg) = trimmed.strip_prefix("ERR ") {
+                eprintln!("runixctl: {msg}");
+                return ExitCode::from(1);
+            }
+            if trimmed != "OK" {
+                eprintln!("runixctl: unexpected response: {trimmed}");
+                return ExitCode::from(1);
+            }
+        }
+        Err(err) => {
+            eprintln!("runixctl: read failed: {err}");
+            return ExitCode::from(1);
+        }
+    }
+    let mut out = std::io::stdout().lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return ExitCode::SUCCESS,
+            Ok(_) => {
+                let text = line.trim_end_matches(['\r', '\n']);
+                if text.is_empty() {
+                    continue;
+                }
+                let formatted = if json {
+                    text.to_string()
+                } else {
+                    format_watch_line(text)
+                };
+                if let Err(err) = writeln!(out, "{formatted}").and_then(|()| out.flush()) {
+                    if err.kind() == std::io::ErrorKind::BrokenPipe {
+                        return ExitCode::SUCCESS;
+                    }
+                    eprintln!("runixctl: write error: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                eprintln!("runixctl: read failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+}
+
+fn format_watch_line(ndjson: &str) -> String {
+    let field = |key: &str| -> Option<String> {
+        let needle = format!("\"{key}\":\"");
+        let start = ndjson.find(&needle)? + needle.len();
+        let rest = &ndjson[start..];
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => out.push(other),
+                    None => break,
+                }
+            } else if ch == '"' {
+                return Some(out);
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    };
+    if field("event").as_deref() == Some("dropped") {
+        return ndjson.to_string();
+    }
+    match (field("unit"), field("from"), field("to")) {
+        (Some(unit), Some(from), Some(to)) => match field("reason") {
+            Some(reason) => format!("{unit}: {from} -> {to} ({reason})"),
+            None => format!("{unit}: {from} -> {to}"),
+        },
+        _ => ndjson.to_string(),
+    }
+}
+
 fn write_lines(lines: &[String]) -> ExitCode {
     let mut out = std::io::stdout().lock();
     for line in lines {
@@ -1013,6 +1128,9 @@ fn main() -> ExitCode {
         eprintln!("runixctl: missing command");
         return ExitCode::from(2);
     };
+    if matches!(request, Request::Watch) {
+        return run_watch(&cli.socket, cli.json);
+    }
     match send_request(&cli.socket, request) {
         Ok(Response::Ok(lines)) => {
             let color = should_use_color(
@@ -1433,6 +1551,25 @@ mod tests {
         assert_eq!(
             single,
             vec!["seatd.service — failed", "  reason: exited with code 1"]
+        );
+    }
+
+    #[test]
+    fn parses_and_formats_watch() {
+        let cli = Cli::parse(args(&["watch", "--json"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Watch));
+        assert!(cli.json);
+        assert!(Cli::parse(args(&["watch", "--failed"])).is_err());
+        assert!(Cli::parse(args(&["watch", "extra"])).is_err());
+        assert_eq!(
+            format_watch_line(
+                "{\"v\":1,\"seq\":1,\"ts_ms\":10,\"unit\":\"sshd.service\",\"from\":\"starting\",\"to\":\"running\",\"reason\":\"started at boot\"}"
+            ),
+            "sshd.service: starting -> running (started at boot)"
+        );
+        assert_eq!(
+            format_watch_line("{\"v\":1,\"event\":\"dropped\",\"count\":3}"),
+            "{\"v\":1,\"event\":\"dropped\",\"count\":3}"
         );
     }
 

@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `fix/completions-why-sigpipe` from `main` at `3fadb84` (PR #32 merged). Bare-metal Arch `p6` verified `v0.1.4-beta` (`splash` ignored cleanly, `blame.log` ok, `why.log` ok, clean 1910ms shutdown). Updated all 4 shell completions (`bash`, `zsh`, `fish`, `nushell`) for `why`/`check`/`graph`/`reload`/`notify`, sharpened `runixctl why` explanations (origin, oneshot completion, activation duration), and fixed `I-123` (`BrokenPipe` panic when piped to `head`). Next: `./scripts/ci.sh` and open/merge PR #33.
+On branch `feat/watch-event-stream` from `main` at `b40aa29` (PR #33 merged). Implemented bounded NDJSON event streaming (`WATCH` / `runixctl watch [--json]`, `D-076`) with `MAX_EVENTS=128`, `MAX_WATCHERS=8`, `MAX_WATCH_BUF=32 KiB` slow-client eviction, shell completions, and docs. Next: `./scripts/ci.sh` and open/merge PR #34.
 
 ## Current task
 - Goal: merge PR #29 (`runixctl check` and `runixctl graph`), then build `runixctl why` and `runixctl diff`/`plan`.

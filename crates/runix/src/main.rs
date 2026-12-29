@@ -11,6 +11,7 @@ mod control;
 mod emergency;
 mod epoll_tokens;
 mod event_loop;
+mod events;
 mod log;
 mod logs;
 mod mounts;

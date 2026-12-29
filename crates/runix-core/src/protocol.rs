@@ -2,7 +2,7 @@
 //!
 //! One request per connection:
 //! * client sends a single line: `STATUS`, `STATUS <unit>`, `BLAME`, `WHY`,
-//!   `WHY <unit>`, `START <unit>`, `STOP <unit>`, `RESTART <unit>`, `RELOAD <unit>`,
+//!   `WHY <unit>`, `WATCH`, `START <unit>`, `STOP <unit>`, `RESTART <unit>`, `RELOAD <unit>`,
 //!   `ENABLE <unit>`, `DISABLE <unit>`, `CAT <unit>`, `OVERRIDE <unit>`,
 //!   `POWEROFF` or `REBOOT` followed by `\n`,
 //! * server replies with `OK\n` optionally followed by payload lines, or
@@ -144,6 +144,7 @@ pub enum Request {
     StatusUnit(String),
     Blame,
     Why(Option<String>),
+    Watch,
     Start(String),
     Stop(String),
     Restart(String),
@@ -191,6 +192,13 @@ impl Request {
                 [unit] => Ok(Request::Why(Some((*unit).to_string()))),
                 _ => Err("WHY accepts at most one unit name".to_string()),
             },
+            "WATCH" => {
+                if rest.is_empty() {
+                    Ok(Request::Watch)
+                } else {
+                    Err("WATCH takes no arguments".to_string())
+                }
+            }
             "POWEROFF" => {
                 if rest.is_empty() {
                     Ok(Request::PowerOff)
@@ -225,6 +233,7 @@ impl Request {
             Request::Blame => "BLAME".to_string(),
             Request::Why(None) => "WHY".to_string(),
             Request::Why(Some(unit)) => format!("WHY {unit}"),
+            Request::Watch => "WATCH".to_string(),
             Request::Start(unit) => format!("START {unit}"),
             Request::Stop(unit) => format!("STOP {unit}"),
             Request::Restart(unit) => format!("RESTART {unit}"),
@@ -462,5 +471,13 @@ mod tests {
             "WHY sshd.service"
         );
         assert!(Request::parse("WHY a b").is_err());
+    }
+
+    #[test]
+    fn watch_request_roundtrip_and_errors() {
+        assert_eq!(Request::parse("WATCH").unwrap(), Request::Watch);
+        assert_eq!(Request::parse("watch").unwrap(), Request::Watch);
+        assert_eq!(Request::Watch.to_wire(), "WATCH");
+        assert!(Request::parse("WATCH foo").is_err());
     }
 }

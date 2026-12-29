@@ -1310,3 +1310,76 @@ fn start_and_restart_pick_up_edited_unit_and_reject_broken_edit() {
     assert!(status.success(), "stderr:\n{stderr}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn watch_streams_ndjson_state_transitions() {
+    use std::io::{BufRead, BufReader};
+    let root = temp_dir("watch-stream");
+    let units = root.join("units");
+    let enabled = root.join("enabled");
+    let socket = root.join("control.sock");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(
+        units.join("w.service"),
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sleep 60\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("w.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&socket, "control socket");
+    wait_for_unit_state(&socket, "w.service", "running");
+
+    let mut watcher = UnixStream::connect(&socket).expect("connect watcher");
+    watcher
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    watcher.write_all(b"WATCH\n").unwrap();
+    let mut reader = BufReader::new(watcher);
+    let mut header = String::new();
+    reader.read_line(&mut header).unwrap();
+    assert_eq!(header.trim(), "OK");
+
+    let _ = send(&socket, "STOP w.service").unwrap();
+    let mut seen_stopped = false;
+    let mut line = String::new();
+    for _ in 0..8 {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        if line.contains("\"unit\":\"w.service\"") && line.contains("\"to\":\"stopped\"") {
+            seen_stopped = true;
+            assert!(
+                line.contains("\"v\":1") && line.contains("\"seq\":"),
+                "{line}"
+            );
+            break;
+        }
+    }
+    assert!(seen_stopped, "did not observe stopped event: {line}");
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    let _ = fs::remove_dir_all(&root);
+}

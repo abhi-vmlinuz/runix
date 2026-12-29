@@ -18,7 +18,7 @@ _runixctl() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     opts="-h --help -V --version --all --now --failed --json --root --format --unit-dir --enabled-dir --socket"
-    commands="status blame why check graph start stop restart reload enable disable cat override poweroff reboot halt shutdown notify"
+    commands="status blame why watch check graph start stop restart reload enable disable cat override poweroff reboot halt shutdown notify"
 
     case "$prev" in
         --socket|--root|--unit-dir|--enabled-dir)
@@ -54,6 +54,7 @@ _runixctl() {
         case "$cmd" in
             status) COMPREPLY=( $(compgen -W "--all --socket -h --help" -- "$cur") ) ;;
             why) COMPREPLY=( $(compgen -W "--failed --json --socket -h --help" -- "$cur") ) ;;
+            watch) COMPREPLY=( $(compgen -W "--json --socket -h --help" -- "$cur") ) ;;
             check) COMPREPLY=( $(compgen -W "--root --unit-dir --enabled-dir --json -h --help" -- "$cur") ) ;;
             graph) COMPREPLY=( $(compgen -W "--format --unit-dir --enabled-dir -h --help" -- "$cur") ) ;;
             enable) COMPREPLY=( $(compgen -W "--now --socket -h --help" -- "$cur") ) ;;

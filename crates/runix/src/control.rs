@@ -28,6 +28,8 @@ pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_BUDGET: usize = 8;
 const MAX_CLIENTS: usize = 32;
 const MAX_CLIENTS_PER_UID: usize = 8;
+const MAX_WATCHERS: usize = 8;
+const MAX_WATCH_BUF: usize = 32 * 1024;
 const MAX_RESPONSE: usize = 256 * 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 
@@ -183,6 +185,7 @@ struct ControlConnection {
     out_buf: Vec<u8>,
     out_pos: usize,
     request_done: bool,
+    streaming: bool,
     accepted_at: Instant,
 }
 
@@ -279,6 +282,7 @@ impl ControlConnections {
                     out_buf: Vec::new(),
                     out_pos: 0,
                     request_done: false,
+                    streaming: false,
                     accepted_at: now,
                 },
             );
@@ -323,6 +327,7 @@ impl ControlConnections {
     pub fn next_deadline(&self) -> Option<Instant> {
         self.conns
             .values()
+            .filter(|conn| !conn.streaming)
             .map(|conn| conn.accepted_at + CONNECTION_TIMEOUT)
             .chain(self.retry_at)
             .min()
@@ -334,7 +339,8 @@ impl ControlConnections {
             .conns
             .iter()
             .filter(|(_, conn)| {
-                now.saturating_duration_since(conn.accepted_at) >= CONNECTION_TIMEOUT
+                !conn.streaming
+                    && now.saturating_duration_since(conn.accepted_at) >= CONNECTION_TIMEOUT
             })
             .map(|(token, _)| *token)
             .collect();
@@ -357,10 +363,37 @@ impl ControlConnections {
         rt: &mut Runtime,
         now: Instant,
     ) -> std::io::Result<()> {
+        let watcher_count = self.conns.values().filter(|c| c.streaming).count();
         let Some(conn) = self.conns.get_mut(&token) else {
             return Ok(());
         };
         let mut retire = false;
+
+        if conn.streaming {
+            let mut probe = [0u8; 64];
+            loop {
+                match conn.stream.read(&mut probe) {
+                    Ok(0) => {
+                        retire = true;
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        retire = true;
+                        break;
+                    }
+                }
+            }
+            if !retire && write_pending(conn, &rt.epoll, token).is_err() {
+                retire = true;
+            }
+            if retire && let Some(conn) = self.conns.remove(&token) {
+                let _ = epoll::delete(&rt.epoll, &conn.stream);
+            }
+            return Ok(());
+        }
 
         if !conn.request_done {
             let mut too_long = false;
@@ -400,6 +433,18 @@ impl ControlConnections {
                     Response::Err("request too long".to_string())
                 } else {
                     match Request::parse(&raw) {
+                        Ok(Request::Watch) => {
+                            if watcher_count >= MAX_WATCHERS {
+                                log::info(format_args!(
+                                    "control request WATCH -> ERR too many watch subscribers"
+                                ));
+                                Response::Err("too many watch subscribers".to_string())
+                            } else {
+                                conn.streaming = true;
+                                log::info(format_args!("control request WATCH -> streaming"));
+                                Response::Ok(Vec::new())
+                            }
+                        }
                         Ok(request) => {
                             let response = if conn.admin {
                                 supervisor.handle_request(&request, rt, now)
@@ -432,12 +477,63 @@ impl ControlConnections {
         if !retire && conn.request_done && write_pending(conn, &rt.epoll, token).is_err() {
             retire = true;
         }
-        if (retire || (conn.request_done && conn.out_pos >= conn.out_buf.len()))
+        if (retire || (!conn.streaming && conn.request_done && conn.out_pos >= conn.out_buf.len()))
             && let Some(conn) = self.conns.remove(&token)
         {
             let _ = epoll::delete(&rt.epoll, &conn.stream);
         }
         Ok(())
+    }
+
+    /// Broadcast queued unit state transitions to active `WATCH` subscribers.
+    /// Subscribers whose buffered backlog exceeds [`MAX_WATCH_BUF`] are evicted
+    /// immediately so a stalled consumer can never block or bloat PID 1.
+    pub fn broadcast_events(&mut self, epoll_fd: &OwnedFd) {
+        let (items, dropped) = crate::events::drain();
+        if items.is_empty() && dropped == 0 {
+            return;
+        }
+        if !self.conns.values().any(|c| c.streaming) {
+            return;
+        }
+        let mut payload = String::new();
+        if dropped > 0 {
+            payload.push_str(&crate::events::encode_dropped_ndjson(dropped));
+        }
+        for ev in &items {
+            payload.push_str(&crate::events::encode_ndjson(ev));
+        }
+        let bytes = payload.as_bytes();
+        let mut evict = Vec::new();
+        for (&token, conn) in &mut self.conns {
+            if !conn.streaming {
+                continue;
+            }
+            if conn.out_pos > 0 {
+                if conn.out_pos >= conn.out_buf.len() {
+                    conn.out_buf.clear();
+                } else {
+                    conn.out_buf.drain(..conn.out_pos);
+                }
+                conn.out_pos = 0;
+            }
+            if conn.out_buf.len().saturating_add(bytes.len()) > MAX_WATCH_BUF {
+                log::warn(format_args!(
+                    "evicting slow watch subscriber (backlog exceeded {MAX_WATCH_BUF} bytes)"
+                ));
+                evict.push(token);
+                continue;
+            }
+            conn.out_buf.extend_from_slice(bytes);
+            if write_pending(conn, epoll_fd, token).is_err() {
+                evict.push(token);
+            }
+        }
+        for token in evict {
+            if let Some(conn) = self.conns.remove(&token) {
+                let _ = epoll::delete(epoll_fd, &conn.stream);
+            }
+        }
     }
 
     /// Close every in-flight connection.
