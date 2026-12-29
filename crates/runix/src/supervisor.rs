@@ -152,6 +152,11 @@ pub struct Service {
     /// True after a `ConditionPathExists=` check skipped starting this unit
     /// (prevents `Wants=` auto-queuing from retrying in an infinite loop).
     condition_skipped: bool,
+    // Timer unit scheduling state (I-003).
+    timer_next_trigger: Option<Instant>,
+    timer_boot_fired: bool,
+    timer_startup_fired: bool,
+    timer_last_trigger: Option<Instant>,
 }
 
 impl Service {
@@ -191,6 +196,10 @@ impl Service {
             stop_requested: false,
             started_once: false,
             condition_skipped: false,
+            timer_next_trigger: None,
+            timer_boot_fired: false,
+            timer_startup_fired: false,
+            timer_last_trigger: None,
         }
     }
 
@@ -687,6 +696,24 @@ impl Supervisor {
             if let Some(mode) = sock.socket_mode {
                 lines.push(format!("    SocketMode: {mode:04o}"));
             }
+        } else if let Some(timer) = &unit.timer {
+            lines.push(format!(
+                "    Type: timer · Triggers: {}",
+                timer.target_unit(&unit.name)
+            ));
+            if let Some(d) = timer.on_boot_sec {
+                lines.push(format!("    OnBootSec: {}", format_interval(d)));
+            }
+            if let Some(d) = timer.on_startup_sec {
+                lines.push(format!("    OnStartupSec: {}", format_interval(d)));
+            }
+            if let Some(d) = timer.on_unit_active_sec {
+                lines.push(format!("    OnUnitActiveSec: {}", format_interval(d)));
+            }
+            if let Some(next) = service.timer_next_trigger {
+                let wait = next.saturating_duration_since(now);
+                lines.push(format!("    Next: in {}", format_interval(wait)));
+            }
         } else {
             let exec = unit
                 .service
@@ -784,6 +811,7 @@ impl Supervisor {
                 service.start_deadline,
                 stop_deadline,
                 service.pidfile_wait.as_ref().map(|wait| wait.deadline),
+                service.timer_next_trigger,
             ]
             .into_iter()
             .flatten()
@@ -2195,6 +2223,38 @@ impl Supervisor {
             return;
         }
 
+        // Timer units schedule deadlines in the event loop instead of spawning
+        // a process (I-003).
+        if service.unit.is_timer() {
+            if matches!(
+                service.state,
+                ServiceState::Running | ServiceState::Starting
+            ) {
+                return;
+            }
+            let Some(timer) = service.unit.timer.clone() else {
+                log::error(format_args!("{name}: missing [Timer] configuration"));
+                fail_start(service, &cgroups, name, now, None);
+                return;
+            };
+            service.start_limiter.record(now);
+            service.stop_requested = false;
+            service.last_exit = None;
+            service.last_exit_at = None;
+            service.start_deadline = None;
+            service.activation_started_at = Some(now);
+            service.started_at = Some(now);
+            service.started_once = true;
+            service.timer_boot_fired = false;
+            service.timer_startup_fired = false;
+            service.timer_last_trigger = None;
+            service.timer_next_trigger =
+                compute_timer_deadline(&timer, self.started_at, now, false, false, None);
+            record_activation_done(service, now);
+            set_state(service, ServiceState::Running);
+            return;
+        }
+
         // Evaluate ConditionPathExists= preconditions before starting.
         if let Some(reason) = failed_path_condition(&service.unit) {
             log::info(format_args!("{name}: skipped ({reason})"));
@@ -2457,6 +2517,19 @@ impl Supervisor {
         // Socket units simply close/unlink their listening sockets.
         if service.unit.is_socket() {
             rt.sockets.deactivate(&rt.epoll, name);
+            if matches!(
+                service.state,
+                ServiceState::Running | ServiceState::Starting
+            ) {
+                set_state(service, ServiceState::Stopping);
+            }
+            let _ = self.finalize_stop(name, rt, now);
+            return;
+        }
+
+        // Timer units clear their pending deadline and stop immediately.
+        if service.unit.is_timer() {
+            service.timer_next_trigger = None;
             if matches!(
                 service.state,
                 ServiceState::Running | ServiceState::Starting
@@ -2829,12 +2902,113 @@ impl Supervisor {
         true
     }
 
+    /// Fire active `.timer` units whose monotonic deadline has passed (I-003).
+    fn check_unit_timers(&mut self, rt: &mut Runtime, now: Instant) {
+        let due: Vec<String> = self
+            .services
+            .iter()
+            .filter(|(_, service)| {
+                service.unit.is_timer()
+                    && service.state == ServiceState::Running
+                    && !service.stop_requested
+                    && service.timer_next_trigger.is_some_and(|d| d <= now)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+
+        let boot_at = self.started_at;
+        let mut need_advance = false;
+        for timer_name in due {
+            let (target, on_unit_active) = {
+                let Some(service) = self.services.get_mut(&timer_name) else {
+                    continue;
+                };
+                let Some(timer) = service.unit.timer.clone() else {
+                    service.timer_next_trigger = None;
+                    continue;
+                };
+                let activated_at = service.started_at.unwrap_or(now);
+                if !service.timer_boot_fired
+                    && timer
+                        .on_boot_sec
+                        .and_then(|d| boot_at.checked_add(d))
+                        .is_some_and(|d| d <= now)
+                {
+                    service.timer_boot_fired = true;
+                }
+                if !service.timer_startup_fired
+                    && timer
+                        .on_startup_sec
+                        .and_then(|d| activated_at.checked_add(d))
+                        .is_some_and(|d| d <= now)
+                {
+                    service.timer_startup_fired = true;
+                }
+                // Advance repeating schedules from `now` so a missed deadline
+                // can never cause an epoll busy loop.
+                if timer.on_unit_active_sec.is_some_and(|d| !d.is_zero()) {
+                    service.timer_last_trigger = Some(now);
+                }
+                service.timer_next_trigger = compute_timer_deadline(
+                    &timer,
+                    boot_at,
+                    activated_at,
+                    service.timer_boot_fired,
+                    service.timer_startup_fired,
+                    service.timer_last_trigger,
+                );
+                (timer.target_unit(&timer_name), timer.on_unit_active_sec)
+            };
+
+            if let Err(err) = self.ensure_unit_loaded(&target) {
+                log::error(format_args!(
+                    "{timer_name}: cannot load target {target}: {err}"
+                ));
+                if on_unit_active.is_none()
+                    && let Some(service) = self.services.get_mut(&timer_name)
+                    && service.timer_next_trigger.is_none()
+                {
+                    service.last_exit = None;
+                    service.last_exit_at = Some(now);
+                }
+                continue;
+            }
+
+            let busy = self.pending_starts.contains(&target)
+                || self.services.get(&target).is_some_and(|s| {
+                    matches!(
+                        s.state,
+                        ServiceState::Starting | ServiceState::Running | ServiceState::Stopping
+                    )
+                });
+            if busy {
+                log::info(format_args!(
+                    "{timer_name}: target {target} already active; skipping trigger"
+                ));
+            } else {
+                log::info(format_args!("{timer_name}: triggering {target}"));
+                if let Some(s) = self.services.get_mut(&target) {
+                    s.stop_requested = false;
+                }
+                self.pending_starts.insert(target);
+                need_advance = true;
+            }
+        }
+        if need_advance {
+            self.advance_starts(rt, now);
+        }
+    }
+
     /// Periodic housekeeping: cgroup checks, stop progress, start timeouts.
     pub fn check_timers(&mut self, rt: &mut Runtime, now: Instant) {
         self.check_cgroups(rt, now);
 
         let grace = rt.stop_grace;
         self.advance_stops(rt, now, grace);
+
+        if !self.shutting_down {
+            self.check_unit_timers(rt, now);
+        }
 
         let due_pidfiles: Vec<(String, String)> = self
             .services
@@ -3188,10 +3362,51 @@ fn request_unit_name(unit: &str) -> Result<String, String> {
     }
 }
 
+/// Earliest pending deadline for a `.timer` unit, or `None` if all one-shot
+/// triggers have fired and no repeating interval is configured.
+fn compute_timer_deadline(
+    timer: &runix_core::units::TimerSection,
+    boot_at: Instant,
+    activated_at: Instant,
+    boot_fired: bool,
+    startup_fired: bool,
+    last_trigger: Option<Instant>,
+) -> Option<Instant> {
+    let mut best: Option<Instant> = None;
+    let mut consider = |candidate: Option<Instant>| {
+        if let Some(t) = candidate {
+            best = Some(match best {
+                Some(current) => current.min(t),
+                None => t,
+            });
+        }
+    };
+    if !boot_fired {
+        consider(timer.on_boot_sec.and_then(|d| boot_at.checked_add(d)));
+    }
+    if !startup_fired {
+        consider(
+            timer
+                .on_startup_sec
+                .and_then(|d| activated_at.checked_add(d)),
+        );
+    }
+    if let Some(interval) = timer.on_unit_active_sec
+        && !interval.is_zero()
+    {
+        if let Some(last) = last_trigger {
+            consider(last.checked_add(interval));
+        } else if timer.on_boot_sec.is_none() && timer.on_startup_sec.is_none() {
+            consider(activated_at.checked_add(interval));
+        }
+    }
+    best
+}
+
 /// True when `name` is a template unit without an instance (`foo@.service`,
-/// `foo@.socket`).
+/// `foo@.socket`, `foo@.timer`).
 fn is_bare_template_name(name: &str) -> bool {
-    name.ends_with("@.service") || name.ends_with("@.socket")
+    name.ends_with("@.service") || name.ends_with("@.socket") || name.ends_with("@.timer")
 }
 
 /// If a D-Bus system service file under `dirs` maps `SystemdService=<unit>`
@@ -3263,7 +3478,7 @@ fn apply_implicit_dbus_ordering(units: &mut [Unit]) {
         .map(|u| u.unit.after.clone())
         .unwrap_or_default();
     for unit in units.iter_mut() {
-        if unit.name == bus_name || unit.is_socket() || !unit.service.is_dbus {
+        if unit.name == bus_name || unit.is_socket() || unit.is_timer() || !unit.service.is_dbus {
             continue;
         }
         if unit.unit.before.contains(&bus_name) || bus_after.contains(&unit.name) {
@@ -3644,7 +3859,9 @@ pub fn load_units(
                 .load(&canonical)
                 .map_err(|err| format!("{canonical}: {err}"))?;
             for dep in unit.unit.requires.iter().chain(unit.unit.wants.iter()) {
-                if (dep.ends_with(".service") || dep.ends_with(".socket"))
+                if (dep.ends_with(".service")
+                    || dep.ends_with(".socket")
+                    || dep.ends_with(".timer"))
                     && !seen.contains(dep)
                     && loader.find_unit_file(dep).is_some()
                 {
@@ -4618,5 +4835,94 @@ mod tests {
             "{lines:?}"
         );
         assert!(!lines.iter().any(|l| l.contains("never.service")));
+    }
+
+    #[test]
+    fn timer_deadlines_start_stop_and_skip_active_target() {
+        let now = Instant::now();
+        let t_unit = parse_unit(
+            "tick.timer",
+            "[Timer]\nOnBootSec=10s\nOnStartupSec=5s\nOnUnitActiveSec=20s\nUnit=job.service\n",
+        )
+        .unwrap();
+        let t = t_unit.timer.as_ref().unwrap();
+        assert_eq!(
+            compute_timer_deadline(t, now, now, false, false, None),
+            Some(now + Duration::from_secs(5))
+        );
+        assert_eq!(
+            compute_timer_deadline(t, now, now, false, true, None),
+            Some(now + Duration::from_secs(10))
+        );
+        assert_eq!(
+            compute_timer_deadline(t, now, now, true, true, Some(now)),
+            Some(now + Duration::from_secs(20))
+        );
+
+        let standalone = parse_unit("rep.timer", "[Timer]\nOnUnitActiveSec=15s\n").unwrap();
+        assert_eq!(
+            compute_timer_deadline(
+                standalone.timer.as_ref().unwrap(),
+                now,
+                now,
+                false,
+                false,
+                None
+            ),
+            Some(now + Duration::from_secs(15))
+        );
+
+        let job = unit(
+            "job.service",
+            "[Service]\nType=oneshot\nExecStart=/bin/true\n",
+        );
+        let mut sup = Supervisor::new(
+            vec![t_unit, job],
+            None,
+            loader(),
+            PathBuf::from("/nonexistent/runix-enabled"),
+        )
+        .unwrap();
+        let mut rt = Runtime {
+            children: ChildTable::new(),
+            logs: LogRegistry::new(),
+            epoll: rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC)
+                .unwrap(),
+            notify: NotifyRegistry::new(RunMode::Subreaper),
+            sockets: SocketRegistry::new(),
+            stop_grace: Duration::from_secs(1),
+        };
+
+        sup.start_service("tick.timer", &mut rt, now);
+        assert_eq!(sup.services["tick.timer"].state, ServiceState::Running);
+        assert!(sup.next_deadline().is_some());
+
+        let status = sup.unit_status_lines(&sup.services["tick.timer"], &rt.logs, now, false);
+        assert!(
+            status
+                .iter()
+                .any(|l| l.contains("Type: timer · Triggers: job.service")),
+            "{status:?}"
+        );
+
+        // Duplicate trigger suppression: when target is already running, firing
+        // advances the timer without queuing another start.
+        sup.services.get_mut("job.service").unwrap().state = ServiceState::Running;
+        sup.services
+            .get_mut("tick.timer")
+            .unwrap()
+            .timer_next_trigger = Some(now);
+        sup.check_unit_timers(&mut rt, now + Duration::from_millis(10));
+        assert!(!sup.pending_starts.contains("job.service"));
+        assert!(
+            sup.services["tick.timer"]
+                .timer_next_trigger
+                .is_some_and(|next| next > now)
+        );
+
+        // Stopping clears the pending deadline immediately.
+        sup.begin_stop("tick.timer", &mut rt, Duration::from_secs(1), now);
+        assert_eq!(sup.services["tick.timer"].state, ServiceState::Stopped);
+        assert_eq!(sup.services["tick.timer"].timer_next_trigger, None);
     }
 }

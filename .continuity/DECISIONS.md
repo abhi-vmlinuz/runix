@@ -476,3 +476,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: making control root-only (would break non-root status/blame), keeping the Arch permission oneshot, trusting unauthenticated notify/PID-file PIDs, blocking the event loop on PIDFile/console/log pipes, and resetting stop state on duplicate stop requests.
 - Because: A local unprivileged user must not be able to change services or exhaust PID 1 resources, while read-only status/blame remains useful; ordinary service output and stop sequences must never trigger the I-032 emergency reboot or strand processes.
 - Verification: see D-066; all regression tests pass under `./scripts/ci.sh`.
+
+## D-068: Minimal monotonic `.timer` units (`I-003`)
+- Date: 2026-12-29
+- Chose: Add `TimerSection` (`OnBootSec=`, `OnStartupSec=`, `OnUnitActiveSec=`, `Unit=`) and `Unit::is_timer()` to `crates/runix-core/src/units/mod.rs` (stable), validating `Unit=` and derived target names as single basenames (`valid_unit_name`). Leave full `OnCalendar=` grammar out of scope for v1 (emit a clear warning and ignore). Ignore `OnUnitActiveSec=0` with a warning so a repeating timer cannot busy-loop `epoll`. Schedule active timers through `Supervisor::next_deadline()` and `Supervisor::check_timers()` with zero extra threads, suppress duplicate triggers when the target unit is already queued/starting/running, advance repeating intervals from `now` to avoid missed-deadline busy loops, and cancel deadlines on stop.
+- Over: Spawning a timer thread, adding a calendar-expression crate, or using one `timerfd` per timer unit.
+- Because: `epoll`'s timeout already wakes `Supervisor` at `next_deadline()`, keeping PID 1 single-threaded, static-musl friendly, and dependency-free while covering common boot-delay and periodic `.timer` units.
+- Verification: `./scripts/ci.sh` PASSED (`cargo fmt --check`, `cargo clippy -D warnings`, all unit and integration tests including `timer_unit_parses_monotonic_directives_and_guards`, `timer_deadlines_start_stop_and_skip_active_target`, and `timer_unit_triggers_target_service_in_subreaper`, static musl build, man pages, completions).
