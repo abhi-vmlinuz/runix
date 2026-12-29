@@ -1544,6 +1544,7 @@ impl Supervisor {
         match request {
             Request::Status => Response::Ok(self.status_overview_lines(now, false)),
             Request::Blame => Response::Ok(self.blame_lines()),
+            Request::Watch => Response::Ok(Vec::new()),
             Request::Why(unit) => match self.why_lines(unit.as_deref()) {
                 Ok(lines) => Response::Ok(lines),
                 Err(err) => Response::Err(err),
@@ -1575,6 +1576,7 @@ impl Supervisor {
         match request {
             Request::Status => Response::Ok(self.status_overview_lines(now, true)),
             Request::Blame => Response::Ok(self.blame_lines()),
+            Request::Watch => Response::Ok(Vec::new()),
             Request::Why(unit) => match self.why_lines(unit.as_deref()) {
                 Ok(lines) => Response::Ok(lines),
                 Err(err) => Response::Err(err),
@@ -3625,11 +3627,33 @@ pub fn set_state(service: &mut Service, next: ServiceState) {
                 service.unit.name, previous, new_state
             ));
             service.state = new_state;
+            crate::events::record(
+                &service.unit.name,
+                state_token(previous),
+                state_token(new_state),
+                service.last_reason.as_deref(),
+            );
         }
         Err(err) => {
             log::warn(format_args!("{}: {err}", service.unit.name));
             service.state = next;
+            crate::events::record(
+                &service.unit.name,
+                state_token(previous),
+                state_token(next),
+                service.last_reason.as_deref(),
+            );
         }
+    }
+}
+
+fn state_token(state: ServiceState) -> &'static str {
+    match state {
+        ServiceState::Stopped => "stopped",
+        ServiceState::Starting => "starting",
+        ServiceState::Running => "running",
+        ServiceState::Stopping => "stopping",
+        ServiceState::Failed => "failed",
     }
 }
 

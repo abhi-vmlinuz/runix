@@ -539,3 +539,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Building a full event journal or storing arbitrary decision trees inside PID 1.
 - Because: One optional string per unit gives users direct causal answers (`why greetd.service`, `why --failed`, `why --json`) with negligible memory and zero D-Bus/runtime bloat, aligning with D-074 (*observable by design*, *minimal by architecture*).
 - Verification: `./scripts/ci.sh` PASSED (`runix` 68, `control` 12, `subreaper` 4, `supervisor` 31, `runix-core` 91, `real_units` 10, `runixctl` 18, static musl build, man pages, completions).
+
+## D-076: Bounded NDJSON lifecycle event stream (`WATCH` / `runixctl watch --json`)
+- Date: 2026-12-30
+- Chose: Add `Request::Watch` (`WATCH`) to `crates/runix-core/src/protocol.rs` (stable) and a minimal bounded event queue in `crates/runix/src/events.rs` (`MAX_EVENTS = 128`, dropping oldest with a counter). Emit one record per state transition in `supervisor::set_state`, broadcast inside `event_loop.rs` via `ControlConnections::broadcast_events`, cap concurrent watchers at `MAX_WATCHERS = 8` (exempt from the 5s request timeout), and immediately evict any watcher whose queued backlog exceeds `MAX_WATCH_BUF = 32 KiB`. Allow non-root callers via `SO_PEERCRED`. Emit raw NDJSON (`v`, `seq`, `ts_ms`, `unit`, `from`, `to`, optional `reason`) with `runixctl watch --json` and readable lines without `--json`.
+- Over: Polling `runixctl status`, introducing D-Bus, or maintaining unbounded per-subscriber ring buffers inside PID 1.
+- Because: Gives DMS/Waybar/`jq` scripts instant state updates with zero D-Bus dependency and strict non-blocking guarantees so a stalled subscriber cannot impact PID 1.
+- Verification: `./scripts/ci.sh` PASSED (`runix` 69, `control` 13 incl. `watch_streams_ndjson_state_transitions`, `subreaper` 4, `supervisor` 31, `runix-core` 92, `real_units` 10, `runixctl` 20, static musl build, man pages, completions); `bash -n`, `zsh -n`, and `fish -n` passed.
