@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `fix/pid1-runtime-safety` from `main` at `638d699` (`v0.1.2-beta`). Phase 1 PID 1 fault-tolerance, safety and control-authorization fixes (I-102 through I-119) are implemented. The implementation commit is `cabf6b9`; the Arch cleanup, documentation and continuity update follow in the next commit. `./scripts/ci.sh` passes: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, 216 Rust tests, static musl build, man pages and completions. No PR has been opened or merged.
+On branch `release/prepare-v0.1.3-beta` from `main` at `64c6a0f` (PR #21 merged: Phase 1 PID 1 safety and `SO_PEERCRED` control-access hardening, `I-102` through `I-119`, verified by `./scripts/ci.sh` and real Arch PID 1 KVM boot). Preparing `v0.1.3-beta`. Next: patch `p6` and proceed to Phase 2 (`.timer` units, `I-003`).
 
 ## Current task
 - Goal: complete Phase 1 of the PID 1 audit on its own branch and PR, without combining phases 2-4.

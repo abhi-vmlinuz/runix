@@ -1,8 +1,8 @@
 # Maintainer: Abhishek Vincent <https://github.com/abhi-vmlinuz/runix>
 pkgbase=runix
 pkgname=('runix' 'runix-init')
-pkgver=0.1.2beta
-_tag=v0.1.2-beta
+pkgver=0.1.3beta
+_tag=v0.1.3-beta
 pkgrel=1
 pkgdesc='Minimal static-musl Linux init system and service supervisor in Rust'
 arch=('x86_64')
