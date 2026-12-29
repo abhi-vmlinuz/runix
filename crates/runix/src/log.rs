@@ -289,4 +289,40 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn log_sink_enforces_0644_on_open_and_rotate() {
+        let dir = std::env::temp_dir().join(format!(
+            "runix-log-mode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("runix.log");
+
+        // Create an existing world-writable file (simulating I-101 under umask 0000).
+        std::fs::write(&path, "old line\n").unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
+
+        let mut sink = LogSink::open(path.clone(), 20).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        // Rotate and confirm the fresh file also gets mode 0644.
+        sink.write_line("line that triggers rotation\n");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
