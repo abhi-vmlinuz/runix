@@ -1798,13 +1798,10 @@ Whatever=yes
         assert!(
             unit.warnings
                 .iter()
-                .any(|w| w.contains("[Service] ProtectSystem"))
-        );
-        assert!(
-            unit.warnings
-                .iter()
                 .any(|w| w.contains("[Service] KillMode"))
         );
+        assert_eq!(unit.service.protect_system, ProtectSystem::Strict);
+        assert!(unit.service.capability_bounding_set.is_some());
         assert!(unit.warnings.iter().any(|w| w.contains("[Install] Alias")));
         assert!(
             !unit.warnings.iter().any(|w| w.contains("Whatever")),
@@ -2326,5 +2323,41 @@ Accept=yes
             parse_unit("bad-span.timer", "[Timer]\nOnStartupSec=nope\n"),
             Err(ParseError::InvalidTimeSpan { .. })
         ));
+    }
+
+    #[test]
+    fn sandbox_directives_parse_invert_and_reset() {
+        let unit = parse_unit(
+            "hardened.service",
+            "[Service]\nExecStart=/bin/true\nNoNewPrivileges=yes\nPrivateTmp=true\nProtectSystem=strict\nReadWritePaths=/var/lib/app -/var/log/app\nCapabilityBoundingSet=~CAP_SYS_ADMIN CAP_NET_RAW\nCapabilityBoundingSet=~CAP_MKNOD\n",
+        )
+        .unwrap();
+        assert!(unit.service.no_new_privileges);
+        assert!(unit.service.private_tmp);
+        assert_eq!(unit.service.protect_system, ProtectSystem::Strict);
+        assert_eq!(unit.service.read_write_paths.len(), 2);
+        assert_eq!(unit.service.read_write_paths[0].path, "/var/lib/app");
+        assert!(!unit.service.read_write_paths[0].optional);
+        assert_eq!(unit.service.read_write_paths[1].path, "/var/log/app");
+        assert!(unit.service.read_write_paths[1].optional);
+        let mask = unit.service.capability_bounding_set.unwrap();
+        assert_eq!(mask & (1u64 << capability_bit("CAP_SYS_ADMIN").unwrap()), 0);
+        assert_eq!(mask & (1u64 << capability_bit("CAP_NET_RAW").unwrap()), 0);
+        assert_eq!(mask & (1u64 << capability_bit("CAP_MKNOD").unwrap()), 0);
+        assert_ne!(
+            mask & (1u64 << capability_bit("CAP_NET_BIND_SERVICE").unwrap()),
+            0
+        );
+        assert!(unit.warnings.is_empty(), "{:?}", unit.warnings);
+
+        let reset = parse_unit(
+            "reset.service",
+            "[Service]\nExecStart=/bin/true\nNoNewPrivileges=yes\nNoNewPrivileges=no\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=\nReadWritePaths=/tmp/x\nReadWritePaths=\n",
+        )
+        .unwrap();
+        assert!(!reset.service.no_new_privileges);
+        assert_eq!(reset.service.capability_bounding_set, None);
+        assert!(reset.service.read_write_paths.is_empty());
+        assert!(reset.warnings.is_empty(), "{:?}", reset.warnings);
     }
 }

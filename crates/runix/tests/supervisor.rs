@@ -1523,3 +1523,39 @@ fn timer_unit_triggers_target_service_in_subreaper() {
         "stderr:\n{stderr}"
     );
 }
+
+#[test]
+fn no_new_privileges_is_enforced_in_child() {
+    let units = TempUnits::new("nnp");
+    units.write(
+        "nnp.service",
+        "[Service]\nType=oneshot\nNoNewPrivileges=yes\nExecStart=/bin/sh -c 'grep ^NoNewPrivs: /proc/self/status'\n",
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("nnp.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    sleep(Duration::from_millis(400));
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("NoNewPrivs:") && stderr.contains('1'),
+        "expected NoNewPrivs: 1 in child /proc/self/status:\n{stderr}"
+    );
+}

@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `feat/timer-units` from `main` at `8920f48` (`v0.1.3-beta` published). Implemented Phase 2 minimal monotonic `.timer` units (`I-003`, `D-068`): `TimerSection` parsing (`OnBootSec=`, `OnStartupSec=`, `OnUnitActiveSec=`, `Unit=`, `OnCalendar=` warning), `epoll` deadline scheduling via `Supervisor::next_deadline()`/`check_unit_timers()`, duplicate-trigger suppression, stop cancellation, and regression tests. Ready for `./scripts/ci.sh` and PR review.
+On branch `feat/sandbox-enforcement` from `main` at `e2a8ffa` (PR #23 merged: monotonic `.timer` units, `I-003`/`D-068`). Implemented Phase 3 core sandboxing enforcement (`I-009`/`D-069`): `NoNewPrivileges=`, `PrivateTmp=`, `ProtectSystem=`, `ReadWritePaths=`, and `CapabilityBoundingSet=` (plus automatic writable whitelisting of unit `RuntimeDirectory=`/`StateDirectory=`/`CacheDirectory=`/`LogsDirectory=`). Ready for `./scripts/ci.sh` and PR #24.
 
 ## Current task
 - Goal: complete Phase 1 of the PID 1 audit on its own branch and PR, without combining phases 2-4.
