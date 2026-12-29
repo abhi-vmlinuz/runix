@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `fix/pid1-error-recovery` from `main` at `fe0011b` (PR #25 merged). Implemented Phase 1 PID 1 failure-recovery hardening (`I-120`, `I-121`, `D-071`): `Config::parse_pid1`, `log::emergency` bypassing `quiet`, `emergency.rs` maintenance shell (no blind auto-reboot; `runix.on_fatal=` opt-in), `panic_guard.rs` routed to emergency mode, and `OnceLock<Console>` `/dev/console` fallback before `/proc` mounts. Added user-approved resilience motto to `Overview.md`. Verified with `./scripts/ci.sh` and 4 real PID 1 KVM fault-injection boots. Next: open/merge PR, Phase 2 (degraded boot for missing/broken optional units + restart-storm audit), and whole-repo code audit.
+On branch `fix/refresh-unit-on-start-restart` from `main` at `7710ec8` (PR #26 merged). Implemented `I-122` (`D-072`): explicit `start` (when inactive) and `restart` re-read edited units and new `Requires=`/`Wants=` dependencies, validate the graph before mutating, stop with the old definition, swap only `service.unit` in `finalize_stop`, and leave automatic `Restart=` on the cached definition. Verified with `./scripts/ci.sh` and `start_and_restart_pick_up_edited_unit_and_reject_broken_edit`. Next: open/merge PR #27, then Phase 2 (degraded boot + restart-storm audit) and whole-repo code audit (keeping PID 1 tiny, putting UX features in `runixctl`).
 
 ## Current task
 - Goal: complete Phase 1 of the PID 1 audit on its own branch and PR, without combining phases 2-4.

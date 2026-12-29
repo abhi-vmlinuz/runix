@@ -1198,3 +1198,115 @@ fn recent_output_is_limited_to_last_ten_lines() {
     assert!(status.success(), "stderr:\n{stderr}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn start_and_restart_pick_up_edited_unit_and_reject_broken_edit() {
+    let root = temp_dir("reload-edit");
+    let units = root.join("units");
+    let enabled = root.join("enabled");
+    let socket = root.join("control.sock");
+    let old_stop_marker = root.join("old-stop-ran");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(
+        units.join("a.service"),
+        format!(
+            "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sleep 1111\nExecStop=/bin/sh -c 'echo old > {}'\n",
+            old_stop_marker.display()
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("a.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&socket, "control socket");
+    wait_for_unit_state(&socket, "a.service", "running");
+
+    let running_exec = |sock: &Path| -> String {
+        let Response::Ok(details) = send(sock, "STATUS a.service").unwrap() else {
+            panic!("STATUS a.service failed");
+        };
+        let report =
+            runix_core::protocol::UnitStatusReport::decode(&details).expect("structured status");
+        report
+            .process
+            .into_iter()
+            .find(|line| line.starts_with("Exec: "))
+            .expect("Exec line")
+    };
+    assert_eq!(running_exec(&socket), "Exec: /bin/sleep 1111");
+
+    // Broken edit must return an error and keep the old service running.
+    fs::write(units.join("a.service"), "[Service\nbroken").unwrap();
+    match send(&socket, "RESTART a.service").unwrap() {
+        Response::Err(_) => {}
+        other => panic!("expected error on broken restart, got {other:?}"),
+    }
+    assert_eq!(running_exec(&socket), "Exec: /bin/sleep 1111");
+
+    // Valid edit + restart must run the OLD ExecStop, then start the NEW ExecStart (2222).
+    fs::write(
+        units.join("a.service"),
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sleep 2222\n",
+    )
+    .unwrap();
+    match send(&socket, "RESTART a.service").unwrap() {
+        Response::Ok(_) => {}
+        other => panic!("RESTART failed: {other:?}"),
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if running_exec(&socket) == "Exec: /bin/sleep 2222" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(running_exec(&socket), "Exec: /bin/sleep 2222");
+    assert!(
+        old_stop_marker.exists(),
+        "restart must run old ExecStop before swapping to the new definition"
+    );
+
+    // Stop, edit to 3333, and start must pick up 3333.
+    match send(&socket, "STOP a.service").unwrap() {
+        Response::Ok(_) => {}
+        other => panic!("STOP failed: {other:?}"),
+    }
+    wait_for_unit_state(&socket, "a.service", "stopped");
+    fs::write(
+        units.join("a.service"),
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sleep 3333\n",
+    )
+    .unwrap();
+    match send(&socket, "START a.service").unwrap() {
+        Response::Ok(_) => {}
+        other => panic!("START failed: {other:?}"),
+    }
+    wait_for_unit_state(&socket, "a.service", "running");
+    assert_eq!(running_exec(&socket), "Exec: /bin/sleep 3333");
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    let _ = fs::remove_dir_all(&root);
+}

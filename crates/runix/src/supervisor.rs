@@ -109,6 +109,11 @@ enum StopPhase {
     Kill { deadline: Instant },
 }
 
+struct StagedUnitReload {
+    primary: Unit,
+    new_deps: Vec<Unit>,
+}
+
 /// Runtime state of one supervised unit.
 pub struct Service {
     pub unit: Unit,
@@ -134,6 +139,7 @@ pub struct Service {
     stop_exec_pid: Option<u32>,
     stop_phase: Option<StopPhase>,
     restart_after_stop: bool,
+    pending_reload: Option<StagedUnitReload>,
     pidfile_wait: Option<PidFileWait>,
     // Reload progress (ExecReload=)
     reload_index: usize,
@@ -184,6 +190,7 @@ impl Service {
             stop_exec_pid: None,
             stop_phase: None,
             restart_after_stop: false,
+            pending_reload: None,
             pidfile_wait: None,
             reload_index: 0,
             reload_pid: None,
@@ -368,6 +375,121 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Read `name` and any not-yet-loaded `Requires=`/`Wants=` dependencies
+    /// from disk and verify the resulting graph is cycle-free without mutating
+    /// `self`.
+    fn stage_unit_reload(&self, name: &str) -> Result<StagedUnitReload, String> {
+        if !runix_core::units::valid_unit_name(name) {
+            return Err(format!("invalid unit name: {name}"));
+        }
+        let primary = self.loader.load(name).map_err(|err| err.to_string())?;
+        let mut new_deps: Vec<Unit> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        seen.insert(primary.name.clone());
+        let mut queue: VecDeque<String> = primary
+            .unit
+            .requires
+            .iter()
+            .chain(primary.unit.wants.iter())
+            .cloned()
+            .collect();
+        while let Some(dep) = queue.pop_front() {
+            if !runix_core::units::valid_unit_name(&dep) {
+                return Err(format!("invalid unit name: {dep}"));
+            }
+            if !seen.insert(dep.clone()) || self.services.contains_key(&dep) {
+                continue;
+            }
+            if self.loader.find_unit_file(&dep).is_none() {
+                continue;
+            }
+            let dep_unit = self.loader.load(&dep).map_err(|err| err.to_string())?;
+            for next in dep_unit
+                .unit
+                .requires
+                .iter()
+                .chain(dep_unit.unit.wants.iter())
+            {
+                if !seen.contains(next) {
+                    queue.push_back(next.clone());
+                }
+            }
+            new_deps.push(dep_unit);
+        }
+
+        // Validate the combined graph before returning so a cycle or broken
+        // edit leaves the running supervisor untouched.
+        let mut units: Vec<Unit> = self
+            .services
+            .values()
+            .filter(|s| s.unit.name != primary.name)
+            .map(|s| s.unit.clone())
+            .collect();
+        units.push(primary.clone());
+        for dep in &new_deps {
+            if !units.iter().any(|u| u.name == dep.name) {
+                units.push(dep.clone());
+            }
+        }
+        build_graph_state(units)?;
+        Ok(StagedUnitReload { primary, new_deps })
+    }
+
+    /// Apply a previously staged reload against the current `services` map,
+    /// swapping only `service.unit` on existing entries so runtime state
+    /// (PID, cgroup, logs, exit status, start limiter) is preserved.
+    fn apply_unit_reload(&mut self, staged: StagedUnitReload) -> Result<(), String> {
+        let primary_name = staged.primary.name.clone();
+        let dep_names: Vec<String> = staged.new_deps.iter().map(|d| d.name.clone()).collect();
+        let mut units: Vec<Unit> = self
+            .services
+            .values()
+            .filter(|s| s.unit.name != primary_name)
+            .map(|s| s.unit.clone())
+            .collect();
+        units.push(staged.primary.clone());
+        for dep in &staged.new_deps {
+            if !self.services.contains_key(&dep.name) {
+                units.push(dep.clone());
+            }
+        }
+        let (graph, order, predecessors) = build_graph_state(units)?;
+        for (unit_name, dep, kind) in graph.missing_requirements() {
+            let verb = match kind {
+                RequirementKind::Requires => "requires",
+                RequirementKind::Wants => "wants",
+            };
+            log::warn(format_args!("{unit_name} {verb} missing unit {dep}"));
+        }
+        log_unit_warnings(&staged.primary.name, &staged.primary.warnings);
+        for dep in &staged.new_deps {
+            if !self.services.contains_key(&dep.name) {
+                log_unit_warnings(&dep.name, &dep.warnings);
+            }
+        }
+        let loaded_primary = graph
+            .units()
+            .get(&primary_name)
+            .cloned()
+            .ok_or_else(|| format!("unit not found: {primary_name}"))?;
+        if let Some(service) = self.services.get_mut(&primary_name) {
+            service.unit = loaded_primary;
+        } else {
+            self.services
+                .insert(primary_name, Service::new(loaded_primary));
+        }
+        for dep_name in dep_names {
+            if !self.services.contains_key(&dep_name)
+                && let Some(loaded_dep) = graph.units().get(&dep_name).cloned()
+            {
+                self.services.insert(dep_name, Service::new(loaded_dep));
+            }
+        }
+        self.order = order;
+        self.predecessors = predecessors;
+        Ok(())
+    }
+
     /// Add one parsed unit to the supervisor, rebuild ordering/dependencies
     /// and register it in the services map.
     fn add_loaded_unit(&mut self, unit: Unit) -> Result<(), String> {
@@ -378,21 +500,7 @@ impl Supervisor {
         log_unit_warnings(&unit.name, &unit.warnings);
         let mut units: Vec<Unit> = self.services.values().map(|s| s.unit.clone()).collect();
         units.push(unit);
-        apply_implicit_dbus_ordering(&mut units);
-        let graph = UnitGraph::from_units(units);
-        let order = match graph.start_order() {
-            Ok(order) => order,
-            Err(GraphError::Cycle { path }) => {
-                return Err(format!("dependency cycle: {}", path.join(" -> ")));
-            }
-        };
-        let mut predecessors: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (before, after) in graph.ordering_edges() {
-            predecessors
-                .entry(after.clone())
-                .or_default()
-                .push(before.clone());
-        }
+        let (graph, order, predecessors) = build_graph_state(units)?;
         for (unit_name, dep, kind) in graph.missing_requirements() {
             let verb = match kind {
                 RequirementKind::Requires => "requires",
@@ -1376,18 +1484,26 @@ impl Supervisor {
                 if self.shutting_down {
                     return Response::Err("shutting down".to_string());
                 }
-                if let Err(err) = self.ensure_unit_loaded(&name) {
+                if let Some(service) = self.services.get(&name) {
+                    if service.pid.is_some() || service.state == ServiceState::Running {
+                        return Response::Ok(vec![format!(
+                            "{name}: already active (state={})",
+                            service.state
+                        )]);
+                    }
+                    let staged = match self.stage_unit_reload(&name) {
+                        Ok(staged) => staged,
+                        Err(err) => return Response::Err(err),
+                    };
+                    if let Err(err) = self.apply_unit_reload(staged) {
+                        return Response::Err(err);
+                    }
+                } else if let Err(err) = self.ensure_unit_loaded(&name) {
                     return Response::Err(err);
                 }
                 let Some(service) = self.services.get(&name) else {
                     return Response::Err(format!("unit not found: {name}"));
                 };
-                if service.pid.is_some() || service.state == ServiceState::Running {
-                    return Response::Ok(vec![format!(
-                        "{name}: already active (state={})",
-                        service.state
-                    )]);
-                }
                 let missing: Vec<String> = service
                     .unit
                     .unit
@@ -1423,6 +1539,7 @@ impl Supervisor {
                 }
                 if let Some(service) = self.services.get_mut(&name) {
                     service.restart_after_stop = false;
+                    service.pending_reload = None;
                 }
                 self.begin_stop(&name, rt, grace, now);
                 let state = self
@@ -1441,11 +1558,25 @@ impl Supervisor {
                     Ok(name) => name,
                     Err(err) => return Response::Err(err),
                 };
-                if let Err(err) = self.ensure_unit_loaded(&name) {
-                    return Response::Err(err);
+                if self.shutting_down {
+                    return Response::Err("shutting down".to_string());
                 }
-                if let Some(service) = self.services.get_mut(&name) {
-                    service.restart_after_stop = true;
+                if self.services.contains_key(&name) {
+                    let staged = match self.stage_unit_reload(&name) {
+                        Ok(staged) => staged,
+                        Err(err) => return Response::Err(err),
+                    };
+                    if let Some(service) = self.services.get_mut(&name) {
+                        service.pending_reload = Some(staged);
+                        service.restart_after_stop = true;
+                    }
+                } else {
+                    if let Err(err) = self.ensure_unit_loaded(&name) {
+                        return Response::Err(err);
+                    }
+                    if let Some(service) = self.services.get_mut(&name) {
+                        service.restart_after_stop = true;
+                    }
                 }
                 self.begin_stop(&name, rt, grace, now);
                 Response::Ok(vec![format!("{name}: restart requested")])
@@ -2912,7 +3043,7 @@ impl Supervisor {
         }
         let _ = rt.notify.unregister(&rt.epoll, name);
         rt.sockets.rearm_for_service(&rt.epoll, name);
-        let restart = {
+        let (restart, pending_reload) = {
             let service = self.services.get_mut(name).unwrap();
             if cgroup_removed {
                 service.cgroup_dir = None;
@@ -2932,9 +3063,17 @@ impl Supervisor {
             }
             let restart = service.restart_after_stop && !self.shutting_down;
             service.restart_after_stop = false;
-            restart
+            let pending_reload = service.pending_reload.take();
+            (restart, pending_reload)
         };
         if restart {
+            if let Some(staged) = pending_reload
+                && let Err(err) = self.apply_unit_reload(staged)
+            {
+                log::error(format_args!(
+                    "{name}: keeping previous definition after reload error: {err}"
+                ));
+            }
             let closure = self.collect_start_closure(name);
             for dep in closure {
                 if let Some(service) = self.services.get_mut(&dep) {
@@ -3529,6 +3668,29 @@ fn log_unit_warnings(name: &str, warnings: &[String]) {
             log::warn(format_args!("{name}: {warning}"));
         }
     }
+}
+
+type GraphState = (UnitGraph, Vec<String>, BTreeMap<String, Vec<String>>);
+
+/// Apply implicit ordering, build the dependency graph, check for cycles, and
+/// compute start order + predecessor map without mutating the supervisor.
+fn build_graph_state(mut units: Vec<Unit>) -> Result<GraphState, String> {
+    apply_implicit_dbus_ordering(&mut units);
+    let graph = UnitGraph::from_units(units);
+    let order = match graph.start_order() {
+        Ok(order) => order,
+        Err(GraphError::Cycle { path }) => {
+            return Err(format!("dependency cycle: {}", path.join(" -> ")));
+        }
+    };
+    let mut predecessors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (before, after) in graph.ordering_edges() {
+        predecessors
+            .entry(after.clone())
+            .or_default()
+            .push(before.clone());
+    }
+    Ok((graph, order, predecessors))
 }
 
 /// Automatically order `Type=dbus` units after the loaded system D-Bus bus
