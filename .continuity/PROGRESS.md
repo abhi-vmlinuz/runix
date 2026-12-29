@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `feat/degraded-boot` from `main` at `dccc69d` (PR #27 `I-122` merged). Implemented Phase 2 degraded boot (`D-073`): `load_units` skips missing/malformed enabled units with loud errors while still entering emergency mode if zero enabled units load, and verified `StartLimiter` + `MAX_RESTART_DELAY` (60s) bounds without touching `state.rs`. Verified with `./scripts/ci.sh` and 2 real PID 1 KVM fault-injection boots (degraded boot + cycle -> emergency shell). Next: open/merge PR #28, then whole-repo code audit (keeping PID 1 tiny, putting UX features in `runixctl`).
+On branch `feat/runixctl-check-graph` from `main` at `44fc729` (PR #28 merged). Implemented offline `runixctl check` (`--json`, `--unit-dir`, `--enabled-dir`) and `runixctl graph` (`ascii`/`dot`/`mermaid`/`json`, optional root unit) in `crates/runixctl/src/offline.rs` with zero changes to PID 1 or `runix-core` (`D-074`). Also logged the three positioning principles in `D-074`. Verified with `./scripts/ci.sh` and smoke-tested on `units/`. Next: open/merge PR #29, then `runixctl why` and `runixctl diff`/`plan` (and `v0.1.4-beta` when ready for `p6` bare-metal test).
 
 ## Current task
 - Goal: complete Phase 1 of the PID 1 audit on its own branch and PR, without combining phases 2-4.
