@@ -168,6 +168,10 @@ impl ChildTable {
             None => None,
         };
         let identity = req.identity.cloned();
+        let set_groups = match &identity {
+            Some(identity) => crate::users::needs_setgroups(identity)?,
+            None => false,
+        };
         let umask = req.umask.unwrap_or(0o022);
         let mut listen_fds: Vec<RawFd> = req.listen_fds.to_vec();
 
@@ -175,7 +179,7 @@ impl ChildTable {
         // so pre_exec can patch LISTEN_PID=<child pid> in-place (zero
         // allocation, async-signal-safe) and execve directly while letting
         // std::process::Command manage fork, stdio pipes and errno reporting.
-        let sock_exec = if !listen_fds.is_empty() {
+        let mut sock_exec = if !listen_fds.is_empty() {
             let prog_c = CString::new(program.as_bytes()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "program contains a NUL byte")
             })?;
@@ -214,7 +218,25 @@ impl ChildTable {
             // pre_exec can overwrite the digits after "LISTEN_PID=" cleanly.
             let env_bytes: Vec<Vec<u8>> =
                 env_c.into_iter().map(|c| c.into_bytes_with_nul()).collect();
-            Some((prog_c, argv_c, env_bytes, listen_pid_idx))
+            // Build every pointer array before fork; pre_exec must not allocate.
+            // Store pointer addresses as usize so the closure remains Send;
+            // on Linux they have the same representation as pointers.
+            let mut argv_ptrs: Vec<usize> =
+                argv_c.iter().map(|arg| arg.as_ptr() as usize).collect();
+            argv_ptrs.push(0);
+            let mut env_ptrs: Vec<usize> = env_bytes
+                .iter()
+                .map(|entry| entry.as_ptr() as usize)
+                .collect();
+            env_ptrs.push(0);
+            Some((
+                prog_c,
+                argv_c,
+                argv_ptrs,
+                env_bytes,
+                env_ptrs,
+                listen_pid_idx,
+            ))
         } else {
             None
         };
@@ -265,37 +287,37 @@ impl ChildTable {
                         libc::close(fd);
                     }
                 }
+                // Put each service in its own process group so the no-cgroup
+                // fallback can also reach descendants. For tty units setsid()
+                // already made this process a group leader.
+                let _ = libc::setpgid(0, 0);
                 if let Some(ref identity) = identity {
-                    crate::users::apply_in_child(identity)?;
+                    crate::users::apply_in_child(identity, set_groups)?;
                 }
-                if let Some((ref prog_c, ref argv_c, ref env_bytes, listen_pid_idx)) = sock_exec {
-                    // Copy the pre-built env buffer pointers into a fixed stack
-                    // array (or mutate directly) and write LISTEN_PID=<pid>.
-                    // SAFETY: single-threaded post-fork child; no other thread
-                    // accesses env_bytes.
+                if let Some((
+                    ref prog_c,
+                    ref _argv_keep,
+                    ref argv_ptrs,
+                    ref mut env_bytes,
+                    ref env_ptrs,
+                    listen_pid_idx,
+                )) = sock_exec
+                {
                     let mut pid_buf = [0u8; 10];
                     let pid_len = format_u32_ascii(libc::getpid() as u32, &mut pid_buf);
-                    let mut env_ptrs: Vec<*const libc::c_char> =
-                        Vec::with_capacity(env_bytes.len() + 1);
-                    for (i, entry) in env_bytes.iter().enumerate() {
-                        if Some(i) == listen_pid_idx {
-                            let base = entry.as_ptr() as *mut u8;
-                            let offset = b"LISTEN_PID=".len();
-                            for (j, &b) in pid_buf.iter().enumerate().take(pid_len) {
-                                *base.add(offset + j) = b;
-                            }
-                            *base.add(offset + pid_len) = 0;
+                    if let Some(index) = listen_pid_idx {
+                        let entry = &mut env_bytes[index];
+                        let offset = b"LISTEN_PID=".len();
+                        for (j, &b) in pid_buf.iter().enumerate().take(pid_len) {
+                            entry[offset + j] = b;
                         }
-                        env_ptrs.push(entry.as_ptr() as *const libc::c_char);
+                        entry[offset + pid_len] = 0;
                     }
-                    env_ptrs.push(std::ptr::null());
-                    let mut argv_ptrs: Vec<*const libc::c_char> =
-                        Vec::with_capacity(argv_c.len() + 1);
-                    for arg in argv_c {
-                        argv_ptrs.push(arg.as_ptr());
-                    }
-                    argv_ptrs.push(std::ptr::null());
-                    libc::execve(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                    libc::execve(
+                        prog_c.as_ptr(),
+                        argv_ptrs.as_ptr().cast(),
+                        env_ptrs.as_ptr().cast(),
+                    );
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
@@ -361,9 +383,12 @@ impl ChildTable {
         for pid in self.names.keys() {
             unsafe {
                 libc::kill(*pid as libc::pid_t, libc::SIGTERM);
+                libc::kill(-(*pid as libc::pid_t), libc::SIGTERM);
             }
         }
-        let deadline = Instant::now() + grace;
+        let deadline = Instant::now()
+            .checked_add(grace)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
         while !self.names.is_empty() && Instant::now() < deadline {
             reaped.extend(self.reap_all());
             if self.names.is_empty() {
@@ -375,6 +400,7 @@ impl ChildTable {
             for pid in self.names.keys() {
                 unsafe {
                     libc::kill(*pid as libc::pid_t, libc::SIGKILL);
+                    libc::kill(-(*pid as libc::pid_t), libc::SIGKILL);
                 }
             }
             let kill_deadline = Instant::now() + Duration::from_secs(1);

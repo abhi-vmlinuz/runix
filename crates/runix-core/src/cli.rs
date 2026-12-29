@@ -30,7 +30,9 @@ OPTIONS:
                              $TMPDIR/runix-enabled-<pid> otherwise)
         --control-socket <PATH>
                              Control socket path (default /run/runix/control.sock in
-                             PID 1, $TMPDIR/runix-control-<pid>.sock otherwise)
+                             PID 1, $TMPDIR/runix-<pid>/control.sock otherwise;
+                             PID 1 socket is 0666 with SO_PEERCRED checks,
+                             subreaper directory/socket are 0700/0600)
         -- COMMAND ...      Spawn COMMAND under supervision (development/test helper)
 
 ARGS:

@@ -4,8 +4,7 @@
 //!   * token 1: `signalfd` carrying SIGCHLD / SIGTERM / SIGINT / SIGPWR / SIGQUIT
 //!   * token 2: `timerfd` ticking every `--tick-ms` (housekeeping / drop notices)
 //!   * token 3: control socket listener (`runixctl`)
-//!   * tokens >= 1000: service stdout/stderr log pipes
-//!   * tokens >= 1\_000\_000: per-unit `NOTIFY_SOCKET` datagram sockets
+//!   * tagged tokens: control connections, log pipes, notify sockets and socket listeners
 //!
 //! No threads, no async runtime: one loop, one wakeup per event.
 
@@ -25,11 +24,12 @@ use std::time::{Duration, Instant};
 
 use crate::cgroups::CgroupManager;
 use crate::children::{ChildTable, SpawnRequest};
-use crate::control::{ControlConnections, ControlServer, FIRST_CONTROL_CONN_TOKEN};
+use crate::control::{ControlConnections, ControlServer};
+use crate::epoll_tokens::Registry;
 use crate::log;
 use crate::logs::LogRegistry;
 use crate::mounts;
-use crate::notify::{self, NotifyRegistry};
+use crate::notify::NotifyRegistry;
 use crate::signals;
 use crate::sockets::SocketRegistry;
 use crate::supervisor::{self, RequestedAction, Runtime, Supervisor};
@@ -120,9 +120,9 @@ fn default_control_socket(cfg: &Config, mode: RunMode) -> PathBuf {
     }
     match mode {
         RunMode::Pid1 => PathBuf::from(paths::CONTROL_SOCKET),
-        RunMode::Subreaper => {
-            std::env::temp_dir().join(format!("runix-control-{}.sock", std::process::id()))
-        }
+        RunMode::Subreaper => std::env::temp_dir()
+            .join(format!("runix-{}", std::process::id()))
+            .join("control.sock"),
     }
 }
 
@@ -228,7 +228,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
 
         // Control socket (runixctl).
         let socket_path = default_control_socket(cfg, mode);
-        match ControlServer::bind(&socket_path) {
+        match ControlServer::bind(&socket_path, mode) {
             Ok(server) => {
                 log::info(format_args!(
                     "control socket listening: {}",
@@ -380,6 +380,11 @@ fn run_loop(
             break 'outer;
         }
         control_conns.expire(&rt.epoll, now);
+        if let Some(server) = &control_server
+            && let Err(err) = control_conns.resume(&rt.epoll, server, TOKEN_CONTROL, now)
+        {
+            log::warn(format_args!("control socket resume failed: {err}"));
+        }
 
         // Wake up early for the next deadline (restart, timeout, control
         // connection expiry).
@@ -454,6 +459,9 @@ fn run_loop(
                         sup.check_timers(&mut rt, now);
                     }
                     control_conns.expire(&rt.epoll, now);
+                    if let Some(server) = &control_server {
+                        let _ = control_conns.resume(&rt.epoll, server, TOKEN_CONTROL, now);
+                    }
                 }
                 TOKEN_CONTROL => {
                     if let Some(server) = &control_server
@@ -463,12 +471,12 @@ fn run_loop(
                         log::warn(format_args!("control socket accept failed: {err}"));
                     }
                 }
-                token if SocketRegistry::is_socket_token(token) => {
+                token if Registry::Sockets.owns(token) => {
                     if let Some(sup) = supervisor.as_mut() {
                         sup.on_socket_event(token, &mut rt, Instant::now());
                     }
                 }
-                token if token >= FIRST_CONTROL_CONN_TOKEN => {
+                token if Registry::Control.owns(token) => {
                     if let Some(sup) = supervisor.as_mut()
                         && let Err(err) =
                             control_conns.handle_event(token, sup, &mut rt, Instant::now())
@@ -476,22 +484,21 @@ fn run_loop(
                         log::warn(format_args!("control connection error: {err}"));
                     }
                 }
-                token if token >= notify::FIRST_NOTIFY_TOKEN => {
-                    match rt.notify.handle_event(token) {
-                        Ok(Some((unit, pairs))) => {
-                            if let Some(sup) = supervisor.as_mut() {
-                                sup.on_notify(&unit, &pairs, &mut rt, Instant::now());
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            log::warn(format_args!("notify socket read failed: {err}"));
+                token if Registry::Notify.owns(token) => match rt.notify.handle_event(token) {
+                    Ok(Some((unit, message))) => {
+                        if let Some(sup) = supervisor.as_mut() {
+                            sup.on_notify(&unit, &message, &mut rt, Instant::now());
                         }
                     }
-                }
-                token => {
+                    Ok(None) => {}
+                    Err(err) => {
+                        log::warn(format_args!("notify socket read failed: {err}"));
+                    }
+                },
+                token if Registry::Logs.owns(token) => {
                     rt.logs.handle_event(&rt.epoll, token, Instant::now())?;
                 }
+                _ => {}
             }
         }
         events.clear();
@@ -530,7 +537,10 @@ fn run_loop(
     rt.notify.cleanup();
     if let Some(server) = &control_server {
         server.cleanup();
-        if let Some(parent) = server.path().parent() {
+        if mode == RunMode::Subreaper
+            && cfg.control_socket.is_none()
+            && let Some(parent) = server.path().parent()
+        {
             let _ = std::fs::remove_dir(parent);
         }
     }

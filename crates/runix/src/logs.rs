@@ -1,7 +1,7 @@
 //! Service stdout/stderr logging.
 //!
 //! Each service gets two non-blocking pipes (stdout and stderr) registered in
-//! the epoll loop. Data is read until `EAGAIN` and split into lines; complete
+//! the level-triggered epoll loop. Each dispatch reads at most one chunk; complete
 //! lines are forwarded to the console with a `runix: <unit>: <line>` prefix.
 //!
 //! Backpressure policy (see Milestone 1 review): if a service writes faster
@@ -28,7 +28,7 @@ pub const RECENT_LINES_PER_UNIT: usize = 20;
 /// Maximum bytes stored per retained line.
 pub const RECENT_LINE_LIMIT: usize = 512;
 const READ_CHUNK: usize = 4096;
-const FIRST_LOG_TOKEN: u64 = 1000;
+use crate::epoll_tokens::{Registry, TokenAllocator};
 
 /// Line buffering with bounded memory and dropped-byte accounting.
 #[derive(Debug)]
@@ -126,10 +126,10 @@ impl LogPipe {
         }
     }
 
-    /// Read until EAGAIN or EOF, returning complete lines.
+    /// Bound both the number of lines and bytes processed in one dispatch.
     fn read_lines(&mut self) -> io::Result<Vec<String>> {
         let mut lines = Vec::new();
-        loop {
+        {
             let mut chunk = [0u8; READ_CHUNK];
             let n = unsafe {
                 libc::read(
@@ -143,12 +143,10 @@ impl LogPipe {
             } else if n == 0 {
                 lines.extend(self.buffer.finish());
                 self.eof = true;
-                break;
             } else {
                 let err = io::Error::last_os_error();
                 match err.raw_os_error() {
-                    Some(libc::EAGAIN) => break,
-                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) | Some(libc::EINTR) => {}
                     _ => return Err(err),
                 }
             }
@@ -159,7 +157,7 @@ impl LogPipe {
 
 /// Collection of service log pipes indexed by their epoll token.
 pub struct LogRegistry {
-    next_token: u64,
+    tokens: TokenAllocator,
     pipes: BTreeMap<u64, LogPipe>,
     /// Most recent output lines per unit, kept even when console logging is
     /// suppressed so a failed service can report why it failed.
@@ -175,7 +173,7 @@ impl Default for LogRegistry {
 impl LogRegistry {
     pub fn new() -> Self {
         Self {
-            next_token: FIRST_LOG_TOKEN,
+            tokens: TokenAllocator::new(Registry::Logs),
             pipes: BTreeMap::new(),
             recent: BTreeMap::new(),
         }
@@ -183,9 +181,8 @@ impl LogRegistry {
 
     /// Remember one output line for failure diagnostics (bounded per unit).
     fn remember_line(&mut self, unit: &str, line: &str) {
-        let mut stored = line.to_string();
-        if stored.len() > RECENT_LINE_LIMIT {
-            stored.truncate(RECENT_LINE_LIMIT);
+        let mut stored = line[..line.floor_char_boundary(RECENT_LINE_LIMIT)].to_string();
+        if stored.len() < line.len() {
             stored.push_str("...");
         }
         let entry = self.recent.entry(unit.to_string()).or_default();
@@ -212,8 +209,7 @@ impl LogRegistry {
     /// token.
     pub fn register(&mut self, epoll_fd: &OwnedFd, unit: &str, fd: OwnedFd) -> io::Result<u64> {
         ioctl_fionbio(&fd, true)?;
-        let token = self.next_token;
-        self.next_token += 1;
+        let token = self.tokens.allocate()?;
         epoll::add(epoll_fd, &fd, EventData::new_u64(token), EventFlags::IN)?;
         self.pipes.insert(token, LogPipe::new(unit, fd));
         Ok(token)
@@ -230,6 +226,7 @@ impl LogRegistry {
                 Ok(lines) => lines,
                 Err(err) => {
                     log::warn(format_args!("{}: log read failed: {err}", pipe.unit));
+                    pipe.eof = true;
                     Vec::new()
                 }
             };
@@ -314,6 +311,45 @@ mod tests {
     }
 
     #[test]
+    fn one_dispatch_reads_at_most_one_bounded_chunk() {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let mut writer = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fds[1]) });
+        use std::io::Write;
+        writer.write_all(&vec![b'x'; 5000]).unwrap();
+        drop(writer);
+        let epoll =
+            rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC).unwrap();
+        let mut logs = LogRegistry::new();
+        let token = logs.register(&epoll, "demo.service", read_fd).unwrap();
+        logs.handle_event(&epoll, token, Instant::now()).unwrap();
+        assert!(logs.pipes.contains_key(&token));
+        assert!(!logs.pipes[&token].eof);
+        assert_eq!(logs.recent_lines("demo.service").len(), 0);
+        logs.handle_event(&epoll, token, Instant::now()).unwrap();
+        assert!(logs.pipes.contains_key(&token));
+        assert_eq!(logs.recent_lines("demo.service").len(), 0);
+        logs.handle_event(&epoll, token, Instant::now()).unwrap();
+        assert!(!logs.pipes.contains_key(&token));
+        assert_eq!(logs.recent_lines("demo.service").len(), 1);
+    }
+
+    #[test]
+    fn recent_lines_truncate_multibyte_utf8_on_character_boundary() {
+        let mut logs = LogRegistry::new();
+        let prefix = "a".repeat(RECENT_LINE_LIMIT - 1);
+        for tail in ["💡", "é", "\u{fffd}"] {
+            logs.remember_line("utf8.service", &format!("{prefix}{tail}tail"));
+        }
+        for stored in logs.recent_lines("utf8.service") {
+            assert_eq!(stored, format!("{prefix}..."));
+            assert!(stored.len() <= RECENT_LINE_LIMIT + 3);
+        }
+    }
+
+    #[test]
     fn recent_lines_are_bounded_and_truncated() {
         let mut logs = LogRegistry::new();
         for i in 0..(RECENT_LINES_PER_UNIT + 5) {
@@ -335,6 +371,14 @@ mod tests {
         let stored = logs.recent_lines("long.service");
         assert_eq!(stored[0].len(), RECENT_LINE_LIMIT + 3);
         assert!(stored[0].ends_with("..."));
+        for tail in ["💡", std::str::from_utf8(b"\xef\xbf\xbd").unwrap()] {
+            let prefix = "a".repeat(RECENT_LINE_LIMIT - 1);
+            logs.remember_line("unicode", &format!("{prefix}{tail}"));
+            assert_eq!(
+                logs.recent_lines("unicode").last().unwrap(),
+                &format!("{prefix}...")
+            );
+        }
     }
 
     #[test]

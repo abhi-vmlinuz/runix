@@ -21,10 +21,11 @@ use runix_core::RunMode;
 use std::fmt::Arguments;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 const LEVEL_DEBUG: u8 = 0;
 const LEVEL_INFO: u8 = 1;
@@ -42,21 +43,28 @@ const LOG_FILE_MODE: u32 = 0o644;
 static LOG_LEVEL: AtomicU8 = AtomicU8::new(LEVEL_INFO);
 static LOG_FILE: Mutex<Option<LogSink>> = Mutex::new(None);
 
-fn open_log_file(path: &Path, truncate: bool) -> std::io::Result<File> {
+fn open_log_file(path: &Path, exclusive: bool) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
-    opts.create(true).write(true).mode(LOG_FILE_MODE);
-    if truncate {
-        opts.truncate(true);
-    } else {
-        opts.append(true);
-    }
+    opts.create(true)
+        .create_new(exclusive)
+        .append(true)
+        .mode(LOG_FILE_MODE)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe log file",
+        ));
+    }
     // Tighten existing files created with a looser mode (e.g. 0666 from I-101).
-    let _ = file.set_permissions(Permissions::from_mode(LOG_FILE_MODE));
+    file.set_permissions(Permissions::from_mode(LOG_FILE_MODE))?;
     Ok(file)
 }
 
 struct LogSink {
+    _parent: File,
     path: PathBuf,
     file: File,
     bytes: u64,
@@ -65,14 +73,14 @@ struct LogSink {
 
 impl LogSink {
     fn open(path: PathBuf, max_bytes: u64) -> std::io::Result<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
+        crate::safe_dir::validate(&path)?;
+        let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let parent = crate::safe_dir::parent(path.parent().unwrap(), 0o755)?;
+        let path = crate::safe_dir::fd_path(&parent).join(name);
         let file = open_log_file(&path, false)?;
-        let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let bytes = file.metadata()?.len();
         Ok(Self {
+            _parent: parent,
             path,
             file,
             bytes,
@@ -83,9 +91,11 @@ impl LogSink {
     fn write_line(&mut self, line: &str) {
         let len = line.len() as u64;
         if self.bytes > 0 && self.bytes.saturating_add(len) > self.max_bytes {
-            let rotated = PathBuf::from(format!("{}.1", self.path.display()));
-            let _ = std::fs::rename(&self.path, &rotated);
-            if let Ok(fresh) = open_log_file(&self.path, true) {
+            let mut rotated = self.path.as_os_str().to_owned();
+            rotated.push(".1");
+            if std::fs::rename(&self.path, rotated).is_ok()
+                && let Ok(fresh) = open_log_file(&self.path, true)
+            {
                 self.file = fresh;
                 self.bytes = 0;
             }
@@ -221,12 +231,49 @@ fn write_line(prefix: &str, args: Arguments<'_>, to_console: bool) {
     write_atomic(&line, to_console);
 }
 
-/// Single write syscall to stderr (if enabled) plus append to persistent log file.
+// A dup shares O_NONBLOCK with the caller's stderr. Reopen pipes and ttys
+// independently; sockets instead support per-send MSG_DONTWAIT.
+enum Console {
+    File(File),
+    Socket(File),
+}
+
+fn open_console() -> Option<Console> {
+    let stderr = File::from(std::io::stderr().as_fd().try_clone_to_owned().ok()?);
+    let kind = stderr.metadata().ok()?.file_type();
+    if kind.is_socket() {
+        return Some(Console::Socket(stderr));
+    }
+    if kind.is_file() {
+        return Some(Console::File(stderr));
+    }
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open("/proc/self/fd/2")
+        .ok()
+        .map(Console::File)
+}
+
+static CONSOLE: LazyLock<Option<Console>> = LazyLock::new(open_console);
+
 fn write_atomic(line: &str, to_console: bool) {
-    if to_console {
-        let mut out = std::io::stderr().lock();
-        let _ = out.write_all(line.as_bytes());
-        let _ = out.flush();
+    if to_console && let Some(out) = CONSOLE.as_ref() {
+        let bytes = line.as_bytes();
+        match out {
+            Console::File(file) => {
+                let mut file = file;
+                let _ = file.write(bytes);
+            }
+            Console::Socket(file) => unsafe {
+                libc::send(
+                    file.as_raw_fd(),
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                );
+            },
+        }
     }
     if let Ok(mut guard) = LOG_FILE.lock()
         && let Some(sink) = guard.as_mut()
@@ -287,6 +334,32 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "second line 5678\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_failure_keeps_active_log_and_does_not_truncate() {
+        let dir = std::env::temp_dir().join(format!(
+            "runix-log-rotate-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("runix.log");
+        let mut sink = LogSink::open(path.clone(), 20).unwrap();
+        sink.write_line("first line\n");
+        // A non-empty directory at the rotated name makes rename fail.
+        let rotated = dir.join("runix.log.1");
+        std::fs::create_dir(&rotated).unwrap();
+        std::fs::write(rotated.join("blocker"), b"x").unwrap();
+        sink.write_line("second line\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "first line\nsecond line\n"
+        );
+        assert!(rotated.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

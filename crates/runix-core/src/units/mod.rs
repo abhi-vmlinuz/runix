@@ -51,6 +51,16 @@ pub fn normalize_unit_name(name: &str) -> String {
     }
 }
 
+/// A unit identifier is one basename, including after specifier expansion.
+pub fn valid_unit_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name.len() <= 255
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.' | b'@' | b'\\')
+        })
+}
+
 /// A parsed `.service` or `.socket` unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
@@ -336,6 +346,7 @@ pub struct InstallSection {
 /// Errors from parsing a unit file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
+    InvalidUnitName(String),
     MissingEquals {
         line: usize,
         content: String,
@@ -381,6 +392,7 @@ pub enum ParseError {
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ParseError::InvalidUnitName(name) => write!(f, "invalid unit name: {name:?}"),
             ParseError::MissingEquals { line, content } => {
                 write!(f, "line {line}: expected 'Key=Value', got '{content}'")
             }
@@ -433,6 +445,9 @@ pub fn parse_unit_with_env_file_reader(
     read_env_file: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<Unit, ParseError> {
     let canonical_name = normalize_unit_name(name);
+    if !valid_unit_name(&canonical_name) {
+        return Err(ParseError::InvalidUnitName(canonical_name));
+    }
     let specs = Specifiers::new(&canonical_name);
     let mut raw = RawUnit::new(&canonical_name);
     let mut section: Option<Section> = None;
@@ -571,13 +586,19 @@ pub fn parse_timespan(input: &str) -> Result<Duration, String> {
         let value: u64 = num
             .parse()
             .map_err(|_| format!("invalid time span '{input}'"))?;
+        let scaled = |factor: u64| -> Result<Duration, String> {
+            value
+                .checked_mul(factor)
+                .map(Duration::from_secs)
+                .ok_or_else(|| format!("time span overflow '{input}'"))
+        };
         let part = match unit.as_str() {
             "" | "s" | "sec" | "second" | "seconds" => Duration::from_secs(value),
             "ms" | "msec" | "millisecond" | "milliseconds" => Duration::from_millis(value),
             "us" | "usec" | "microsecond" | "microseconds" => Duration::from_micros(value),
-            "m" | "min" | "minute" | "minutes" => Duration::from_secs(value * 60),
-            "h" | "hr" | "hour" | "hours" => Duration::from_secs(value * 3600),
-            "d" | "day" | "days" => Duration::from_secs(value * 86400),
+            "m" | "min" | "minute" | "minutes" => scaled(60)?,
+            "h" | "hr" | "hour" | "hours" => scaled(3600)?,
+            "d" | "day" | "days" => scaled(86_400)?,
             other => return Err(format!("unknown time unit '{other}' in '{input}'")),
         };
         total = total
@@ -1085,12 +1106,12 @@ impl RawUnit {
         // 4. Expand specifiers / normalise names in the remaining fields.
         let mut warnings = self.warnings;
         let description = self.description.map(|v| specs.expand(&v));
-        let after = compile_unit_list(&self.after, &specs);
-        let before = compile_unit_list(&self.before, &specs);
-        let requires = compile_unit_list(&self.requires, &specs);
-        let wants = compile_unit_list(&self.wants, &specs);
-        let wanted_by = compile_unit_list(&self.wanted_by, &specs);
-        let also = compile_unit_list(&self.also, &specs);
+        let after = compile_unit_list(&self.after, &specs)?;
+        let before = compile_unit_list(&self.before, &specs)?;
+        let requires = compile_unit_list(&self.requires, &specs)?;
+        let wants = compile_unit_list(&self.wants, &specs)?;
+        let wanted_by = compile_unit_list(&self.wanted_by, &specs)?;
+        let also = compile_unit_list(&self.also, &specs)?;
         let condition_path_exists = compile_path_conditions(&self.condition_path_exists, &specs);
         let condition_path_is_directory =
             compile_path_conditions(&self.condition_path_is_directory, &specs);
@@ -1259,15 +1280,18 @@ fn apply_list(list: &mut Vec<String>, value: &str) {
     }
 }
 
-fn compile_unit_list(items: &[String], specs: &Specifiers) -> Vec<String> {
+fn compile_unit_list(items: &[String], specs: &Specifiers) -> Result<Vec<String>, ParseError> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let expanded = normalize_unit_name(&specs.expand(item));
+        if !valid_unit_name(&expanded) {
+            return Err(ParseError::InvalidUnitName(expanded));
+        }
         if !out.contains(&expanded) {
             out.push(expanded);
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1301,6 +1325,65 @@ ExecStart=/bin/true
         assert_eq!(unit.name, "sshd.service");
         let unit = parse_unit("getty@tty1.service", MINIMAL).unwrap();
         assert_eq!(unit.name, "getty@tty1.service");
+    }
+
+    #[test]
+    fn unit_names_must_be_single_basenames() {
+        for good in [
+            "sshd.service",
+            "getty@ttyS0.service",
+            "foo-bar_baz.service",
+            "foo@1.2.socket",
+            "foo\\x2fbar.service",
+        ] {
+            assert!(valid_unit_name(good), "{good}");
+            assert!(parse_unit(good, MINIMAL).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../escape.service",
+            "dir/escape.service",
+            "a b.service",
+            "a\nb.service",
+            "a\0b.service",
+            &format!("{}.service", "a".repeat(250)),
+        ] {
+            assert!(!valid_unit_name(bad), "{bad:?}");
+            assert!(matches!(
+                parse_unit(bad, MINIMAL),
+                Err(ParseError::InvalidUnitName(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn dependencies_cannot_escape_unit_directories() {
+        for directive in [
+            "After=../../outside.service",
+            "Before=foo/bar.service",
+            "Requires=../x.service",
+            "Wants=..",
+        ] {
+            let text = format!("[Unit]\n{directive}\n[Service]\nExecStart=/bin/true\n");
+            assert!(
+                matches!(
+                    parse_unit("svc.service", &text),
+                    Err(ParseError::InvalidUnitName(_))
+                ),
+                "{directive}"
+            );
+        }
+        for install in ["Also=../escape.service", "WantedBy=../escape.target"] {
+            let text =
+                format!("[Unit]\nAfter=%n\n[Install]\n{install}\n[Service]\nExecStart=/bin/true\n");
+            assert!(matches!(
+                parse_unit("svc.service", &text),
+                Err(ParseError::InvalidUnitName(_))
+            ));
+        }
     }
 
     #[test]
@@ -1781,6 +1864,10 @@ TTYPath=/dev/tty1
             Duration::from_millis(1500)
         );
         assert_eq!(parse_timespan("2h").unwrap(), Duration::from_secs(7200));
+        assert!(parse_timespan("18446744073709551615m").is_err());
+        assert!(parse_timespan("18446744073709551615h").is_err());
+        assert!(parse_timespan("18446744073709551615d").is_err());
+        assert!(parse_timespan("18446744073709551615s 1s").is_err());
         assert!(parse_timespan("").is_err());
         assert!(parse_timespan("abc").is_err());
         assert!(parse_timespan("5lightyears").is_err());

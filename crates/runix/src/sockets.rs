@@ -11,19 +11,30 @@
 use runix_core::units::{SocketSection, Unit};
 use rustix::event::epoll::{self, EventData, EventFlags};
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use crate::log;
 
-/// Epoll tokens for `.socket` listeners start here, well above log pipes
-/// (1000), notify sockets (1\_000\_000) and control connections (10\_000\_000).
-pub const FIRST_SOCKET_TOKEN: u64 = 20_000_000;
+use crate::epoll_tokens::{Registry, TokenAllocator};
 const DEFAULT_BACKLOG: i32 = 128;
 const DEFAULT_DIR_MODE: u32 = 0o755;
+
+struct BoundPath {
+    _parent: Option<File>,
+    path: PathBuf,
+}
+
+impl BoundPath {
+    fn unlink(&self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 struct BoundSocket {
     /// Listening fd, kept open for the lifetime of the socket unit so it can be
@@ -32,7 +43,7 @@ struct BoundSocket {
     /// Epoll token assigned to this fd.
     token: u64,
     /// Unlinked on cleanup for filesystem Unix sockets.
-    unlink_path: Option<PathBuf>,
+    unlink_path: Option<BoundPath>,
     /// Human-readable listen address for `status`.
     spec: String,
     /// True while registered in epoll waiting for the next activation event.
@@ -48,7 +59,7 @@ struct ActiveSocketUnit {
 
 /// Owns all bound `.socket` listeners and their epoll registrations.
 pub struct SocketRegistry {
-    next_token: u64,
+    tokens: TokenAllocator,
     units: BTreeMap<String, ActiveSocketUnit>,
     /// Map epoll token -> socket unit name.
     by_token: BTreeMap<u64, String>,
@@ -63,15 +74,10 @@ impl Default for SocketRegistry {
 impl SocketRegistry {
     pub fn new() -> Self {
         Self {
-            next_token: FIRST_SOCKET_TOKEN,
+            tokens: TokenAllocator::new(Registry::Sockets),
             units: BTreeMap::new(),
             by_token: BTreeMap::new(),
         }
-    }
-
-    /// True if `token` belongs to a `.socket` listener.
-    pub fn is_socket_token(token: u64) -> bool {
-        token >= FIRST_SOCKET_TOKEN
     }
 
     /// Bind every `ListenStream=` and `ListenDatagram=` address declared by
@@ -98,17 +104,18 @@ impl SocketRegistry {
         let mut names: Vec<String> = Vec::new();
 
         for addr in &spec.listen_stream {
-            match bind_socket(addr, SocketKind::Stream, spec, dir_mode, backlog) {
-                Ok((fd, unlink_path)) => {
-                    let token = self.next_token;
-                    self.next_token += 1;
+            match self.tokens.allocate().and_then(|token| {
+                bind_socket(addr, SocketKind::Stream, spec, dir_mode, backlog)
+                    .map(|socket| (token, socket))
+            }) {
+                Ok((token, (fd, unlink_path))) => {
                     if let Err(err) =
                         epoll::add(epoll_fd, &fd, EventData::new_u64(token), EventFlags::IN)
                     {
-                        cleanup_bound(bound);
                         if let Some(path) = unlink_path {
-                            let _ = std::fs::remove_file(path);
+                            path.unlink();
                         }
+                        cleanup_bound(bound);
                         return Err(io::Error::from(err));
                     }
                     bound.push(BoundSocket {
@@ -134,20 +141,21 @@ impl SocketRegistry {
         }
 
         for addr in &spec.listen_datagram {
-            match bind_socket(addr, SocketKind::Datagram, spec, dir_mode, backlog) {
-                Ok((fd, unlink_path)) => {
-                    let token = self.next_token;
-                    self.next_token += 1;
+            match self.tokens.allocate().and_then(|token| {
+                bind_socket(addr, SocketKind::Datagram, spec, dir_mode, backlog)
+                    .map(|socket| (token, socket))
+            }) {
+                Ok((token, (fd, unlink_path))) => {
                     if let Err(err) =
                         epoll::add(epoll_fd, &fd, EventData::new_u64(token), EventFlags::IN)
                     {
                         for s in &bound {
                             let _ = epoll::delete(epoll_fd, &s.fd);
                         }
-                        cleanup_bound(bound);
                         if let Some(path) = unlink_path {
-                            let _ = std::fs::remove_file(path);
+                            path.unlink();
                         }
+                        cleanup_bound(bound);
                         return Err(io::Error::from(err));
                     }
                     bound.push(BoundSocket {
@@ -296,7 +304,7 @@ fn disarm_unit(epoll_fd: &OwnedFd, active: &mut ActiveSocketUnit) {
 fn cleanup_bound(sockets: Vec<BoundSocket>) {
     for s in sockets {
         if let Some(path) = s.unlink_path {
-            let _ = std::fs::remove_file(path);
+            path.unlink();
         }
     }
 }
@@ -313,34 +321,64 @@ fn bind_socket(
     section: &SocketSection,
     dir_mode: u32,
     backlog: i32,
-) -> io::Result<(OwnedFd, Option<PathBuf>)> {
+) -> io::Result<(OwnedFd, Option<BoundPath>)> {
     if spec.starts_with('/') {
         let path = Path::new(spec);
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-            set_mode(parent, dir_mode)?;
-        }
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
+        crate::safe_dir::validate(path)?;
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "socket has no file name")
+        })?;
+        let parent_path = path.parent().unwrap_or(Path::new("."));
+        let parent = if parent_path.as_os_str().is_empty() {
+            None
+        } else {
+            Some(crate::safe_dir::parent(parent_path, dir_mode)?)
+        };
+        let anchored = match &parent {
+            Some(dir) => crate::safe_dir::fd_path(dir).join(name),
+            None => PathBuf::from(name),
+        };
+        let unlink_path = BoundPath {
+            _parent: parent,
+            path: anchored.clone(),
+        };
+        match std::fs::symlink_metadata(&anchored) {
+            Ok(meta) if meta.file_type().is_socket() => {
+                std::fs::remove_file(&anchored)?;
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "socket path already exists and is not a socket: {}",
+                        path.display()
+                    ),
+                ));
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        let fd = bind_unix(path.as_os_str().as_bytes(), false, kind, backlog)?;
-        if section.socket_user.is_some() || section.socket_group.is_some() {
-            let identity = crate::users::resolve_identity(
-                section.socket_user.as_deref(),
-                section.socket_group.as_deref(),
-            )
-            .map_err(|err| io::Error::new(io::ErrorKind::NotFound, err))?;
-            // chown before chmod so ownership changes do not clear mode bits.
-            chown_path(path, identity.uid, identity.gid)?;
+        let fd = bind_unix(anchored.as_os_str().as_bytes(), false, kind, backlog)?;
+        let finish = (|| -> io::Result<()> {
+            if section.socket_user.is_some() || section.socket_group.is_some() {
+                let identity = crate::users::resolve_identity(
+                    section.socket_user.as_deref(),
+                    section.socket_group.as_deref(),
+                )
+                .map_err(|err| io::Error::new(io::ErrorKind::NotFound, err))?;
+                // chown before chmod so ownership changes do not clear mode bits.
+                chown_path(&anchored, identity.uid, identity.gid)?;
+            }
+            if let Some(mode) = section.socket_mode {
+                set_mode(&anchored, mode)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = finish {
+            unlink_path.unlink();
+            return Err(err);
         }
-        if let Some(mode) = section.socket_mode {
-            set_mode(path, mode)?;
-        }
-        return Ok((fd, Some(path.to_path_buf())));
+        return Ok((fd, Some(unlink_path)));
     }
     if let Some(abstract_name) = spec.strip_prefix('@') {
         let fd = bind_unix(abstract_name.as_bytes(), true, kind, backlog)?;
@@ -559,6 +597,53 @@ mod tests {
         reg.cleanup(&epoll);
         assert!(!sock_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn socket_bind_does_not_chmod_existing_parent_or_follow_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "runix-sock-safe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let parent = root.join("existing");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock_path = parent.join("demo.sock");
+        let unit = parse_unit(
+            "demo.socket",
+            &format!(
+                "[Socket]\nListenStream={}\nDirectoryMode=0700\n",
+                sock_path.display()
+            ),
+        )
+        .unwrap();
+        let epoll = epoll::create(epoll::CreateFlags::CLOEXEC).unwrap();
+        let mut reg = SocketRegistry::new();
+        reg.activate(&epoll, &unit).unwrap();
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        reg.cleanup(&epoll);
+
+        let real = root.join("real");
+        let link = root.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let escaped = link.join("escape.sock");
+        let bad_unit = parse_unit(
+            "bad.socket",
+            &format!("[Socket]\nListenStream={}\n", escaped.display()),
+        )
+        .unwrap();
+        assert!(reg.activate(&epoll, &bad_unit).is_err());
+        assert!(!real.join("escape.sock").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

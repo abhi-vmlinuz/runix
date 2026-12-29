@@ -36,8 +36,12 @@ impl CgroupManager {
     pub fn detect(mode: RunMode) -> io::Result<Self> {
         match mode {
             RunMode::Pid1 => {
+                use std::os::unix::fs::DirBuilderExt;
                 let base = PathBuf::from(paths::CGROUP_ROOT);
-                fs::create_dir_all(&base)?;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(&base)?;
                 let manager = Self { base };
                 // Containers (Docker/Kubernetes) need controllers available in
                 // the hierarchy. Ignore individual failures with a warning so a
@@ -79,7 +83,13 @@ impl CgroupManager {
                     base.push(part);
                 }
                 base.push(format!("runix-{}", std::process::id()));
-                fs::create_dir_all(&base)?;
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o755)
+                        .create(&base)?;
+                }
                 Ok(Self { base })
             }
         }
@@ -96,12 +106,17 @@ impl CgroupManager {
 
     /// Create the per-unit cgroup directory and return its path.
     pub fn prepare_unit(&self, unit: &str) -> io::Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
         let dir = self.unit_dir(unit);
-        fs::create_dir_all(&dir)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&dir)?;
         Ok(dir)
     }
 
     /// Path of the unit's `cgroup.procs` file.
+    #[cfg(test)]
     pub fn procs_file(&self, unit: &str) -> PathBuf {
         self.unit_dir(unit).join("cgroup.procs")
     }
@@ -118,14 +133,57 @@ impl CgroupManager {
         parse_populated(&content)
     }
 
+    /// Pids currently inside the unit cgroup and all nested child cgroups.
+    /// Unreadable cgroups are reported as errors instead of looking empty.
+    pub fn pids_checked(&self, unit: &str) -> io::Result<Vec<i32>> {
+        let root = self.unit_dir(unit);
+        let mut stack = vec![root];
+        let mut pids = std::collections::BTreeSet::new();
+        while let Some(dir) = stack.pop() {
+            match fs::read_to_string(dir.join("cgroup.procs")) {
+                Ok(content) => {
+                    for line in content.lines() {
+                        if let Ok(pid) = line.trim().parse::<i32>() {
+                            pids.insert(pid);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::metadata(&dir) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    _ => return Err(err),
+                },
+                Err(err) => return Err(err),
+            }
+            match fs::read_dir(&dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry?;
+                        if entry.file_type()?.is_dir() {
+                            stack.push(entry.path());
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(pids.into_iter().collect())
+    }
+
     /// Pids currently inside the unit cgroup (empty if the cgroup is gone).
     pub fn pids(&self, unit: &str) -> Vec<i32> {
-        match fs::read_to_string(self.procs_file(unit)) {
-            Ok(content) => content
-                .lines()
-                .filter_map(|line| line.trim().parse::<i32>().ok())
-                .collect(),
-            Err(_) => Vec::new(),
+        self.pids_checked(unit).unwrap_or_default()
+    }
+
+    /// Whether the unit cgroup (including descendants) has processes.
+    pub fn has_processes(&self, unit: &str) -> io::Result<bool> {
+        match fs::read_to_string(self.unit_dir(unit).join("cgroup.events")) {
+            Ok(content) => match parse_populated(&content) {
+                Some(populated) => Ok(populated),
+                None => Ok(!self.pids_checked(unit)?.is_empty()),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
         }
     }
 
@@ -175,37 +233,35 @@ pub fn parse_populated(content: &str) -> Option<bool> {
     None
 }
 
-/// Remove an empty cgroup directory, retrying briefly on EBUSY because the
-/// kernel can report a just-emptied cgroup as busy while process references
-/// are being released.
+/// Remove an empty cgroup directory without sleeping in the event loop.
+/// Callers may retry on EBUSY during a later timer tick or shutdown pass.
 fn remove_cgroup_dir(path: &Path) -> io::Result<()> {
-    let mut last_err: Option<io::Error> = None;
-    for attempt in 0..20 {
-        match fs::remove_dir(path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
-            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && attempt < 19 => {
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(e) => return Err(e),
-        }
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
+        Err(e) => Err(e),
     }
-    Err(last_err.unwrap_or_else(|| io::Error::from_raw_os_error(libc::EBUSY)))
 }
 
 /// Keep unit names readable in cgroup paths while forbidding characters that
 /// are not safe inside a single path component.
 pub fn sanitize_unit_name(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    use std::fmt::Write;
+    if name.is_empty() {
+        return "%".to_owned();
+    }
+    let mut component = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'_' | b'-' | b'@' | b':')
+            || (byte == b'.' && !matches!(name, "." | ".."))
+        {
+            component.push(char::from(byte));
+        } else {
+            write!(component, "%{byte:02x}").unwrap();
+        }
+    }
+    component
 }
 
 /// Find the cgroup2 mount point in the contents of `/proc/self/mounts`.
@@ -264,11 +320,17 @@ pub fn current_cgroup_path() -> Option<String> {
 /// calls are allowed: `open`, `write` and `close` qualify, and the pid is
 /// formatted into a stack buffer without allocation.
 pub unsafe fn write_self_pid_to(path: &CString) -> io::Result<()> {
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
+    let fd = loop {
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            break fd;
+        }
         let errno = unsafe { *libc::__errno_location() };
+        if errno == libc::EINTR {
+            continue;
+        }
         return Err(io::Error::from_raw_os_error(errno));
-    }
+    };
 
     let pid = std::process::id();
     let mut digits = [0u8; 20];
@@ -290,23 +352,38 @@ pub unsafe fn write_self_pid_to(path: &CString) -> io::Result<()> {
         len += 1;
     }
 
-    let written = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, len) };
-    let errno = if written < 0 {
-        unsafe { *libc::__errno_location() }
-    } else {
-        0
-    };
+    let mut written = 0usize;
+    while written < len {
+        let n = unsafe {
+            libc::write(
+                fd,
+                buf[written..].as_ptr() as *const libc::c_void,
+                len - written,
+            )
+        };
+        if n < 0 {
+            let errno = unsafe { *libc::__errno_location() };
+            if errno == libc::EINTR {
+                continue;
+            }
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        if n == 0 {
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short write to cgroup.procs",
+            ));
+        }
+        written += n as usize;
+    }
     unsafe {
         libc::close(fd);
-    }
-    if errno != 0 {
-        return Err(io::Error::from_raw_os_error(errno));
-    }
-    if written as usize != len {
-        return Err(io::Error::new(
-            io::ErrorKind::WriteZero,
-            "short write to cgroup.procs",
-        ));
     }
     Ok(())
 }
@@ -335,7 +412,16 @@ mod tests {
             sanitize_unit_name("getty@ttyS0.service"),
             "getty@ttyS0.service"
         );
-        assert_eq!(sanitize_unit_name("a/b c\td.service"), "a_b_c_d.service");
+        assert_eq!(
+            sanitize_unit_name("a/b c\td.service"),
+            "a%2fb%20c%09d.service"
+        );
+        assert_eq!(sanitize_unit_name(""), "%");
+        assert_eq!(sanitize_unit_name("."), "%2e");
+        assert_eq!(sanitize_unit_name(".."), "%2e%2e");
+        assert_eq!(sanitize_unit_name(r"a\x2fb"), "a%5cx2fb");
+        assert_eq!(sanitize_unit_name("a%2fb"), "a%252fb");
+        assert_eq!(sanitize_unit_name("é"), "%c3%a9");
         assert_eq!(
             sanitize_unit_name("unit:with:colons.service"),
             "unit:with:colons.service"
@@ -370,6 +456,31 @@ tmpfs /run tmpfs rw 0 0
         );
         assert_eq!(current_cgroup_from("0::/\n").as_deref(), Some("/"));
         assert_eq!(current_cgroup_from(""), None);
+    }
+
+    #[test]
+    fn pids_checked_includes_nested_cgroups_and_reports_unreadable() {
+        let root = std::env::temp_dir().join(format!(
+            "runix-cgroup-pids-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let unit = root.join("work");
+        let nested = unit.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(unit.join("cgroup.procs"), "10\n11\n").unwrap();
+        fs::write(nested.join("cgroup.procs"), "12\n").unwrap();
+        fs::write(unit.join("cgroup.events"), "populated 1\n").unwrap();
+        let manager = CgroupManager { base: root.clone() };
+        assert_eq!(manager.pids_checked("work").unwrap(), vec![10, 11, 12]);
+        assert_eq!(manager.pids("work"), vec![10, 11, 12]);
+        assert!(manager.has_processes("work").unwrap());
+        assert_eq!(manager.pids_checked("missing").unwrap(), Vec::<i32>::new());
+        assert!(!manager.has_processes("missing").unwrap());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
