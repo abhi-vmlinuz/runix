@@ -1,28 +1,32 @@
 # runix architecture and comparison guide
 
-This document defines what `runix` owns as PID 1 and service supervisor, what it deliberately leaves to external tools, how it handles processes and unit files, and how its design compares to `systemd`, `runit`, `dinit`, `s6`/`s6-rc`, and `OpenRC`.
+> [!WARNING]
+> `runix` is under active development and bare-metal testing. Expect breaking changes to CLI flags, unit handling, and defaults. Keep a fallback boot entry (such as `init=/usr/lib/systemd/systemd`) when testing on real hardware.
+
+This document defines what `runix` owns as PID 1 and service supervisor, what it leaves to external tools, how it handles processes and unit files, and how its design compares to `systemd`, `runit`, `dinit`, `s6`/`s6-rc`, and `OpenRC`.
 
 For CLI flags and wire protocol details, see [CLI.md](CLI.md) and the man pages (`man/runix.8`, `man/runixctl.1`, `man/runix.service.5`). For measured bare-metal numbers against `systemd`, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Scope and responsibilities
 
-`runix` is a single-threaded, static-musl Rust PID 1 and service supervisor (`~865 KiB` for `runix`, `~410 KiB` for `runixctl` on `x86_64-unknown-linux-musl`). Its design boundary is narrow on purpose: PID 1 stays focused on booting, reaping, supervising, and shutting down processes while reading standard systemd `.service` and `.socket` files directly.
+`runix` is a single-threaded, static-musl Rust PID 1 and service supervisor (`~949 KiB` for `runix`, `~613 KiB` for `runixctl` on `x86_64-unknown-linux-musl`). Its design boundary stays narrow on purpose: PID 1 handles booting, reaping, supervising, recovering, and shutting down processes while reading standard systemd `.service`, `.socket`, and monotonic `.timer` unit files directly.
 
 ### What `runix` owns
 
 - **Early PID 1 setup:** mount `/proc`, `/sys`, `/run`, `/sys/fs/cgroup`, `/dev/pts`, and `/dev/shm`; configure the persistent log file (`/run/runix/runix.log`); set up signal handling (`signalfd`) and the `epoll` + `timerfd` loop.
 - **Zombie reaping:** wait on adopted orphaned processes in PID 1 mode, or via `PR_SET_CHILD_SUBREAPER` when tested as an unprivileged host process.
-- **Unit loading and compatibility:** parse concrete `.service` and `.socket` files with drop-in overrides (`*.service.d/*.conf`), `%` specifier expansion, `ConditionPathExists=` (including `!` negation and leading `|` OR triggers), `RuntimeDirectory=`/`StateDirectory=`/`CacheDirectory=`/`LogsDirectory=` (+ `*Mode=`), and `UMask=`.
+- **Unit loading and compatibility:** parse concrete `.service`, `.socket`, and monotonic `.timer` files (`OnBootSec=`, `OnStartupSec=`, `OnUnitActiveSec=`, `Unit=`) with drop-in overrides (`*.service.d/*.conf`), `%` specifier expansion, `ConditionPathExists=` / `ConditionPathIsDirectory=` (including `!` negation and leading `|` OR triggers), `RuntimeDirectory=`/`StateDirectory=`/`CacheDirectory=`/`LogsDirectory=` (+ `*Mode=`), and `UMask=`.
 - **Dependency graph and state machine:** resolve `After=`, `Before=`, `Requires=`, and `Wants=` as a DAG (rejecting cycles), auto-order `Type=dbus` units `After=` the loaded system D-Bus bus unit (`dbus.service`, `dbus-broker.service`, or `dbus-daemon.service`), and drive each unit through `Stopped`, `Starting`, `Running`, `Stopping`, and `Failed`.
-- **Process lifecycle and containment:** place each service in its own cgroup v2 directory under `/sys/fs/cgroup/runix/<unit>`, run `ExecStartPre=`, `ExecStart=`, `ExecReload=`, and `ExecStop=`, enforce `TimeoutStartSec=`/`TimeoutStopSec=` and restart backoff with start limits, track readiness via `NOTIFY_SOCKET` (`READY=1`, `STATUS=`, `MAINPID=`), and clean up process trees with `cgroup.kill`.
+- **Process lifecycle and containment:** place each service in its own cgroup v2 directory under `/sys/fs/cgroup/runix/<unit>`, run `ExecStartPre=`, `ExecStart=`, `ExecReload=`, and `ExecStop=`, enforce `TimeoutStartSec=`/`TimeoutStopSec=` and restart backoff with start limits, enforce core sandboxing (`NoNewPrivileges=`, `PrivateTmp=`, `ProtectSystem=`, `ReadWritePaths=`, `CapabilityBoundingSet=`), track readiness via `NOTIFY_SOCKET` (`READY=1`, `STATUS=`, `MAINPID=`), and clean up process trees with `cgroup.kill`.
 - **Socket activation:** bind Unix stream/datagram (filesystem and `@abstract`) and TCP/UDP listeners declared in `.socket` units, disarm on activity, pass fds starting at fd 3 with `LISTEN_FDS`, `LISTEN_PID`, and `LISTEN_FDNAMES`, and re-arm when the target service stops.
-- **Logging:** capture service stdout/stderr through non-blocking pipes with a bounded per-line buffer and dropped-byte counter, retain the last 20 lines per unit for `runixctl status <unit>`, print to `/dev/console` according to `runix.log_level=`, and append `info` and above to `/run/runix/runix.log` (rotating to `<path>.1` at 4 MiB). Unit parse lines for `ignored directive` log at `info` so `tty1` stays quiet at `runix.log_level=warn`.
-- **Control plane:** serve line-based requests on `/run/runix/control.sock` (`status`, `start`, `stop`, `restart`, `reload`, `enable`, `disable`, `cat`, `override`, `poweroff`, `reboot`) plus client-side `runixctl notify` for shell wrappers. PID 1 creates the socket at `0666` in a `0755 root:root` directory and uses `SO_PEERCRED` to allow non-root read-only `status`/`blame` only; subreaper uses a private `0700` directory and `0600` socket.
-- **Shutdown:** stop services in reverse dependency order with graceful `SIGTERM` + `TimeoutStopSec=` escalation to `cgroup.kill`, unmount early filesystems, and call `reboot(2)`.
+- **Failure recovery:** ignore unrecognized bare kernel command-line words (such as `splash`, `rhgb`, or `single`) with warnings, skip missing or malformed individual enabled units so healthy services still boot (degraded boot), and enter emergency recovery mode (`/sbin/sulogin`, falling back to `/bin/sh`, reaping orphans) on unrecoverable PID 1 errors or panics. Emergency lines bypass `runix.log_level=quiet` and write to the console and `/dev/kmsg`. Automatic reboot/poweroff is opt-in via `runix.on_fatal=`.
+- **Logging:** capture service stdout/stderr through non-blocking pipes with bounded per-line buffers and dropped-byte counters, retain the last lines per unit for `runixctl status <unit>` (encoded as structured `RUNIX-STATUS/1`), print to `/dev/console` according to `runix.log_level=` (falling back to `/dev/console` directly before `/proc` is mounted), and append `info` and above to `/run/runix/runix.log` (rotating to `<path>.1` at 4 MiB).
+- **Control plane:** serve line-based requests on `/run/runix/control.sock` (`status`, `blame`, `why`, `start`, `stop`, `restart`, `reload`, `enable`, `disable`, `cat`, `override`, `poweroff`, `reboot`) plus client-side `runixctl notify`, `runixctl check`, and `runixctl graph`. PID 1 creates `/run/runix` at `0755 root:root` and binds `control.sock` at `0666`, using `SO_PEERCRED` to allow non-root read-only `status`, `blame`, and `why` from in-memory state only; subreaper uses a private `0700` directory and `0600` socket.
+- **Shutdown:** stop services in parallel reverse-dependency waves with graceful `SIGTERM` + `TimeoutStopSec=` escalation to `cgroup.kill`, unmount early filesystems, and call `reboot(2)`.
 
 ### What `runix` deliberately leaves out
 
-Keeping these outside PID 1 keeps the binary small, testable without root, and distro-agnostic:
+Keeping these outside PID 1 keeps the runtime small, testable without root, and distro-agnostic:
 
 | Concern | Handled by | Why outside PID 1 |
 |---|---|---|
@@ -34,22 +38,22 @@ Keeping these outside PID 1 keeps the binary small, testable without root, and d
 | Authorization | `polkitd` (D-Bus activated) | On-demand activation avoids duplicate-daemon races with `dbus-daemon` |
 | Binary journal | None (text log `/run/runix/runix.log`) | Plain text rotates cleanly at 4 MiB and needs no custom reader |
 | User-level session bus / units | Compositor session helper (e.g. `runix-niri-session`) | `runix` does not implement `systemd --user` |
-| `.timer` units | Deferred (`I-003`) | Not needed for core service supervision; `cron` or external schedulers work if needed |
+| Full `OnCalendar=` timers | Not implemented (`cron` or external schedulers) | Monotonic `.timer` units cover boot delays and periodic intervals without a calendar parser |
 
 ## Process handling
 
 ### Startup and ordering
 
-`runix` builds its dependency graph before entering the event loop. Ordering is purely event-driven on `epoll` rather than sleep-based polling:
+`runix` builds its dependency graph before entering the event loop. Ordering is event-driven on `epoll` rather than sleep-based polling:
 
 1. Units with no pending predecessors launch in parallel immediately (on Arch, `getty-tty1.service` is dispatched first with zero daemon `After=` dependencies so the login prompt appears right away).
 2. `Type=notify` units stay in `Starting` until `READY=1` arrives on their per-unit `NOTIFY_SOCKET` (or `TimeoutStartSec=` expires).
 3. `Type=dbus` units are automatically ordered `After=` the loaded system D-Bus bus unit when one exists (unless an explicit `Before=`/`After=` would create a cycle). Because `dbus-broker.service` on Arch runs as `Type=notify`, waiting D-Bus clients launch in parallel the moment `dbus-daemon` binds `/run/dbus/system_bus_socket`.
 4. `Type=oneshot` units remain blocking to dependents until their final `ExecStart=` line exits with code 0.
-5. `Type=forking` units validate `PIDFile=` liveness (`kill(pid, 0)`) when the parent exits, relabel the tracked PID, preserve `started_at` for uptime, and check cgroup emptiness when no `PIDFile=` is given.
-6. `NOTIFY_SOCKET` senders are authenticated with kernel credentials; `MAINPID=` and `PIDFile=` PIDs are accepted only when they are positive, alive, and belong to the unit (its cgroup, or its process tree when cgroups are unavailable). Notifications from outside the unit are ignored.
+5. `Type=forking` units validate `PIDFile=` liveness (non-blocking, bounded 64-byte reads with scheduled retries) when the parent exits, relabel the tracked PID, preserve `started_at` for uptime, and check cgroup emptiness when no `PIDFile=` is given.
+6. `NOTIFY_SOCKET` senders are authenticated with kernel credentials (`SO_PASSCRED`); `MAINPID=` and `PIDFile=` PIDs are accepted only when they are positive, alive, and belong to the unit (its cgroup, or its process tree when cgroups are unavailable). Notifications from outside the unit are ignored.
 
-### Unit discovery and package installs
+### Unit discovery, live edits, and package installs
 
 `runix` searches these directories in precedence order (`crates/runix-core/src/paths.rs`):
 
@@ -60,7 +64,7 @@ Keeping these outside PID 1 keeps the binary small, testable without root, and d
 5. `/run/systemd/system`
 6. `/usr/lib/systemd/system` (created by distro packages themselves, e.g. `pacman -S openssh`)
 
-`runix` does not create or copy files into `/usr/lib/systemd/system/`. Packages install their own `.service` and `.socket` files there. When a user runs:
+`runix` does not create or copy files into `/usr/lib/systemd/system/`. Packages install their own `.service`, `.socket`, and `.timer` files there. When a user runs:
 
 ```bash
 sudo runixctl enable --now sshd.service
@@ -69,7 +73,9 @@ sudo runixctl enable sshd.service
 sudo runixctl start sshd.service
 ```
 
-`runixctl enable` creates a symlink `/etc/runix/enabled/sshd.service -> /usr/lib/systemd/system/sshd.service` (creating `/etc/runix/enabled/` if missing), accepts instantiated `@` templates such as `getty@tty2.service` (rejecting bare `getty@.service`), and recursively enables units listed in `[Install] Also=` (with specifier expansion and cycle protection). `runixctl start` (or `--now`) loads the unit on demand, transitively loads existing `Requires=`/`Wants=` dependencies on disk, evaluates `ConditionPathExists=`, and starts the service. Package upgrades update the upstream file in place, so the symlink stays current.
+`runixctl enable` creates a symlink `/etc/runix/enabled/sshd.service -> /usr/lib/systemd/system/sshd.service` (creating `/etc/runix/enabled/` if missing), accepts instantiated `@` templates such as `getty@tty2.service` (rejecting bare `getty@.service`), and recursively enables units listed in `[Install] Also=` (with specifier expansion and cycle protection).
+
+There is no `daemon-reload` command. On explicit `runixctl start` (when stopped/failed) and `runixctl restart`, `runix` re-reads the unit and any newly added `Requires=`/`Wants=` dependencies from disk and validates the combined dependency graph before mutating supervisor state. On `restart`, it runs `ExecStop=` with the old definition, swaps only `service.unit` (preserving PID, cgroup, logs, and start limiter), and starts the new definition. Automatic `Restart=` on crash keeps the cached definition so a half-edited file never goes live unexpectedly.
 
 ### D-Bus activation race lesson (`I-097`)
 
@@ -77,29 +83,30 @@ When classic `dbus-daemon` runs without systemd integration, it launches any ser
 
 For daemons that ship working direct `Exec=` D-Bus launchers (`polkitd`, `accounts-daemon`), letting `dbus-daemon` activate them on demand (matching `runit`/Void) avoids custom units and removes the double-launch race completely.
 
-### Service teardown and failure
+### Service teardown, explainability, and failure
 
 - On `stop`, `runix` runs `ExecStop=` lines (if defined), sends `SIGTERM` to the unit's cgroup, waits up to `TimeoutStopSec=` (default 2000 ms), and falls back to `cgroup.kill`.
 - On `reload`, `runixctl reload <unit>` runs `ExecReload=` lines asynchronously with `$MAINPID` expanded.
 - When a start fails inside `ExecStartPre=`, `last_exit` preserves the hook's exit code or signal; spawn failures and start timeouts record `None` so status never shows a stale exit code from a previous run.
-- After `StartLimitBurst` restarts within `StartLimitIntervalSec`, `runix` marks the unit `Failed` and stops retrying.
-- `runixctl` honours `NO_COLOR` and strips ANSI escapes when stdout is not a TTY.
+- After `StartLimitBurst` restarts within `StartLimitIntervalSec`, `runix` marks the unit `Failed` and stops retrying; backoff is capped at 60 seconds.
+- `runixctl why [--failed] [--json] [UNIT]` reports the recorded origin/duration, exit/signal, condition skip, start-limit hit, or missing/failed `Requires=` blocker.
+- `runixctl` honours `NO_COLOR`, strips ANSI escapes when stdout is not a TTY, and exits cleanly on `BrokenPipe`.
 
 ### Hardening and stdio
 
 - Children spawn with a clean environment (`DEFAULT_SERVICE_PATH` plus unit `Environment=`/`EnvironmentFile=`), default umask `0022` (overridable by `UMask=`), and `User=`/`Group=` including supplementary groups via `setgroups`.
 - Interactive gettys use `StandardInput=tty`, `StandardOutput=tty`, `StandardError=tty`, and `TTYPath=/dev/tty1` so `agetty --noreset - linux` receives a real controlling terminal in a fresh session.
 - `StandardOutput=null` and `StandardError=null` discard noisy daemon streams.
-- Security sandboxing directives (`SystemCallFilter=`, `ProtectSystem=`, `CapabilityBoundingSet=`, `PrivateTmp=`, etc.) are currently parsed and logged as `info` rather than enforced (`I-009`).
+- Core sandboxing (`NoNewPrivileges=`, `PrivateTmp=`, `ProtectSystem=`, `ReadWritePaths=`, `CapabilityBoundingSet=`) is enforced in child setup via raw `libc` syscalls and private mount namespaces. Remaining directives (`SystemCallFilter=`, `PrivateDevices=`, `ProtectHome=`, `RestrictAddressFamilies=`, etc.) are logged at `info` as compatibility warnings.
 
 ## Comparison with other init systems
 
-Each init system optimizes for a different set of constraints. The table compares actual architectural choices rather than scoring features.
+Each init system optimizes for a different set of constraints. The table compares architectural choices rather than scoring features.
 
 | Aspect | `runix` | `systemd` | `runit` | `dinit` | `s6` / `s6-rc` | `OpenRC` |
 |---|---|---|---|---|---|---|
 | Primary language / link | Rust, static musl | C, glibc (musl unsupported upstream) | C, static-friendly (glibc or musl) | C++, glibc or musl | C, static-friendly (`skalibs`, musl common) | C, glibc or musl |
-| Native unit format | Systemd `.service` / `.socket` | Systemd `.service`, `.socket`, `.timer`, targets, etc. | `run` shell scripts in service dirs | Custom declarative service files | `execline` / shell scripts + compiled DB (`s6-rc`) | OpenRC shell scripts (`init.d`) |
+| Native unit format | Systemd `.service`, `.socket`, monotonic `.timer` | Systemd `.service`, `.socket`, `.timer`, targets, etc. | `run` shell scripts in service dirs | Custom declarative service files | `execline` / shell scripts + compiled DB (`s6-rc`) | OpenRC shell scripts (`init.d`) |
 | Distro package unit reuse | Reads upstream `.service` / `.socket` directly | Native | Needs distro-specific `-runit` packages | Needs distro-specific `-dinit` packages | Needs distro-specific `-s6` packages | Needs distro-specific `-openrc` packages |
 | Dependency ordering | Event-driven DAG (`After`/`Before`/`Requires`/`Wants`) | Event-driven DAG + targets | Minimal (no built-in DAG; `sv check` in `run` scripts) | Declarative DAG (`depends-on`, `waits-for`) | Declarative DAG compiled by `s6-rc` | Declarative DAG (`need`, `use`, `before`, `after`) |
 | Process tracking | Cgroup v2 (`cgroup.kill`) + `PIDFile=` / `MAINPID=` | Cgroup v2 | Direct child PID (daemons must stay foreground) | Direct child PID (optional `pid-file` / notifications) | Direct child PID via `s6-supervise` | PID files or optional cgroup support |
@@ -109,14 +116,14 @@ Each init system optimizes for a different set of constraints. The table compare
 | D-Bus requirement | None in PID 1 | Integrated (`systemd-logind`, `org.freedesktop.systemd1`) | None | None | None | None |
 | Event loop / concurrency | Single-threaded `epoll` + `signalfd` + `timerfd` | Event loop (`sd-event`) | Poll/sleep loop per `runsv` | Single-threaded event loop (`epoll`/`kqueue`) | `iopoll` per `s6-supervise` | One-shot commands + optional `supervise-daemon` |
 | Unprivileged test mode | Built-in `PR_SET_CHILD_SUBREAPER` mode | Container/VM only (`systemd-nspawn`/QEMU) | `runsvdir` runs as any user | Runs as user instance | `s6-svscan` runs as any user | Primarily root/container |
-| Hardening / sandboxing | Not yet enforced (`I-009`) | Extensive (seccomp, namespaces, caps, LSM) | Manual via `chpst` | Basic (uid/gid, rlimits, chroot) | External (`s6-applyuidgid`, wrappers) | Basic (`start-stop-daemon` options) |
-| Maturity / scope | Personal project (Arch + Void tested) | Industry default across major distros | Production on Void, Artix, Devuan | Production on Chimera Linux, Artix | Production on Artix, containers | Production on Gentoo, Alpine, Artix |
+| Hardening / sandboxing | Core subset enforced (`NoNewPrivileges`, `PrivateTmp`, `ProtectSystem`, `ReadWritePaths`, `CapabilityBoundingSet`) | Extensive (seccomp, namespaces, caps, LSM) | Manual via `chpst` | Basic (uid/gid, rlimits, chroot) | External (`s6-applyuidgid`, wrappers) | Basic (`start-stop-daemon` options) |
+| Maturity / scope | Active development / testing (Arch + Void) | Industry default across major distros | Production on Void, Artix, Devuan | Production on Chimera Linux, Artix | Production on Artix, containers | Production on Gentoo, Alpine, Artix |
 
 ### Trade-offs in plain terms
 
-- **Compared to `systemd`:** `runix` gives up sandboxing enforcement, `.timer` units, `systemd --user`, binary journals, and full unit-type coverage in exchange for a static musl PID 1 under 900 KiB with no D-Bus or `libsystemd` dependency.
-- **Compared to `runit` / `s6` / `dinit` / `OpenRC`:** `runix` keeps the same small, non-systemd footprint and delegates networking, seats, and D-Bus to standalone daemons, but trades away custom shell-script service directories so unmodified distro `.service` and `.socket` units can be enabled directly without maintaining separate `-runix` package repositories.
-- **Known cost of that trade-off:** `runix` must accurately implement the subset of systemd unit semantics that real packages rely on (such as `Type=dbus` ordering, `ConditionPathExists=|!`, `StateDirectory=`, and `NOTIFY_SOCKET`), and classic `dbus-daemon` does not coordinate activation with PID 1 the way `systemd` does.
+- **Compared to `systemd`:** `runix` leaves out `OnCalendar=` timers, `systemd --user`, binary journals, full seccomp/LSM sandboxing, and many unit types in exchange for a static musl PID 1 under 1 MiB with zero D-Bus or `libsystemd` dependency.
+- **Compared to `runit` / `s6` / `dinit` / `OpenRC`:** `runix` keeps a small, non-systemd footprint and delegates networking, seats, and D-Bus to standalone daemons, while reading unmodified distro `.service`, `.socket`, and monotonic `.timer` units directly instead of maintaining separate service repositories.
+- **Known cost of that trade-off:** `runix` must faithfully match the subset of systemd unit semantics that real packages rely on (such as `Type=dbus` ordering, `ConditionPathExists=|!`, `StateDirectory=`, and `NOTIFY_SOCKET`), and classic `dbus-daemon` does not coordinate activation with PID 1 the way `systemd` does.
 
 ## Current Arch unit layout
 
@@ -124,7 +131,7 @@ On Arch Linux, `runix` runs upstream package units directly wherever possible:
 
 - **Running directly from `/usr/lib/systemd/system/`:** `power-profiles-daemon.service`, `sshd.service`, `sshdgenkeys.service`, `keyd.service`, `containerd.service`, `docker.service`, `docker.socket`, and `bluetooth.service`.
 - **D-Bus activated on demand (no unit enabled in `runix`):** `polkitd`, `accounts-daemon`, `upowerd`, `nm-dispatcher`.
-- **Minimal distro glue in `scripts/arch/`:** `dbus-broker.service` (classic `dbus-daemon`), `elogind.service`, `udev.service`, `udev-trigger.service`, `modules-load.service` (`runix-modules-load.sh`), `sysctl.service`, `user-runtime-dir.service`, `getty-tty1.service`, `NetworkManager.service` (upstream unit also lists `Also=NetworkManager-wait-online.service`, which waits for `nm-online`; `Also=NetworkManager-dispatcher.service` is automatically skipped by `runixctl enable` because it has a direct D-Bus launcher), `wpa_supplicant.service`, and fallback `network.service` (when NetworkManager is not used).
+- **Minimal distro glue in `scripts/arch/`:** `dbus-broker.service` (classic `dbus-daemon`), `elogind.service`, `udev.service`, `udev-trigger.service`, `modules-load.service` (`runix-modules-load.sh`), `sysctl.service`, `user-runtime-dir.service`, `getty-tty1.service`, `NetworkManager.service`, `wpa_supplicant.service`, and fallback `network.service` (when NetworkManager is not used).
 
 ## Arch packaging (`runix` + `runix-init`)
 
@@ -137,9 +144,9 @@ On Arch Linux, `runix` runs upstream package units directly wherever possible:
 
 The full tracker lives in [../.continuity/ISSUES.md](../.continuity/ISSUES.md). Key open items:
 
-- `I-003`: `.timer` units are not implemented (deferred).
-- `I-009`: systemd sandboxing/hardening directives are logged at `info` but not enforced.
+- Full `OnCalendar=` syntax for `.timer` units is not yet implemented (monotonic directives work).
+- Remaining systemd hardening directives (`SystemCallFilter=`, `PrivateDevices=`, `ProtectHome=`, `RestrictAddressFamilies=`, etc.) are logged as warnings rather than enforced.
 - `I-037`: `<target>.wants/` auto-discovery is intentionally not enabled so `/etc/runix/enabled/` stays the single explicit source of truth (matching `runit`'s `/var/service/` model).
 - `I-002`: drop-in parse errors report line numbers from the concatenated text rather than the originating file.
-- `I-096`: `runixctl`'s `render_status_unit` parses formatted lines positionally rather than structured protocol output.
-- Void Linux validation against the latest `main` build (`target/rootfs.qcow2` rebuild and `getty` setup for `I-004`) is next after bare-metal Arch confirmation.
+- `I-060`: GRUB VM boot test is still open.
+- Void Linux validation against the latest `main` build (`target/rootfs.qcow2` rebuild and `getty` setup for `I-004`).

@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `feat/runixctl-check-root` from `main` at `2212610` (`v0.1.4-beta` released and verified). Added optional `--root <PATH>` to `runixctl check` (resolving default unit/enabled dirs and absolute `ExecStart=` paths under `<PATH>`), updated `man/runixctl.1` and `docs/CLI.md`, and verified with `./scripts/ci.sh` (`runixctl` 19/19). Next: open/merge PR #32 and bare-metal `p6` testing.
+On branch `fix/completions-why-sigpipe` from `main` at `3fadb84` (PR #32 merged). Bare-metal Arch `p6` verified `v0.1.4-beta` (`splash` ignored cleanly, `blame.log` ok, `why.log` ok, clean 1910ms shutdown). Updated all 4 shell completions (`bash`, `zsh`, `fish`, `nushell`) for `why`/`check`/`graph`/`reload`/`notify`, sharpened `runixctl why` explanations (origin, oneshot completion, activation duration), and fixed `I-123` (`BrokenPipe` panic when piped to `head`). Next: `./scripts/ci.sh` and open/merge PR #33.
 
 ## Current task
 - Goal: merge PR #29 (`runixctl check` and `runixctl graph`), then build `runixctl why` and `runixctl diff`/`plan`.
