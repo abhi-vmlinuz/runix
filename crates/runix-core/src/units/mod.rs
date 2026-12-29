@@ -288,6 +288,24 @@ pub struct EnvironmentFile {
     pub optional: bool,
 }
 
+/// Supported `ProtectSystem=` modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProtectSystem {
+    #[default]
+    Off,
+    Yes,
+    Full,
+    Strict,
+}
+
+/// One entry in `ReadWritePaths=`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadWritePath {
+    pub path: String,
+    /// True when prefixed with `-` (missing path is ignored).
+    pub optional: bool,
+}
+
 /// `[Service]` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceSection {
@@ -330,6 +348,16 @@ pub struct ServiceSection {
     pub standard_error: StandardOutput,
     /// `TTYPath=` used for tty standard streams (default `/dev/console`).
     pub tty_path: Option<String>,
+    /// `NoNewPrivileges=` (`prctl(PR_SET_NO_NEW_PRIVS, 1)`).
+    pub no_new_privileges: bool,
+    /// `PrivateTmp=` (private tmpfs on `/tmp` and `/var/tmp`).
+    pub private_tmp: bool,
+    /// `ProtectSystem=` read-only filesystem protection.
+    pub protect_system: ProtectSystem,
+    /// `ReadWritePaths=` writable exceptions when `ProtectSystem=` is active.
+    pub read_write_paths: Vec<ReadWritePath>,
+    /// `CapabilityBoundingSet=` allowed capability bitmask (`None` = unrestricted).
+    pub capability_bounding_set: Option<u64>,
 }
 
 impl Default for ServiceSection {
@@ -364,6 +392,11 @@ impl Default for ServiceSection {
             standard_output: StandardOutput::Capture,
             standard_error: StandardOutput::Capture,
             tty_path: None,
+            no_new_privileges: false,
+            private_tmp: false,
+            protect_system: ProtectSystem::Off,
+            read_write_paths: Vec::new(),
+            capability_bounding_set: None,
         }
     }
 }
@@ -691,6 +724,11 @@ struct RawUnit {
     standard_output: StandardOutput,
     standard_error: StandardOutput,
     tty_path: Option<String>,
+    no_new_privileges: bool,
+    private_tmp: bool,
+    protect_system: ProtectSystem,
+    raw_read_write_paths: Vec<String>,
+    capability_bounding_set: Option<u64>,
     raw_environment: Vec<(usize, Option<String>)>,
     raw_environment_files: Vec<(usize, String)>,
     saw_socket_section: bool,
@@ -742,6 +780,11 @@ impl RawUnit {
             standard_output: StandardOutput::Capture,
             standard_error: StandardOutput::Capture,
             tty_path: None,
+            no_new_privileges: false,
+            private_tmp: false,
+            protect_system: ProtectSystem::Off,
+            raw_read_write_paths: Vec::new(),
+            capability_bounding_set: None,
             raw_environment: Vec::new(),
             raw_environment_files: Vec::new(),
             saw_socket_section: false,
@@ -964,6 +1007,69 @@ impl RawUnit {
                     .push(format!("unsupported StandardError={value} ignored")),
             },
             "TTYPath" => self.tty_path = non_empty(value),
+            "NoNewPrivileges" => {
+                if let Some(b) = parse_bool(value) {
+                    self.no_new_privileges = b;
+                } else {
+                    self.warnings
+                        .push(format!("invalid NoNewPrivileges={value} ignored"));
+                }
+            }
+            "PrivateTmp" => {
+                if let Some(b) = parse_bool(value) {
+                    self.private_tmp = b;
+                } else {
+                    self.warnings
+                        .push(format!("invalid PrivateTmp={value} ignored"));
+                }
+            }
+            "ProtectSystem" => match value.to_ascii_lowercase().as_str() {
+                "" | "no" | "false" | "off" | "0" => self.protect_system = ProtectSystem::Off,
+                "yes" | "true" | "on" | "1" => self.protect_system = ProtectSystem::Yes,
+                "full" => self.protect_system = ProtectSystem::Full,
+                "strict" => self.protect_system = ProtectSystem::Strict,
+                other => self
+                    .warnings
+                    .push(format!("unsupported ProtectSystem={other} ignored")),
+            },
+            "ReadWritePaths" => {
+                if value.is_empty() {
+                    self.raw_read_write_paths.clear();
+                } else {
+                    for item in value.split_whitespace() {
+                        self.raw_read_write_paths.push(item.to_string());
+                    }
+                }
+            }
+            "CapabilityBoundingSet" => {
+                if value.is_empty() {
+                    self.capability_bounding_set = None;
+                } else {
+                    let (invert, rest) = match value.strip_prefix('~') {
+                        Some(rest) => (true, rest),
+                        None => (false, value),
+                    };
+                    let mut mask = match self.capability_bounding_set {
+                        Some(existing) => existing,
+                        None if invert => u64::MAX,
+                        None => 0,
+                    };
+                    for token in rest.split_whitespace() {
+                        if let Some(bit) = capability_bit(token) {
+                            if invert {
+                                mask &= !(1u64 << bit);
+                            } else {
+                                mask |= 1u64 << bit;
+                            }
+                        } else {
+                            self.warnings.push(format!(
+                                "unknown capability '{token}' in CapabilityBoundingSet ignored"
+                            ));
+                        }
+                    }
+                    self.capability_bounding_set = Some(mask);
+                }
+            }
             "Environment" => {
                 if value.is_empty() {
                     self.raw_environment.push((line, None));
@@ -1277,6 +1383,30 @@ impl RawUnit {
                 standard_output: self.standard_output,
                 standard_error: self.standard_error,
                 tty_path: self.tty_path.map(|v| specs.expand(&v)),
+                no_new_privileges: self.no_new_privileges,
+                private_tmp: self.private_tmp,
+                protect_system: self.protect_system,
+                read_write_paths: self
+                    .raw_read_write_paths
+                    .into_iter()
+                    .filter_map(|raw| {
+                        let expanded = specs.expand(&raw);
+                        let trimmed = expanded.trim();
+                        let (optional, path) = match trimmed.strip_prefix('-') {
+                            Some(rest) => (true, rest),
+                            None => (false, trimmed),
+                        };
+                        if path.is_empty() {
+                            None
+                        } else {
+                            Some(ReadWritePath {
+                                path: path.to_string(),
+                                optional,
+                            })
+                        }
+                    })
+                    .collect(),
+                capability_bounding_set: self.capability_bounding_set,
             },
             socket,
             timer,
@@ -1340,6 +1470,62 @@ fn parse_optional_timer_span(value: &str, line: usize) -> Result<Option<Duration
             line,
             value: value.to_string(),
         })
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "" | "no" | "false" | "off" | "0" => Some(false),
+        "yes" | "true" | "on" | "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// Map Linux capability names (`CAP_CHOWN`..`CAP_CHECKPOINT_RESTORE`) to bit positions.
+fn capability_bit(name: &str) -> Option<u32> {
+    match name {
+        "CAP_CHOWN" => Some(0),
+        "CAP_DAC_OVERRIDE" => Some(1),
+        "CAP_DAC_READ_SEARCH" => Some(2),
+        "CAP_FOWNER" => Some(3),
+        "CAP_FSETID" => Some(4),
+        "CAP_KILL" => Some(5),
+        "CAP_SETGID" => Some(6),
+        "CAP_SETUID" => Some(7),
+        "CAP_SETPCAP" => Some(8),
+        "CAP_LINUX_IMMUTABLE" => Some(9),
+        "CAP_NET_BIND_SERVICE" => Some(10),
+        "CAP_NET_BROADCAST" => Some(11),
+        "CAP_NET_ADMIN" => Some(12),
+        "CAP_NET_RAW" => Some(13),
+        "CAP_IPC_LOCK" => Some(14),
+        "CAP_IPC_OWNER" => Some(15),
+        "CAP_SYS_MODULE" => Some(16),
+        "CAP_SYS_RAWIO" => Some(17),
+        "CAP_SYS_CHROOT" => Some(18),
+        "CAP_SYS_PTRACE" => Some(19),
+        "CAP_SYS_PACCT" => Some(20),
+        "CAP_SYS_ADMIN" => Some(21),
+        "CAP_SYS_BOOT" => Some(22),
+        "CAP_SYS_NICE" => Some(23),
+        "CAP_SYS_RESOURCE" => Some(24),
+        "CAP_SYS_TIME" => Some(25),
+        "CAP_SYS_TTY_CONFIG" => Some(26),
+        "CAP_MKNOD" => Some(27),
+        "CAP_LEASE" => Some(28),
+        "CAP_AUDIT_WRITE" => Some(29),
+        "CAP_AUDIT_CONTROL" => Some(30),
+        "CAP_SETFCAP" => Some(31),
+        "CAP_MAC_OVERRIDE" => Some(32),
+        "CAP_MAC_ADMIN" => Some(33),
+        "CAP_SYSLOG" => Some(34),
+        "CAP_WAKE_ALARM" => Some(35),
+        "CAP_BLOCK_SUSPEND" => Some(36),
+        "CAP_AUDIT_READ" => Some(37),
+        "CAP_PERFMON" => Some(38),
+        "CAP_BPF" => Some(39),
+        "CAP_CHECKPOINT_RESTORE" => Some(40),
+        _ => None,
+    }
 }
 
 fn non_empty(value: &str) -> Option<String> {
@@ -1612,13 +1798,10 @@ Whatever=yes
         assert!(
             unit.warnings
                 .iter()
-                .any(|w| w.contains("[Service] ProtectSystem"))
-        );
-        assert!(
-            unit.warnings
-                .iter()
                 .any(|w| w.contains("[Service] KillMode"))
         );
+        assert_eq!(unit.service.protect_system, ProtectSystem::Strict);
+        assert!(unit.service.capability_bounding_set.is_some());
         assert!(unit.warnings.iter().any(|w| w.contains("[Install] Alias")));
         assert!(
             !unit.warnings.iter().any(|w| w.contains("Whatever")),
@@ -2140,5 +2323,41 @@ Accept=yes
             parse_unit("bad-span.timer", "[Timer]\nOnStartupSec=nope\n"),
             Err(ParseError::InvalidTimeSpan { .. })
         ));
+    }
+
+    #[test]
+    fn sandbox_directives_parse_invert_and_reset() {
+        let unit = parse_unit(
+            "hardened.service",
+            "[Service]\nExecStart=/bin/true\nNoNewPrivileges=yes\nPrivateTmp=true\nProtectSystem=strict\nReadWritePaths=/var/lib/app -/var/log/app\nCapabilityBoundingSet=~CAP_SYS_ADMIN CAP_NET_RAW\nCapabilityBoundingSet=~CAP_MKNOD\n",
+        )
+        .unwrap();
+        assert!(unit.service.no_new_privileges);
+        assert!(unit.service.private_tmp);
+        assert_eq!(unit.service.protect_system, ProtectSystem::Strict);
+        assert_eq!(unit.service.read_write_paths.len(), 2);
+        assert_eq!(unit.service.read_write_paths[0].path, "/var/lib/app");
+        assert!(!unit.service.read_write_paths[0].optional);
+        assert_eq!(unit.service.read_write_paths[1].path, "/var/log/app");
+        assert!(unit.service.read_write_paths[1].optional);
+        let mask = unit.service.capability_bounding_set.unwrap();
+        assert_eq!(mask & (1u64 << capability_bit("CAP_SYS_ADMIN").unwrap()), 0);
+        assert_eq!(mask & (1u64 << capability_bit("CAP_NET_RAW").unwrap()), 0);
+        assert_eq!(mask & (1u64 << capability_bit("CAP_MKNOD").unwrap()), 0);
+        assert_ne!(
+            mask & (1u64 << capability_bit("CAP_NET_BIND_SERVICE").unwrap()),
+            0
+        );
+        assert!(unit.warnings.is_empty(), "{:?}", unit.warnings);
+
+        let reset = parse_unit(
+            "reset.service",
+            "[Service]\nExecStart=/bin/true\nNoNewPrivileges=yes\nNoNewPrivileges=no\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=\nReadWritePaths=/tmp/x\nReadWritePaths=\n",
+        )
+        .unwrap();
+        assert!(!reset.service.no_new_privileges);
+        assert_eq!(reset.service.capability_bounding_set, None);
+        assert!(reset.service.read_write_paths.is_empty());
+        assert!(reset.warnings.is_empty(), "{:?}", reset.warnings);
     }
 }

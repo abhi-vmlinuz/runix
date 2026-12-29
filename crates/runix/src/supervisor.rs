@@ -247,6 +247,7 @@ pub struct Supervisor {
     loader: UnitLoader,
     enabled_dir: PathBuf,
     dir_roots: DirRoots,
+    mode: RunMode,
     dbus_service_dirs: Vec<PathBuf>,
     shutting_down: bool,
 }
@@ -313,6 +314,7 @@ impl Supervisor {
             loader,
             enabled_dir,
             dir_roots: DirRoots::for_mode(mode),
+            mode,
             dbus_service_dirs: vec![PathBuf::from("/usr/share/dbus-1/system-services")],
             shutting_down: false,
         })
@@ -1490,6 +1492,7 @@ impl Supervisor {
                     procs_path.as_deref(),
                     &env,
                     &identity,
+                    None,
                     rt,
                 ) {
                     Ok(pid) => {
@@ -1750,6 +1753,15 @@ impl Supervisor {
                         )
                     };
                     let label = format!("{name} (ExecStartPre)");
+                    let sandbox = match sandbox_for_unit(&unit, &self.dir_roots, self.mode) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            log::error(format_args!("{name}: invalid sandbox config: {err}"));
+                            let _ = rt.notify.unregister(&rt.epoll, &name);
+                            self.fail_start(&name, rt, now, None);
+                            return;
+                        }
+                    };
                     match spawn_captured(
                         &name,
                         &label,
@@ -1758,6 +1770,7 @@ impl Supervisor {
                         procs.as_deref(),
                         &env,
                         &identity,
+                        sandbox.as_ref(),
                         rt,
                     ) {
                         Ok(pid) => {
@@ -1812,6 +1825,7 @@ impl Supervisor {
                         procs.as_deref(),
                         &env,
                         &identity,
+                        None,
                         rt,
                     ) {
                         Ok(pid) => {
@@ -1870,6 +1884,7 @@ impl Supervisor {
                         procs_path.as_deref(),
                         &env,
                         &identity,
+                        None,
                         rt,
                     ) {
                         Ok(pid) => {
@@ -1968,6 +1983,17 @@ impl Supervisor {
                                 .map(|d| d.join("cgroup.procs"));
                             let env = self.services.get(&name).unwrap().env.clone();
                             let identity = self.services.get(&name).unwrap().identity.clone();
+                            let sandbox = match sandbox_for_unit(&unit, &self.dir_roots, self.mode)
+                            {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    log::error(format_args!(
+                                        "{name}: invalid sandbox config: {err}"
+                                    ));
+                                    self.fail_start(&name, rt, now, None);
+                                    return;
+                                }
+                            };
                             match spawn_captured(
                                 &name,
                                 &name,
@@ -1976,6 +2002,7 @@ impl Supervisor {
                                 procs_path.as_deref(),
                                 &env,
                                 &identity,
+                                sandbox.as_ref(),
                                 rt,
                             ) {
                                 Ok(pid) => {
@@ -2361,6 +2388,15 @@ impl Supervisor {
             let env = service.env.clone();
             let identity = service.identity.clone();
             let label = format!("{name} (ExecStartPre)");
+            let sandbox = match sandbox_for_unit(&unit, &dir_roots, self.mode) {
+                Ok(s) => s,
+                Err(err) => {
+                    log::error(format_args!("{name}: invalid sandbox config: {err}"));
+                    let _ = rt.notify.unregister(&rt.epoll, name);
+                    fail_start(service, &cgroups, name, now, None);
+                    return;
+                }
+            };
             match spawn_captured(
                 name,
                 &label,
@@ -2369,6 +2405,7 @@ impl Supervisor {
                 procs_path.as_deref(),
                 &env,
                 &identity,
+                sandbox.as_ref(),
                 rt,
             ) {
                 Ok(pid) => {
@@ -2415,6 +2452,15 @@ impl Supervisor {
             Some(listen_fd_names.as_str())
         };
 
+        let sandbox = match sandbox_for_unit(&unit, &self.dir_roots, self.mode) {
+            Ok(s) => s,
+            Err(err) => {
+                log::error(format_args!("{name}: invalid sandbox config: {err}"));
+                let _ = rt.notify.unregister(&rt.epoll, name);
+                self.fail_start(name, rt, now, None);
+                return;
+            }
+        };
         match spawn_captured_with_fds(
             name,
             name,
@@ -2425,6 +2471,7 @@ impl Supervisor {
             &identity,
             &listen_fds,
             fd_names_opt,
+            sandbox.as_ref(),
             rt,
         ) {
             Ok(pid) => {
@@ -2605,6 +2652,7 @@ impl Supervisor {
                 procs_path.as_deref(),
                 &env,
                 &identity,
+                None,
                 rt,
             ) {
                 Ok(pid) => {
@@ -3193,6 +3241,27 @@ impl Supervisor {
     }
 }
 
+/// Build a sandboxing plan for `unit`, automatically whitelisting its
+/// managed `RuntimeDirectory=`/`StateDirectory=`/`CacheDirectory=`/`LogsDirectory=`.
+fn sandbox_for_unit(
+    unit: &Unit,
+    roots: &DirRoots,
+    mode: RunMode,
+) -> io::Result<Option<crate::children::SandboxSpec>> {
+    let mut extra_rw_dirs = Vec::new();
+    for (root, names) in [
+        (&roots.runtime, &unit.service.runtime_directory),
+        (&roots.state, &unit.service.state_directory),
+        (&roots.cache, &unit.service.cache_directory),
+        (&roots.logs, &unit.service.logs_directory),
+    ] {
+        for name in names {
+            extra_rw_dirs.push(root.join(name));
+        }
+    }
+    crate::children::SandboxSpec::from_service(&unit.service, &extra_rw_dirs, mode)
+}
+
 /// Spawn a child with captured stdout/stderr and register its log pipes.
 #[allow(clippy::too_many_arguments)]
 fn spawn_captured(
@@ -3203,19 +3272,11 @@ fn spawn_captured(
     procs_path: Option<&Path>,
     env: &BTreeMap<String, String>,
     identity: &Identity,
+    sandbox: Option<&crate::children::SandboxSpec>,
     rt: &mut Runtime,
 ) -> io::Result<u32> {
     spawn_captured_with_fds(
-        name,
-        label,
-        cmd,
-        unit,
-        procs_path,
-        env,
-        identity,
-        &[],
-        None,
-        rt,
+        name, label, cmd, unit, procs_path, env, identity, &[], None, sandbox, rt,
     )
 }
 
@@ -3231,6 +3292,7 @@ fn spawn_captured_with_fds(
     identity: &Identity,
     listen_fds: &[RawFd],
     listen_fd_names: Option<&str>,
+    sandbox: Option<&crate::children::SandboxSpec>,
     rt: &mut Runtime,
 ) -> io::Result<u32> {
     let req = SpawnRequest {
@@ -3247,6 +3309,7 @@ fn spawn_captured_with_fds(
         umask: unit.service.umask,
         listen_fds,
         listen_fd_names,
+        sandbox,
     };
     let spawned = rt.children.spawn(&req)?;
     if let Some(stdout) = spawned.stdout

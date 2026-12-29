@@ -112,14 +112,19 @@ fn chronyd_unit_parses_with_many_unsupported_directives() {
         Some("")
     );
     assert_eq!(unit.install.wanted_by, vec!["multi-user.target"]);
+    assert_eq!(
+        unit.service.protect_system,
+        runix_core::units::ProtectSystem::Strict
+    );
+    assert!(unit.service.private_tmp);
+    assert!(!unit.service.no_new_privileges); // overridden by NoNewPrivileges=no on line 44
+    assert!(unit.service.capability_bounding_set.is_some());
+    assert!(unit.service.read_write_paths.len() >= 4);
     for expected in [
         "Conflicts",
         "ConditionCapability",
-        "ProtectSystem",
         "SystemCallFilter",
         "DevicePolicy",
-        "NoNewPrivileges",
-        "ReadWritePaths",
         "RestrictAddressFamilies",
     ] {
         assert!(
@@ -128,8 +133,8 @@ fn chronyd_unit_parses_with_many_unsupported_directives() {
             unit.warnings
         );
     }
-    // Every hardening directive must be a warning, never an error.
-    assert!(unit.warnings.len() >= 20);
+    // Every remaining hardening directive must be a warning, never an error.
+    assert!(unit.warnings.len() >= 15);
 }
 
 #[test]
@@ -203,10 +208,11 @@ fn nginx_unit_parses() {
             "nss-lookup.target"
         ]
     );
-    // TimeoutStopSec is a supported directive now; the rest are still ignored.
+    // TimeoutStopSec and PrivateTmp are supported directives now; the rest are still ignored.
     assert_eq!(unit.service.timeout_stop, Some(Duration::from_secs(5)));
     assert_eq!(unit.service.timeout_start, None);
-    for expected in ["KillSignal", "KillMode", "PrivateTmp"] {
+    assert!(unit.service.private_tmp);
+    for expected in ["KillSignal", "KillMode"] {
         assert!(unit.warnings.iter().any(|w| w.contains(expected)));
     }
 }
@@ -232,14 +238,17 @@ fn dbus_broker_unit_parses_and_maps_notify_reload() {
             "--audit"
         ]
     );
+    assert_eq!(
+        unit.service.protect_system,
+        runix_core::units::ProtectSystem::Full
+    );
+    assert!(unit.service.private_tmp);
     for expected in [
         "DefaultDependencies",
         "Conflicts",
         "Sockets",
         "OOMScoreAdjust",
         "LimitNOFILE",
-        "ProtectSystem",
-        "PrivateTmp",
         "PrivateDevices",
         "[Install] Alias",
     ] {

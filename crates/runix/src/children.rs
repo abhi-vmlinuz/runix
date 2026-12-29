@@ -5,8 +5,8 @@
 //! Spawning applies the blocked-signal-mask reset and optional cgroup
 //! placement in the child between `fork` and `exec`.
 
-use runix_core::ChildExit;
-use runix_core::units::{StandardInput, StandardOutput};
+use runix_core::units::{ProtectSystem, ServiceSection, StandardInput, StandardOutput};
+use runix_core::{ChildExit, RunMode};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::io;
@@ -55,6 +55,265 @@ pub struct SpawnRequest<'a> {
     pub listen_fds: &'a [RawFd],
     /// Colon-separated value for `LISTEN_FDNAMES` (when `listen_fds` is non-empty).
     pub listen_fd_names: Option<&'a str>,
+    /// Optional sandboxing directives applied between fork and exec (`I-009`).
+    pub sandbox: Option<&'a SandboxSpec>,
+}
+
+/// Pre-validated, allocation-free sandboxing plan prepared in the parent
+/// before `fork` (I-009, D-069).
+#[derive(Debug, Clone)]
+pub struct SandboxSpec {
+    /// Fail closed on `EPERM`/`EACCES` when `true` (PID 1 mode).
+    pub strict_pid1: bool,
+    pub no_new_privileges: bool,
+    pub private_tmp: bool,
+    pub protect_system: ProtectSystem,
+    /// `(path, optional)` entries bind-mounted writable after `ProtectSystem=`.
+    pub read_write_paths: Vec<(CString, bool)>,
+    /// Capability numbers to drop via `PR_CAPBSET_DROP` before `setuid`.
+    pub drop_caps: Vec<u32>,
+}
+
+impl SandboxSpec {
+    /// Build a `SandboxSpec` from `service` if any sandboxing directive is set.
+    /// Returns `None` when the unit requests no sandboxing.
+    pub fn from_service(
+        service: &ServiceSection,
+        extra_rw_dirs: &[std::path::PathBuf],
+        mode: RunMode,
+    ) -> io::Result<Option<Self>> {
+        let active = service.no_new_privileges
+            || service.private_tmp
+            || service.protect_system != ProtectSystem::Off
+            || service.capability_bounding_set.is_some();
+        if !active {
+            return Ok(None);
+        }
+        let mut read_write_paths =
+            Vec::with_capacity(service.read_write_paths.len() + extra_rw_dirs.len());
+        for entry in &service.read_write_paths {
+            let c = CString::new(entry.path.as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ReadWritePaths entry contains a NUL byte",
+                )
+            })?;
+            read_write_paths.push((c, entry.optional));
+        }
+        for dir in extra_rw_dirs {
+            let c = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unit directory path contains a NUL byte",
+                )
+            })?;
+            read_write_paths.push((c, true));
+        }
+        let drop_caps = match service.capability_bounding_set {
+            Some(allowed) => {
+                let last_cap = read_cap_last_cap().min(63);
+                (0..=last_cap)
+                    .filter(|bit| (allowed & (1u64 << bit)) == 0)
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        Ok(Some(Self {
+            strict_pid1: mode == RunMode::Pid1,
+            no_new_privileges: service.no_new_privileges,
+            private_tmp: service.private_tmp,
+            protect_system: service.protect_system,
+            read_write_paths,
+            drop_caps,
+        }))
+    }
+}
+
+fn read_cap_last_cap() -> u32 {
+    std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(40)
+}
+
+/// Apply sandboxing in the freshly forked child (async-signal-safe, no allocations).
+///
+/// # Safety
+/// Must only be called in `pre_exec` before `exec`.
+unsafe fn apply_sandbox_in_child(spec: &SandboxSpec) -> io::Result<()> {
+    let tolerate_eperm = !spec.strict_pid1 && unsafe { libc::geteuid() } != 0;
+    let needs_mount_ns = spec.private_tmp || spec.protect_system != ProtectSystem::Off;
+    if needs_mount_ns {
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWNS) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            let code = err.raw_os_error();
+            if tolerate_eperm && matches!(code, Some(libc::EPERM) | Some(libc::EACCES)) {
+                // Skip mount-namespace steps only for unprivileged subreaper callers.
+            } else {
+                return Err(err);
+            }
+        } else {
+            // Isolate mount propagation before any bind or remount so host
+            // mounts are never mutated.
+            let root = c"/";
+            if unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    root.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_REC | libc::MS_PRIVATE,
+                    std::ptr::null(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            match spec.protect_system {
+                ProtectSystem::Off => {}
+                ProtectSystem::Yes => {
+                    bind_remount_ro(c"/usr")?;
+                    bind_remount_ro(c"/boot")?;
+                    bind_remount_ro(c"/efi")?;
+                }
+                ProtectSystem::Full => {
+                    bind_remount_ro(c"/usr")?;
+                    bind_remount_ro(c"/boot")?;
+                    bind_remount_ro(c"/efi")?;
+                    bind_remount_ro(c"/etc")?;
+                }
+                ProtectSystem::Strict => {
+                    // Remount root in place with MS_BIND so child submounts
+                    // (/proc, /sys, /dev, /run) stay visible and writable and
+                    // the host superblock is never touched.
+                    let rc = unsafe {
+                        libc::mount(
+                            std::ptr::null(),
+                            root.as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
+                            std::ptr::null(),
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+            }
+            if spec.protect_system != ProtectSystem::Off {
+                for (path, optional) in &spec.read_write_paths {
+                    bind_remount_rw(path.as_c_str(), *optional)?;
+                }
+            }
+            if spec.private_tmp {
+                mount_private_tmpfs(c"/tmp", false)?;
+                mount_private_tmpfs(c"/var/tmp", true)?;
+            }
+        }
+    }
+
+    for &cap in &spec.drop_caps {
+        let rc = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINVAL) => continue,
+                Some(libc::EPERM) if tolerate_eperm => break,
+                _ => return Err(err),
+            }
+        }
+    }
+
+    if spec.no_new_privileges
+        && unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn bind_remount_ro(path: &std::ffi::CStr) -> io::Result<()> {
+    let rc = unsafe {
+        libc::mount(
+            path.as_ptr(),
+            path.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND | libc::MS_REC,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    if unsafe {
+        libc::mount(
+            std::ptr::null(),
+            path.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn bind_remount_rw(path: &std::ffi::CStr, optional: bool) -> io::Result<()> {
+    let rc = unsafe {
+        libc::mount(
+            path.as_ptr(),
+            path.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if optional && err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    if unsafe {
+        libc::mount(
+            std::ptr::null(),
+            path.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REMOUNT | libc::MS_BIND,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn mount_private_tmpfs(path: &std::ffi::CStr, optional: bool) -> io::Result<()> {
+    let rc = unsafe {
+        libc::mount(
+            c"tmpfs".as_ptr(),
+            path.as_ptr(),
+            c"tmpfs".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            c"mode=1777".as_ptr().cast(),
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if optional && err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Result of a successful spawn.
@@ -172,6 +431,7 @@ impl ChildTable {
             Some(identity) => crate::users::needs_setgroups(identity)?,
             None => false,
         };
+        let sandbox = req.sandbox.cloned();
         let umask = req.umask.unwrap_or(0o022);
         let mut listen_fds: Vec<RawFd> = req.listen_fds.to_vec();
 
@@ -291,6 +551,9 @@ impl ChildTable {
                 // fallback can also reach descendants. For tty units setsid()
                 // already made this process a group leader.
                 let _ = libc::setpgid(0, 0);
+                if let Some(ref sandbox) = sandbox {
+                    apply_sandbox_in_child(sandbox)?;
+                }
                 if let Some(ref identity) = identity {
                     crate::users::apply_in_child(identity, set_groups)?;
                 }
