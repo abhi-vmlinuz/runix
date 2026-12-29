@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `feat/structured-protocol` from `main` at `c567b7e` (PR #23 `.timer` units and PR #24 core sandboxing merged). Implemented Phase 4 structured `RUNIX-STATUS/1` wire encoding (`I-096`/`D-070`) in `protocol.rs`, `supervisor.rs`, and `runixctl`. Next: `./scripts/ci.sh`, PR #25, and codebase quality/optimization inspection.
+On branch `fix/pid1-error-recovery` from `main` at `fe0011b` (PR #25 merged). Implemented Phase 1 PID 1 failure-recovery hardening (`I-120`, `I-121`, `D-071`): `Config::parse_pid1`, `log::emergency` bypassing `quiet`, `emergency.rs` maintenance shell (no blind auto-reboot; `runix.on_fatal=` opt-in), `panic_guard.rs` routed to emergency mode, and `OnceLock<Console>` `/dev/console` fallback before `/proc` mounts. Added user-approved resilience motto to `Overview.md`. Verified with `./scripts/ci.sh` and 4 real PID 1 KVM fault-injection boots. Next: open/merge PR, Phase 2 (degraded boot for missing/broken optional units + restart-storm audit), and whole-repo code audit.
 
 ## Current task
 - Goal: complete Phase 1 of the PID 1 audit on its own branch and PR, without combining phases 2-4.
