@@ -19,9 +19,10 @@
 
 use runix_core::RunMode;
 use std::fmt::Arguments;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, Permissions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -35,9 +36,25 @@ const LEVEL_QUIET: u8 = 4;
 pub const DEFAULT_LOG_FILE: &str = "/run/runix/runix.log";
 /// Maximum size of the active log file before rotating to `<path>.1`.
 pub const MAX_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// File mode for the persistent log file (avoids 0666 under PID 1 umask 0000).
+const LOG_FILE_MODE: u32 = 0o644;
 
 static LOG_LEVEL: AtomicU8 = AtomicU8::new(LEVEL_INFO);
 static LOG_FILE: Mutex<Option<LogSink>> = Mutex::new(None);
+
+fn open_log_file(path: &Path, truncate: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).mode(LOG_FILE_MODE);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    let file = opts.open(path)?;
+    // Tighten existing files created with a looser mode (e.g. 0666 from I-101).
+    let _ = file.set_permissions(Permissions::from_mode(LOG_FILE_MODE));
+    Ok(file)
+}
 
 struct LogSink {
     path: PathBuf,
@@ -53,7 +70,7 @@ impl LogSink {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = open_log_file(&path, false)?;
         let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self {
             path,
@@ -68,12 +85,7 @@ impl LogSink {
         if self.bytes > 0 && self.bytes.saturating_add(len) > self.max_bytes {
             let rotated = PathBuf::from(format!("{}.1", self.path.display()));
             let _ = std::fs::rename(&self.path, &rotated);
-            if let Ok(fresh) = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&self.path)
-            {
+            if let Ok(fresh) = open_log_file(&self.path, true) {
                 self.file = fresh;
                 self.bytes = 0;
             }
