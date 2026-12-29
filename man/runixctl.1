@@ -83,6 +83,14 @@ On interactive terminals (without
 durations are colored (>=1s red, >=250ms yellow, <20ms dim) with a bold header
 and thin rule border.
 .TP
+.B why " [--failed] [--json] [UNIT]"
+Explain why loaded units are in their current state (exited/signaled, start
+limit hit, condition skipped, blocked by a missing or failed
+.B Requires=
+dependency, or stopped/restarted by control request).
+Readable by non-root callers from in-memory supervisor state only (never loads
+units from disk).
+.TP
 .B check " [--unit-dir DIR]... [--enabled-dir DIR] [--json]"
 Validate enabled unit symlinks, unit syntax, parser warnings, dependency cycles,
 missing

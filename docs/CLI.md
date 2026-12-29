@@ -60,7 +60,7 @@ current process when writable, and exits cleanly on shutdown signals.
 | `--stop-grace-ms <N>` | positive integer ms | `2000` | Time after `SIGTERM` before `cgroup.kill` when stopping a service. A unit's `TimeoutStopSec=` overrides this. |
 | `--unit-dir <DIR>` | directory; repeatable | system search path | Unit search directory; earlier occurrences have higher priority. Using this option replaces the default list. |
 | `--enabled-dir <DIR>` | directory | PID 1: `/etc/runix/enabled`; subreaper: `$TMPDIR/runix-enabled-<pid>` | Directory of enabled-unit symlinks. |
-| `--control-socket <PATH>` | path | PID 1: `/run/runix/control.sock`; subreaper: `$TMPDIR/runix-<pid>/control.sock` | Control socket path. In PID 1, `/run/runix` is `0755 root:root` and the socket is `0666`; `SO_PEERCRED` restricts non-root clients to read-only `status`/`blame`. Subreaper directories/sockets are `0700`/`0600` and accept only the daemon's effective UID. |
+| `--control-socket <PATH>` | path | PID 1: `/run/runix/control.sock`; subreaper: `$TMPDIR/runix-<pid>/control.sock` | Control socket path. In PID 1, `/run/runix` is `0755 root:root` and the socket is `0666`; `SO_PEERCRED` restricts non-root clients to read-only `status`/`blame`/`why`. Subreaper directories/sockets are `0700`/`0600` and accept only the daemon's effective UID. |
 | `-- COMMAND [ARGS...]` | command and args | — | Development/test helper: spawn one command under supervision. Cannot be combined with positional `UNIT` arguments. |
 
 Default unit search order (highest priority first):
@@ -297,6 +297,18 @@ with monotonic activation time (including `ExecStartPre=` hooks, socket bind,
 interactive TTYs (without `NO_COLOR`), durations are colored (`>=1s` red,
 `>=250ms` yellow, `<20ms` dim) with a bold header and thin rule border. Piped
 output stays plain and right-aligned.
+
+### `runixctl why`
+
+```
+runixctl why [--failed] [--json] [UNIT]
+```
+
+Explains why loaded units are in their current state (failed exit/signal, start
+limit reached, condition skipped, blocked by a missing or failed `Requires=`
+dependency, or stopped/restarted by control request). `--failed` filters to
+failed, blocked, or skipped units; `--json` emits a JSON array. Allowed for
+non-root callers using in-memory supervisor state only.
 
 ### `runixctl check`
 

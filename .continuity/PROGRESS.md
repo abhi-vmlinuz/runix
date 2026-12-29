@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `feat/runixctl-check-graph` from `main` at `44fc729` (PRs #26, #27, and #28 merged). Implemented offline `runixctl check` (`--json`, `--unit-dir`, `--enabled-dir`) and `runixctl graph` (`ascii`/`dot`/`mermaid`/`json`, optional root unit) in `crates/runixctl/src/offline.rs` with zero changes to PID 1 or `runix-core` (`D-074`). Also logged the three positioning principles in `D-074`. Verified with `./scripts/ci.sh` and smoke-tested on `units/`.
+On branch `feat/runixctl-why` from `main` at `6fc97a3` (PR #29 merged). Implemented `Request::Why` (`D-075`), `Service::last_reason`, and `runixctl why [--failed] [--json] [UNIT]` with synced `man/runix.8`, `man/runixctl.1`, and `docs/CLI.md`. Next: run `./scripts/ci.sh`, open/merge PR #30, cut signed `v0.1.4-beta`, and patch/prepare Arch `p6` install.
 
 ## Current task
 - Goal: merge PR #29 (`runixctl check` and `runixctl graph`), then build `runixctl why` and `runixctl diff`/`plan`.

@@ -45,7 +45,7 @@ In PID 1 mode, /run/runix is 0755 root:root and control.sock is 0666;
 the server checks SO_PEERCRED on every connection.
 UID 0 may use every command.
 Other users may only run status (overview), status for already-loaded units,
-and blame; all other commands are denied.
+blame, and why; all other commands are denied.
 A subreaper only accepts connections from its own effective UID.
 .SH OPTIONS
 .TP

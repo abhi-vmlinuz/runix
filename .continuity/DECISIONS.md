@@ -532,3 +532,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Moving validation or graph export into PID 1, adding `serde` for JSON output, or building `runix` into a miniature systemd.
 - Because: Pre-boot validation catches dangling symlinks, parse errors, cycles, missing `Requires=`, and missing/non-executable `ExecStart=` binaries before reboot while adding 0 bytes to PID 1. Graph export stays composable (`ascii`/`dot`/`mermaid`/`json`).
 - Verification: `./scripts/ci.sh` PASSED (`runix` 67, `control` 12, `subreaper` 4, `supervisor` 31, `runix-core` 90, `real_units` 10, `runixctl` 17 incl. 3 offline unit tests, static musl build, man pages, completions). Smoke-tested static `runixctl check` and `runixctl graph` on `units/`.
+
+## D-075: `WHY` control request and `runixctl why` explainability
+- Date: 2026-12-29
+- Chose: Add `Request::Why(Option<String>)` (`WHY` / `WHY <unit>`) to `crates/runix-core/src/protocol.rs` (stable) and one `last_reason: Option<String>` field on `Service` in `crates/runix/src/supervisor.rs` (recorded on missing/failed `Requires=`, condition skip, start-limit hit, exit/failure/restart scheduling, and explicit control stop/restart). Derive causal blocker explanations dynamically when a stopped/failed unit has a missing or failed `Requires=` dependency. Allow non-root callers via `handle_read_only` using in-memory supervisor state only (never calls `ensure_unit_loaded`). Keep `--failed`, `--json`, and table/single formatting inside `runixctl`.
+- Over: Building a full event journal or storing arbitrary decision trees inside PID 1.
+- Because: One optional string per unit gives users direct causal answers (`why greetd.service`, `why --failed`, `why --json`) with negligible memory and zero D-Bus/runtime bloat, aligning with D-074 (*observable by design*, *minimal by architecture*).
+- Verification: `./scripts/ci.sh` PASSED (`runix` 68, `control` 12, `subreaper` 4, `supervisor` 31, `runix-core` 91, `real_units` 10, `runixctl` 18, static musl build, man pages, completions).

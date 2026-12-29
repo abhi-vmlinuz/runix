@@ -26,6 +26,7 @@ USAGE:
 COMMANDS:
     status [--all] [UNIT]  Show all units, or detailed status for one unit
     blame              Show unit activation times, slowest first
+    why [--failed] [--json] [UNIT] Explain why units started, failed, skipped, or are blocked
     check [OPTS]       Validate enabled units, binaries, and graph offline (--json)
     graph [OPTS] [UNIT] Export dependency graph (ascii, dot, mermaid, json)
     start <UNIT>       Start a unit (loads an installed unit on demand)
@@ -69,6 +70,10 @@ pub struct Cli {
     pub all: bool,
     /// Start the unit immediately after `enable`.
     pub now: bool,
+    /// Filter `why` output to failed, blocked, or skipped units.
+    pub failed: bool,
+    /// Emit JSON output for `why`.
+    pub json: bool,
 }
 
 impl Cli {
@@ -98,6 +103,8 @@ impl Cli {
         let mut version = false;
         let mut all = false;
         let mut now = false;
+        let mut failed = false;
+        let mut json = false;
         let mut positionals: Vec<String> = Vec::new();
         let mut it = args.into_iter().peekable();
         while let Some(arg) = it.next() {
@@ -120,6 +127,8 @@ impl Cli {
                         version: false,
                         all: false,
                         now: false,
+                        failed: false,
+                        json: false,
                     }),
                     None => Ok(Cli {
                         socket,
@@ -130,6 +139,8 @@ impl Cli {
                         version: false,
                         all: false,
                         now: false,
+                        failed: false,
+                        json: false,
                     }),
                 };
             }
@@ -144,6 +155,8 @@ impl Cli {
                         version: false,
                         all: false,
                         now: false,
+                        failed: false,
+                        json: false,
                     }),
                     None => Ok(Cli {
                         socket,
@@ -154,6 +167,8 @@ impl Cli {
                         version: false,
                         all: false,
                         now: false,
+                        failed: false,
+                        json: false,
                     }),
                 };
             }
@@ -171,6 +186,8 @@ impl Cli {
                                 version: false,
                                 all: false,
                                 now: false,
+                                failed: false,
+                                json: false,
                             });
                         }
                         "--ready" => pairs.push("READY=1".to_string()),
@@ -201,6 +218,8 @@ impl Cli {
                     version: false,
                     all: false,
                     now: false,
+                    failed: false,
+                    json: false,
                 });
             }
             match arg.as_str() {
@@ -208,6 +227,8 @@ impl Cli {
                 "-V" | "--version" => version = true,
                 "--all" => all = true,
                 "--now" => now = true,
+                "--failed" => failed = true,
+                "--json" => json = true,
                 "--socket" => {
                     let value = it.next().ok_or("--socket requires a path")?;
                     if value.is_empty() {
@@ -231,6 +252,8 @@ impl Cli {
                 version,
                 all,
                 now,
+                failed: false,
+                json: false,
             });
         }
         if positionals.is_empty() {
@@ -242,6 +265,9 @@ impl Cli {
         }
         if now && command != "ENABLE" {
             return Err("--now is only valid with enable".to_string());
+        }
+        if (failed || json) && command != "WHY" {
+            return Err("--failed/--json are only valid with why".to_string());
         }
         let request = match command.as_str() {
             "STATUS" => match positionals.len() {
@@ -255,6 +281,11 @@ impl Cli {
                 }
                 Request::Blame
             }
+            "WHY" => match positionals.len() {
+                0 => Request::Why(None),
+                1 => Request::Why(Some(positionals[0].clone())),
+                _ => return Err("WHY accepts at most one unit name".to_string()),
+            },
             "POWEROFF" | "REBOOT" | "HALT" => {
                 if !positionals.is_empty() {
                     return Err(format!("{command} takes no arguments"));
@@ -283,6 +314,8 @@ impl Cli {
             version: false,
             all,
             now,
+            failed,
+            json,
         })
     }
 }
@@ -789,7 +822,100 @@ where
         version,
         all: false,
         now: false,
+        failed: false,
+        json: false,
     })
+}
+
+fn render_why(
+    lines: &[String],
+    single: bool,
+    failed_only: bool,
+    json: bool,
+    color: bool,
+) -> Vec<String> {
+    let rows: Vec<(&str, &str, &str)> = lines
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            Some((parts.next()?, parts.next()?, parts.next().unwrap_or("")))
+        })
+        .filter(|(_, state, reason)| {
+            if !failed_only {
+                return true;
+            }
+            *state == "failed" || reason.starts_with("blocked") || reason.starts_with("skipped")
+        })
+        .collect();
+
+    if json {
+        let mut out = String::from("[");
+        for (i, (unit, state, reason)) in rows.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"unit\":");
+            offline::push_json_string(&mut out, unit);
+            out.push_str(",\"state\":");
+            offline::push_json_string(&mut out, state);
+            out.push_str(",\"reason\":");
+            offline::push_json_string(&mut out, reason);
+            out.push('}');
+        }
+        out.push(']');
+        return vec![out];
+    }
+
+    if single {
+        let Some((unit, state, reason)) = rows.first() else {
+            return Vec::new();
+        };
+        if color {
+            let sc = match *state {
+                "running" => "\x1b[92m",
+                "failed" => "\x1b[91m",
+                "starting" | "stopping" => "\x1b[33m",
+                _ => "\x1b[2m",
+            };
+            return vec![
+                format!("\x1b[1m{unit}\x1b[0m — {sc}{state}\x1b[0m"),
+                format!("  reason: {reason}"),
+            ];
+        }
+        return vec![format!("{unit} — {state}"), format!("  reason: {reason}")];
+    }
+
+    if rows.is_empty() {
+        return vec![if failed_only {
+            "no failed, blocked, or skipped units".to_string()
+        } else {
+            "no units loaded".to_string()
+        }];
+    }
+    let unit_w = rows
+        .iter()
+        .map(|(u, _, _)| u.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let state_w = rows
+        .iter()
+        .map(|(_, s, _)| s.len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    let mut out = vec![if color {
+        format!(
+            "\x1b[1m{:<unit_w$}  {:<state_w$}  REASON\x1b[0m",
+            "UNIT", "STATE"
+        )
+    } else {
+        format!("{:<unit_w$}  {:<state_w$}  REASON", "UNIT", "STATE")
+    }];
+    for (unit, state, reason) in rows {
+        out.push(format!("{unit:<unit_w$}  {state:<state_w$}  {reason}"));
+    }
+    out
 }
 
 fn main() -> ExitCode {
@@ -885,6 +1011,9 @@ fn main() -> ExitCode {
                 Request::Status => render_status_overview(&lines, color),
                 Request::StatusUnit(_) => render_status_unit(&lines, cli.all, color),
                 Request::Blame => render_blame(&lines, color),
+                Request::Why(unit) => {
+                    render_why(&lines, unit.is_some(), cli.failed, cli.json, color)
+                }
                 _ if color => lines,
                 _ => lines.into_iter().map(|line| strip_ansi(&line)).collect(),
             };
@@ -1265,6 +1394,35 @@ mod tests {
         // Exact column preservation after stripping ANSI.
         assert_eq!(stripped[5], format!("● {}", lines[2]));
         assert_eq!(stripped[6], format!("✗ {}", lines[3]));
+    }
+
+    #[test]
+    fn parses_and_renders_why_plain_failed_and_json() {
+        let cli = Cli::parse(args(&["why", "--failed", "--json"])).unwrap();
+        assert_eq!(cli.request, Some(Request::Why(None)));
+        assert!(cli.failed && cli.json);
+        assert!(Cli::parse(args(&["status", "--failed"])).is_err());
+
+        let raw = vec![
+            "sshd.service\trunning\trunning".to_string(),
+            "seatd.service\tfailed\texited with code 1".to_string(),
+            "greetd.service\tstopped\tblocked by failed required unit seatd.service (exited with code 1)".to_string(),
+        ];
+        let failed = render_why(&raw, false, true, false, false);
+        assert_eq!(failed.len(), 3, "{failed:?}");
+        assert!(failed[1].contains("seatd.service") && failed[2].contains("greetd.service"));
+
+        let json = render_why(&raw, false, true, true, false);
+        assert!(
+            json[0].contains("\"unit\":\"seatd.service\"") && !json[0].contains("sshd.service"),
+            "{json:?}"
+        );
+
+        let single = render_why(&raw[1..2], true, false, false, false);
+        assert_eq!(
+            single,
+            vec!["seatd.service — failed", "  reason: exited with code 1"]
+        );
     }
 
     #[test]
