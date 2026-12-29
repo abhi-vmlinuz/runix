@@ -29,8 +29,8 @@ Companion documentation:
   etc.); CLI millisecond options take positive integer milliseconds.
 - **Exit codes**: `0` success, `1` runtime/server error, `2` CLI usage error
   (for `runixctl`); `runix` returns `0` on clean shutdown in subreaper mode and
-  never exits in PID 1 mode on fatal errors (it parks instead of panicking the
-  kernel).
+  never exits in PID 1 mode on fatal errors (it enters emergency mode with a
+  maintenance shell by default, or honors `runix.on_fatal=`).
 
 ---
 
@@ -89,9 +89,15 @@ Unit names to start (for example `sshd.service` or `getty@ttyS0.service`). When
 no `UNIT` arguments are given:
 
 1. if the enabled directory has entries, those units are loaded and started in
-   graph order;
-2. otherwise every concrete `*.service` unit in the unit search directories is
-   loaded and started in graph order.
+   graph order (missing or malformed individual units are logged and skipped so
+   healthy services still boot; if zero enabled units load, PID 1 enters
+   emergency mode);
+2. otherwise every concrete `*.service`, `*.socket`, and `*.timer` unit in the
+   unit search directories is loaded and started in graph order.
+
+In PID 1 mode, unrecognized bare kernel command-line words (such as `splash`,
+`rhgb`, or `single`) and unknown flags are warned and ignored instead of being
+treated as unit names or failing boot.
 
 Installed units that were not loaded at boot can still be started, stopped,
 restarted or inspected at runtime with `runixctl` (the supervisor loads them on
@@ -106,6 +112,7 @@ demand).
 | `RUNIX_LOG_TICKS` | environment | When set, logs one `timer tick N` line per timer tick (debug/test only; off by default). |
 | `runix.log_level=<level>` | kernel command line | Overrides `RUNIX_LOG_LEVEL`; last occurrence wins. Generated Arch boot entries use `runix.log_level=warn`. |
 | `runix.log_file=<path>` | kernel command line | Overrides `RUNIX_LOG_FILE`. Use `runix.log_file=/var/log/runix.log` to persist logs across crashes and reboots instead of `tmpfs` `/run/runix/runix.log`. |
+| `runix.on_fatal=<policy>` | kernel command line | Unrecoverable PID 1 failure/panic policy: `emergency` (default: print bypassing `quiet`, best-effort `plymouth quit`, spawn `/sbin/sulogin` or `/bin/sh`, reap zombies), `park`, `reboot`, or `poweroff`. |
 | `runix.boot_test=1` | kernel command line | When `/etc/runix/boot-test.sh` exists, spawns it as an unmanaged test child. |
 
 ## Signals for runix
@@ -119,10 +126,11 @@ demand).
 ## Exit status for runix
 
 - `0` — clean shutdown (subreaper), or `--help`/`--version`.
-- `1` — fatal startup error (missing unit, dependency cycle, parse error,
-  cgroup failure in PID 1, event-loop error). In PID 1 mode fatal errors are
-  logged, synced, held for 5s, and trigger an emergency reboot (falling back to
-  parking only if `reboot(2)` fails).
+- `1` — fatal startup error (all enabled units failed to load, dependency cycle,
+  cgroup failure in PID 1, event-loop error). In PID 1 mode fatal errors and
+  panics bypass `runix.log_level=quiet` (writing to console, `/dev/kmsg`, and
+  the log file when open) and enter emergency mode by default (no blind
+  auto-reboot). Override with `runix.on_fatal=park|reboot|poweroff`.
 - `2` — command-line usage error.
 
 ---
@@ -290,6 +298,28 @@ interactive TTYs (without `NO_COLOR`), durations are colored (`>=1s` red,
 `>=250ms` yellow, `<20ms` dim) with a bold header and thin rule border. Piped
 output stays plain and right-aligned.
 
+### `runixctl check`
+
+```
+runixctl check [--unit-dir <DIR>]... [--enabled-dir <DIR>] [--json]
+```
+
+Offline pre-boot validator reusing `runix-core` (does not connect to PID 1).
+Checks enabled symlinks, unit syntax, parser warnings, dependency cycles,
+missing `Requires=`/`Wants=` targets, and absolute `ExecStart=` binary
+existence/executability (`WARN` instead of `FAIL` when `-` ignore-failure or
+path conditions are set). Exits `1` if any error is found, `0` otherwise.
+
+### `runixctl graph`
+
+```
+runixctl graph [--format ascii|dot|mermaid|json] [--unit-dir <DIR>]... [--enabled-dir <DIR>] [UNIT]
+```
+
+Offline dependency graph export reusing `runix-core`. Prints deterministic start
+order and requirement, ordering, and missing-dependency edges. Passing `UNIT`
+filters output to that unit's transitive dependency subgraph.
+
 ### `runixctl start <UNIT>`
 
 ```
@@ -297,8 +327,10 @@ runixctl start <UNIT>
 ```
 
 Required argument: one unit name (with or without `.service`). Loads an
-installed-but-unloaded unit on demand and queues it to start behind its
-ordering/requirement dependencies. Response: `<unit>: start requested` (or
+installed-but-unloaded unit on demand (and refreshes an already-loaded
+stopped/failed unit from disk, validating new dependencies and cycles before
+mutating supervisor state) and queues it to start behind its ordering and
+requirement dependencies. Response: `<unit>: start requested` (or
 `<unit>: already active (state=...)`).
 
 This is asynchronous: poll `runixctl status <UNIT>` to see the result. If the
@@ -322,8 +354,12 @@ then uses `cgroup.kill`. Response: `<unit>: stop requested` (or
 runixctl restart <UNIT>
 ```
 
-Required argument: one unit name. Requests stop followed by start
-(asynchronous). Response: `<unit>: restart requested`.
+Required argument: one unit name. Re-reads the unit definition and any newly
+added `Requires=`/`Wants=` dependencies from disk before stopping (rejecting
+broken edits or cycles without stopping the running service), stops using the
+old definition so `ExecStop=` matches the running process, swaps only the unit
+definition, and starts with the new one (asynchronous). Automatic `Restart=` on
+crash keeps the cached definition. Response: `<unit>: restart requested`.
 
 ### `runixctl enable [--now] <UNIT>`
 

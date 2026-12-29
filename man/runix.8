@@ -91,19 +91,29 @@ Cannot be combined with positional
 .I UNIT
 arguments.
 .SH ARGUMENTS
+In PID 1 mode, unrecognized bare kernel command-line words (for example
+.BR splash ,
+.BR rhgb ,
+or
+.BR single )
+and unknown flags are logged as warnings and ignored instead of being treated
+as unit names or causing a boot failure.
 .TP
 .IR UNIT ...
-Unit names to start (for example
+In subreaper mode, unit names to start (for example
 .B sshd.service
 or
 .B getty@ttyS0.service).
 Without
 .I UNIT
 arguments, if the enabled directory has entries those units are loaded;
-otherwise every concrete
-.B *.service
+missing or malformed individual enabled units are logged and skipped (degraded
+boot) as long as at least one unit loads.
+If the enabled directory is empty, every concrete
+.BR *.service ,
+.BR *.socket ,
 and
-.B *.socket
+.B *.timer
 file in the unit search directories is loaded and started in graph order.
 .SH UNIT SEARCH PATH
 When
@@ -168,10 +178,23 @@ in subreaper mode.
 Clean shutdown.
 .TP
 .B 1
-Fatal startup error (missing unit, dependency cycle, unit parse error,
+Fatal startup error (all enabled units failed to load, dependency cycle,
 cgroup failure in PID 1, event-loop error).
-In PID 1 mode, fatal errors are logged and the process parks forever instead
-of exiting (exiting PID 1 would panic the kernel).
+In PID 1 mode, fatal errors and panics bypass
+.B runix.log_level=quiet
+(writing to the console,
+.IR /dev/kmsg ,
+and the log file when open), run best-effort
+.B plymouth quit
+if present, and enter emergency mode with a maintenance shell
+.RB ( /sbin/sulogin ,
+falling back to
+.BR /bin/sh )
+while keeping PID 1 alive reaping orphaned children.
+If no working shell is available, PID 1 parks cleanly instead of panicking the
+kernel.
+Automatic action is strictly opt-in via
+.BR runix.on_fatal= .
 .TP
 .B 2
 Command line usage error.
@@ -225,6 +248,16 @@ restricted to
 .BR warn .
 When the file exceeds 4 MiB it rotates to
 .IR <path>.1 .
+.TP
+.B runix.on_fatal=
+Kernel command line policy for unrecoverable PID 1 errors and panics:
+.B emergency
+(default: print diagnostics and spawn a maintenance shell),
+.BR park ,
+.BR reboot ,
+or
+.BR poweroff .
+Last occurrence wins.
 .SH FILES
 .TP
 .I /etc/runix/system

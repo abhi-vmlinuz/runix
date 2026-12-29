@@ -5,6 +5,9 @@
 //! `runix_core::protocol`. One request per connection; the server closes the
 //! connection when the response is complete.
 
+mod offline;
+
+use offline::OfflineCmd;
 use runix_core::paths;
 use runix_core::protocol::{Request, Response};
 use std::ffi::OsStr;
@@ -23,6 +26,8 @@ USAGE:
 COMMANDS:
     status [--all] [UNIT]  Show all units, or detailed status for one unit
     blame              Show unit activation times, slowest first
+    check [OPTS]       Validate enabled units, binaries, and graph offline (--json)
+    graph [OPTS] [UNIT] Export dependency graph (ascii, dot, mermaid, json)
     start <UNIT>       Start a unit (loads an installed unit on demand)
     stop <UNIT>        Stop a unit (ExecStop, SIGTERM, grace, then cgroup.kill)
     restart <UNIT>     Stop then start a unit
@@ -57,6 +62,7 @@ pub struct Cli {
     pub socket: PathBuf,
     pub request: Option<Request>,
     pub notify: Option<Vec<String>>,
+    pub offline: Option<OfflineCmd>,
     pub help: bool,
     pub version: bool,
     /// Show empty dependency fields in `status <UNIT>`.
@@ -103,6 +109,54 @@ impl Cli {
                     cli
                 });
             }
+            if positionals.is_empty() && arg.eq_ignore_ascii_case("check") {
+                return match offline::parse_check(it)? {
+                    Some(cmd) => Ok(Cli {
+                        socket,
+                        request: None,
+                        notify: None,
+                        offline: Some(cmd),
+                        help: false,
+                        version: false,
+                        all: false,
+                        now: false,
+                    }),
+                    None => Ok(Cli {
+                        socket,
+                        request: None,
+                        notify: None,
+                        offline: None,
+                        help: true,
+                        version: false,
+                        all: false,
+                        now: false,
+                    }),
+                };
+            }
+            if positionals.is_empty() && arg.eq_ignore_ascii_case("graph") {
+                return match offline::parse_graph(it)? {
+                    Some(cmd) => Ok(Cli {
+                        socket,
+                        request: None,
+                        notify: None,
+                        offline: Some(cmd),
+                        help: false,
+                        version: false,
+                        all: false,
+                        now: false,
+                    }),
+                    None => Ok(Cli {
+                        socket,
+                        request: None,
+                        notify: None,
+                        offline: None,
+                        help: true,
+                        version: false,
+                        all: false,
+                        now: false,
+                    }),
+                };
+            }
             if positionals.is_empty() && arg.eq_ignore_ascii_case("notify") {
                 let mut pairs = Vec::new();
                 for narg in it {
@@ -112,6 +166,7 @@ impl Cli {
                                 socket,
                                 request: None,
                                 notify: None,
+                                offline: None,
                                 help: true,
                                 version: false,
                                 all: false,
@@ -141,6 +196,7 @@ impl Cli {
                     socket,
                     request: None,
                     notify: Some(pairs),
+                    offline: None,
                     help: false,
                     version: false,
                     all: false,
@@ -170,6 +226,7 @@ impl Cli {
                 socket,
                 request: None,
                 notify: None,
+                offline: None,
                 help,
                 version,
                 all,
@@ -221,6 +278,7 @@ impl Cli {
             socket,
             request: Some(request),
             notify: None,
+            offline: None,
             help: false,
             version: false,
             all,
@@ -726,6 +784,7 @@ where
         socket,
         request: if help || version { None } else { Some(request) },
         notify: None,
+        offline: None,
         help,
         version,
         all: false,
@@ -759,6 +818,42 @@ fn main() -> ExitCode {
     if cli.version {
         println!("runixctl {}", runix_core::VERSION);
         return ExitCode::SUCCESS;
+    }
+    if let Some(cmd) = &cli.offline {
+        return match cmd {
+            OfflineCmd::Check {
+                unit_dirs,
+                enabled_dir,
+                json,
+            } => {
+                let (lines, ok) = offline::run_check(unit_dirs, enabled_dir, *json);
+                for line in lines {
+                    println!("{line}");
+                }
+                if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            OfflineCmd::Graph {
+                unit_dirs,
+                enabled_dir,
+                format,
+                root,
+            } => match offline::run_graph(unit_dirs, enabled_dir, *format, root.as_deref()) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("runixctl: {err}");
+                    ExitCode::from(1)
+                }
+            },
+        };
     }
     if let Some(pairs) = &cli.notify {
         let addr = match std::env::var("NOTIFY_SOCKET") {

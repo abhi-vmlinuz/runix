@@ -83,11 +83,31 @@ On interactive terminals (without
 durations are colored (>=1s red, >=250ms yellow, <20ms dim) with a bold header
 and thin rule border.
 .TP
+.B check " [--unit-dir DIR]... [--enabled-dir DIR] [--json]"
+Validate enabled unit symlinks, unit syntax, parser warnings, dependency cycles,
+missing
+.B Requires=/Wants=
+targets, and absolute
+.B ExecStart=
+binary existence/executability completely offline using
+.BR runix-core .
+Warnings are emitted instead of errors for missing executables on commands with
+.B \-
+ignore-failure or path conditions.
+Exits 1 if any error is found, 0 otherwise.
+.TP
+.B graph " [--format ascii|dot|mermaid|json] [--unit-dir DIR]... [--enabled-dir DIR] [UNIT]"
+Export the unit dependency graph and deterministic start order offline.
+When
+.I UNIT
+is given, output is restricted to its transitive dependency subgraph.
+.TP
 .B start " UNIT"
 Request that a unit be started (it is queued behind its dependency ordering).
 An installed unit that was not loaded at boot is loaded from the unit
-directories on demand, so enabling a package unit and starting it works
-without rebooting.
+directories on demand, and an already-loaded stopped/failed unit is refreshed
+from disk (validating new dependencies and checking for cycles before mutating
+supervisor state).
 .TP
 .B stop " UNIT"
 Stop a unit: run ExecStop=, send SIGTERM to all processes in the unit cgroup,
@@ -104,8 +124,17 @@ until it reaches
 .
 .TP
 .B restart " UNIT"
-Request a stop followed by a start (async; response is
-.B "restart requested").
+Re-read the unit definition and any newly added
+.B Requires=/Wants=
+dependencies from disk (rejecting broken edits or cycles without stopping the
+running service), stop using the old definition so
+.B ExecStop=
+matches the running process, swap only the unit definition, and start with the
+new one (async; response is
+.BR "restart requested" ).
+Automatic
+.B Restart=
+on crash continues to use the cached definition.
 .TP
 .B reload " UNIT"
 Run the unit's
