@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `feat/sandbox-enforcement` from `main` at `e2a8ffa` (PR #23 merged: monotonic `.timer` units, `I-003`/`D-068`). Implemented Phase 3 core sandboxing enforcement (`I-009`/`D-069`): `NoNewPrivileges=`, `PrivateTmp=`, `ProtectSystem=`, `ReadWritePaths=`, and `CapabilityBoundingSet=` (plus automatic writable whitelisting of unit `RuntimeDirectory=`/`StateDirectory=`/`CacheDirectory=`/`LogsDirectory=`). Ready for `./scripts/ci.sh` and PR #24.
+On branch `feat/structured-protocol` from `main` at `c567b7e` (PR #23 `.timer` units and PR #24 core sandboxing merged). Implemented Phase 4 structured `RUNIX-STATUS/1` wire encoding (`I-096`/`D-070`) in `protocol.rs`, `supervisor.rs`, and `runixctl`. Next: `./scripts/ci.sh`, PR #25, and codebase quality/optimization inspection.
 
 ## Current task
 - Goal: complete Phase 1 of the PID 1 audit on its own branch and PR, without combining phases 2-4.

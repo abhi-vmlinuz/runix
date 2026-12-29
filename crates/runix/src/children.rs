@@ -224,8 +224,7 @@ unsafe fn apply_sandbox_in_child(spec: &SandboxSpec) -> io::Result<()> {
         }
     }
 
-    if spec.no_new_privileges
-        && unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0
+    if spec.no_new_privileges && unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0
     {
         return Err(io::Error::last_os_error());
     }

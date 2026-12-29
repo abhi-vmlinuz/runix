@@ -37,7 +37,8 @@ pub struct UnitStatusReport {
 impl UnitStatusReport {
     /// Encode this report into tagged wire lines.
     pub fn encode(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(5 + self.process.len() + self.deps.len() + self.recent.len());
+        let mut out =
+            Vec::with_capacity(5 + self.process.len() + self.deps.len() + self.recent.len());
         out.push(STATUS_UNIT_HEADER.to_string());
         out.push(format!("header {}", escape_field(&self.header)));
         out.push(format!("state {}", escape_field(&self.state)));
@@ -50,7 +51,11 @@ impl UnitStatusReport {
             out.push(format!("process {}", escape_field(line)));
         }
         for (label, value) in &self.deps {
-            out.push(format!("dep {} {}", escape_field(label), escape_field(value)));
+            out.push(format!(
+                "dep {} {}",
+                escape_field(label),
+                escape_field(value)
+            ));
         }
         for line in &self.recent {
             out.push(format!("log {}", escape_field(line)));
@@ -406,5 +411,33 @@ mod tests {
         assert_eq!(Response::Ok(vec!["x".into()]).to_string(), "x");
         assert_eq!(Response::Ok(vec![]).to_string(), "OK");
         assert_eq!(Response::Err("bad".into()).to_string(), "ERR bad");
+    }
+
+    #[test]
+    fn unit_status_report_roundtrip_escapes_delimiters_and_newlines() {
+        let report = UnitStatusReport {
+            header: "● demo.service — Line\\1\nLine 2".into(),
+            state: "running".into(),
+            state_summary: "running (PID 42) · up 1m 2s".into(),
+            unit_line: "Unit: /etc/runix/system/demo.service (enabled)".into(),
+            process: vec![
+                "Type: simple · User: root:root".into(),
+                "Exec: /bin/sh -c 'echo \"  Dependencies\"'".into(),
+            ],
+            deps: vec![
+                ("Requires".into(), "-".into()),
+                ("Wants".into(), "a.service b.service".into()),
+            ],
+            recent: vec![
+                "  Process".into(),
+                "    │ fake\r\nline\0end\\tail".into(),
+                String::new(),
+            ],
+        };
+        let encoded = report.encode();
+        assert_eq!(encoded[0], STATUS_UNIT_HEADER);
+        assert!(encoded.iter().all(|line| !line.contains('\n')));
+        assert_eq!(UnitStatusReport::decode(&encoded), Some(report));
+        assert_eq!(UnitStatusReport::decode(&["plain line".into()]), None);
     }
 }

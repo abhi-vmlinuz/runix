@@ -758,12 +758,13 @@ impl Supervisor {
         let process_text = processes
             .map(|count| format!("{count} active"))
             .unwrap_or_else(|| "-".to_string());
-        process.push(format!(
-            "Memory: {memory_text} · Processes: {process_text}"
-        ));
+        process.push(format!("Memory: {memory_text} · Processes: {process_text}"));
 
         let deps = vec![
-            ("Requires".to_string(), format_unit_list(&unit.unit.requires)),
+            (
+                "Requires".to_string(),
+                format_unit_list(&unit.unit.requires),
+            ),
             ("Wants".to_string(), format_unit_list(&unit.unit.wants)),
             ("After".to_string(), format_unit_list(&unit.unit.after)),
             ("Before".to_string(), format_unit_list(&unit.unit.before)),
@@ -774,7 +775,12 @@ impl Supervisor {
         let recent = all_recent[start..].to_vec();
 
         runix_core::protocol::UnitStatusReport {
-            header: format!("{} {} — {}", state_glyph(service.state), unit.name, description),
+            header: format!(
+                "{} {} — {}",
+                state_glyph(service.state),
+                unit.name,
+                description
+            ),
             state: service.state.to_string(),
             state_summary: format_state_summary(service, now),
             unit_line,
@@ -3268,7 +3274,17 @@ fn spawn_captured(
     rt: &mut Runtime,
 ) -> io::Result<u32> {
     spawn_captured_with_fds(
-        name, label, cmd, unit, procs_path, env, identity, &[], None, sandbox, rt,
+        name,
+        label,
+        cmd,
+        unit,
+        procs_path,
+        env,
+        identity,
+        &[],
+        None,
+        sandbox,
+        rt,
     )
 }
 
@@ -4358,26 +4374,32 @@ mod tests {
         let service = sup.services.get("a.service").unwrap();
         let logs = LogRegistry::new();
         let details = sup.unit_status_lines(service, &logs, Instant::now(), true);
-        assert_eq!(details[0], "○ a.service — Alpha service");
-        assert_eq!(details[1], "stopped");
+        let report =
+            runix_core::protocol::UnitStatusReport::decode(&details).expect("structured status");
+        assert_eq!(report.header, "○ a.service — Alpha service");
+        assert_eq!(report.state, "stopped");
+        assert_eq!(report.state_summary, "stopped");
         assert!(
-            details[2].starts_with("Unit: ") && details[2].ends_with("(disabled)"),
-            "{details:?}"
-        );
-        assert!(details.contains(&"  Process".to_string()), "{details:?}");
-        assert!(
-            details.contains(&"  Dependencies".to_string()),
-            "{details:?}"
+            report.unit_line.starts_with("Unit: ") && report.unit_line.ends_with("(disabled)"),
+            "{report:?}"
         );
         assert!(
-            details
+            report
+                .process
                 .iter()
-                .any(|line| line.starts_with("    Memory: ") && line.contains("Processes: ")),
-            "{details:?}"
+                .any(|line| line.starts_with("Memory: ") && line.contains("Processes: ")),
+            "{report:?}"
         );
         assert!(
-            details.iter().any(|line| line == "    Last exit: -"),
-            "{details:?}"
+            report.process.iter().any(|line| line == "Last exit: -"),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .deps
+                .iter()
+                .any(|(label, value)| label == "Requires" && value == "-"),
+            "{report:?}"
         );
     }
 
@@ -4953,11 +4975,14 @@ mod tests {
         assert!(sup.next_deadline().is_some());
 
         let status = sup.unit_status_lines(&sup.services["tick.timer"], &rt.logs, now, false);
+        let report =
+            runix_core::protocol::UnitStatusReport::decode(&status).expect("structured status");
         assert!(
-            status
+            report
+                .process
                 .iter()
                 .any(|l| l.contains("Type: timer · Triggers: job.service")),
-            "{status:?}"
+            "{report:?}"
         );
 
         // Duplicate trigger suppression: when target is already running, firing

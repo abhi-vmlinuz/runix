@@ -983,22 +983,24 @@ mod tests {
 
     #[test]
     fn renders_status_unit_for_tty_and_plain() {
-        let lines = vec![
-            "● sshd.service — OpenSSH Daemon".to_string(),
-            "running (PID 336) · up 12m 34s".to_string(),
-            "Unit: /usr/lib/systemd/system/sshd.service (enabled)".to_string(),
-            "  Process".to_string(),
-            "    Type: notify · User: root:root".to_string(),
-            "    Memory: 1.5 MiB · Processes: 2 active".to_string(),
-            "  Dependencies".to_string(),
-            "    Requires: -".to_string(),
-            "    Wants: sshdgenkeys.service".to_string(),
-            "    After: -".to_string(),
-            "    Before: -".to_string(),
-            "  Recent Output".to_string(),
-            "    │ first line".to_string(),
-            "    │ second line".to_string(),
-        ];
+        let lines = runix_core::protocol::UnitStatusReport {
+            header: "● sshd.service — OpenSSH Daemon".to_string(),
+            state: "running".to_string(),
+            state_summary: "running (PID 336) · up 12m 34s".to_string(),
+            unit_line: "Unit: /usr/lib/systemd/system/sshd.service (enabled)".to_string(),
+            process: vec![
+                "Type: notify · User: root:root".to_string(),
+                "Memory: 1.5 MiB · Processes: 2 active".to_string(),
+            ],
+            deps: vec![
+                ("Requires".to_string(), "-".to_string()),
+                ("Wants".to_string(), "sshdgenkeys.service".to_string()),
+                ("After".to_string(), "-".to_string()),
+                ("Before".to_string(), "-".to_string()),
+            ],
+            recent: vec!["first line".to_string(), "second line".to_string()],
+        }
+        .encode();
         let plain = render_status_unit(&lines, false, false);
         assert_eq!(plain[0], "● sshd.service — OpenSSH Daemon");
         assert!(plain.contains(&"    Wants: sshdgenkeys.service".to_string()));
@@ -1028,17 +1030,28 @@ mod tests {
 
     #[test]
     fn status_glyphs_use_semantic_colors() {
-        let base = |glyph: &str, state: &str| {
-            vec![format!("{glyph} test.service — Test"), state.to_string()]
+        let base = |glyph: &str, state_name: &str, summary: &str| {
+            runix_core::protocol::UnitStatusReport {
+                header: format!("{glyph} test.service — Test"),
+                state: state_name.to_string(),
+                state_summary: summary.to_string(),
+                ..Default::default()
+            }
+            .encode()
         };
-        for (glyph, state, expected) in [
-            ("●", "running (PID 1) · up 1s", "\x1b[92m●"),
-            ("●", "starting (PID 1) · up 1s", "\x1b[93m●"),
-            ("◐", "stopping · up 1s", "\x1b[93m◐"),
-            ("○", "stopped", "\x1b[2m○"),
-            ("✗", "failed (exit code 255) · 42s ago", "\x1b[91m✗"),
+        for (glyph, state_name, summary, expected) in [
+            ("●", "running", "running (PID 1) · up 1s", "\x1b[92m●"),
+            ("●", "starting", "starting (PID 1) · up 1s", "\x1b[93m●"),
+            ("◐", "stopping", "stopping · up 1s", "\x1b[93m◐"),
+            ("○", "stopped", "stopped", "\x1b[2m○"),
+            (
+                "✗",
+                "failed",
+                "failed (exit code 255) · 42s ago",
+                "\x1b[91m✗",
+            ),
         ] {
-            let rendered = render_status_unit(&base(glyph, state), false, true);
+            let rendered = render_status_unit(&base(glyph, state_name, summary), false, true);
             assert!(rendered[0].starts_with(expected), "{rendered:?}");
         }
     }
