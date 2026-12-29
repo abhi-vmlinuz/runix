@@ -3,7 +3,7 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-On branch `fix/epoll-eintr-suspend` from `main` at `91fbf2c` (PR #4–#17 merged; `v0.1.1-beta` published). Fixed critical lid-close/suspend PID 1 crash (`I-100`): `/mnt/archroot/var/log/runix.log` caught `fatal: Interrupted system call (os error 4)` from `epoll::wait(...)?` in `event_loop.rs` during suspend freeze; now retries on `Errno::INTR`. Logged `I-101` (`/var/log/runix.log` created `0666` under PID 1 `umask 0000`). `I-099` (`openresolv`/`wg-quick` DNS) remains open.
+On branch `fix/log-file-mode` from `main` at `8632e3b` (PR #4–#18 merged; `v0.1.1-beta` published). Lid-close/suspend fix (`I-100`, PR #18) is verified on bare-metal Acer `p6`. Fixed `I-101` (`open_log_file` enforces mode `0644` via `mode()` + `fchmod` on open and rotation). Narrowed `I-099`: no runix-side `openresolv`/NM patchwork; treat `detect_init()` as an upstream `openresolv` enhancement and NM `rc-manager=resolvconf` as standard user config.
 
 ## Current task
 - Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.
