@@ -158,6 +158,9 @@ pub struct Service {
     /// True after a `ConditionPathExists=` check skipped starting this unit
     /// (prevents `Wants=` auto-queuing from retrying in an infinite loop).
     condition_skipped: bool,
+    /// Human-readable reason for the unit's current or most recent state
+    /// transition (served by `runixctl why`).
+    last_reason: Option<String>,
     // Timer unit scheduling state (I-003).
     timer_next_trigger: Option<Instant>,
     timer_boot_fired: bool,
@@ -203,6 +206,7 @@ impl Service {
             stop_requested: false,
             started_once: false,
             condition_skipped: false,
+            last_reason: None,
             timer_next_trigger: None,
             timer_boot_fired: false,
             timer_startup_fired: false,
@@ -966,12 +970,14 @@ impl Supervisor {
                     .cloned()
                     .collect();
                 if !missing.is_empty() {
+                    let msg = format!("blocked: missing required unit(s) {}", missing.join(", "));
                     log::error(format_args!(
                         "not starting {name}: missing required unit(s) {}",
                         missing.join(", ")
                     ));
                     self.pending_starts.remove(&name);
                     let service = self.services.get_mut(&name).unwrap();
+                    service.last_reason = Some(msg);
                     set_state(service, ServiceState::Failed);
                     progressed = true;
                     continue;
@@ -984,11 +990,21 @@ impl Supervisor {
                         .is_some_and(|s| s.state == ServiceState::Failed)
                 });
                 if let Some(dep) = failed_requirement {
+                    let dep_name = dep.clone();
+                    let dep_detail = self
+                        .services
+                        .get(&dep_name)
+                        .and_then(|s| s.last_reason.as_deref())
+                        .unwrap_or("failed")
+                        .to_string();
                     log::error(format_args!(
-                        "cannot start {name}: required unit {dep} failed"
+                        "cannot start {name}: required unit {dep_name} failed"
                     ));
                     self.pending_starts.remove(&name);
                     let service = self.services.get_mut(&name).unwrap();
+                    service.last_reason = Some(format!(
+                        "blocked by failed required unit {dep_name} ({dep_detail})"
+                    ));
                     set_state(service, ServiceState::Failed);
                     progressed = true;
                     continue;
@@ -1424,6 +1440,56 @@ impl Supervisor {
         }
     }
 
+    fn why_reason_for(&self, service: &Service) -> String {
+        if let Some(reason) = &service.last_reason {
+            return reason.clone();
+        }
+        if matches!(service.state, ServiceState::Stopped | ServiceState::Failed) {
+            for dep in &service.unit.unit.requires {
+                match self.services.get(dep) {
+                    None => return format!("blocked: missing required unit {dep}"),
+                    Some(ds) if ds.state == ServiceState::Failed => {
+                        let detail = ds.last_reason.as_deref().unwrap_or("failed");
+                        return format!("blocked by failed required unit {dep} ({detail})");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(exit) = service.last_exit {
+            return exit.describe();
+        }
+        match service.state {
+            ServiceState::Running => "running".to_string(),
+            ServiceState::Starting => "starting".to_string(),
+            ServiceState::Stopping => "stopping".to_string(),
+            ServiceState::Stopped => "not started".to_string(),
+            ServiceState::Failed => "failed (no reason recorded)".to_string(),
+        }
+    }
+
+    fn why_lines(&self, target: Option<&str>) -> Result<Vec<String>, String> {
+        if let Some(raw) = target {
+            let name = request_unit_name(raw)?;
+            let Some(service) = self.services.get(&name) else {
+                return Err(format!("unit not loaded: {name}"));
+            };
+            let reason = self.why_reason_for(service).replace(['\t', '\n'], " ");
+            return Ok(vec![format!(
+                "{}\t{}\t{}",
+                service.unit.name, service.state, reason
+            )]);
+        }
+        let mut lines = Vec::with_capacity(self.order.len());
+        for name in &self.order {
+            if let Some(service) = self.services.get(name) {
+                let reason = self.why_reason_for(service).replace(['\t', '\n'], " ");
+                lines.push(format!("{name}\t{}\t{reason}", service.state));
+            }
+        }
+        Ok(lines)
+    }
+
     /// Handle a control request from an unprivileged caller: read-only queries
     /// answered from in-memory state only, with no unit loading or filesystem
     /// access.
@@ -1436,6 +1502,10 @@ impl Supervisor {
         match request {
             Request::Status => Response::Ok(self.status_overview_lines(now, false)),
             Request::Blame => Response::Ok(self.blame_lines()),
+            Request::Why(unit) => match self.why_lines(unit.as_deref()) {
+                Ok(lines) => Response::Ok(lines),
+                Err(err) => Response::Err(err),
+            },
             Request::StatusUnit(unit) => {
                 let name = match request_unit_name(unit) {
                     Ok(name) => name,
@@ -1463,6 +1533,10 @@ impl Supervisor {
         match request {
             Request::Status => Response::Ok(self.status_overview_lines(now, true)),
             Request::Blame => Response::Ok(self.blame_lines()),
+            Request::Why(unit) => match self.why_lines(unit.as_deref()) {
+                Ok(lines) => Response::Ok(lines),
+                Err(err) => Response::Err(err),
+            },
             Request::StatusUnit(unit) => {
                 let name = match request_unit_name(unit) {
                     Ok(name) => name,
@@ -1540,6 +1614,7 @@ impl Supervisor {
                 if let Some(service) = self.services.get_mut(&name) {
                     service.restart_after_stop = false;
                     service.pending_reload = None;
+                    service.last_reason = Some("stopped by control request".to_string());
                 }
                 self.begin_stop(&name, rt, grace, now);
                 let state = self
@@ -1569,6 +1644,7 @@ impl Supervisor {
                     if let Some(service) = self.services.get_mut(&name) {
                         service.pending_reload = Some(staged);
                         service.restart_after_stop = true;
+                        service.last_reason = Some("restarted by control request".to_string());
                     }
                 } else {
                     if let Err(err) = self.ensure_unit_loaded(&name) {
@@ -2415,6 +2491,7 @@ impl Supervisor {
         if let Some(reason) = failed_path_condition(&service.unit) {
             log::info(format_args!("{name}: skipped ({reason})"));
             service.condition_skipped = true;
+            service.last_reason = Some(format!("skipped: {reason}"));
             service.start_deadline = None;
             service.restart_deadline = None;
             return;
@@ -2424,10 +2501,15 @@ impl Supervisor {
         if !service.start_limiter.can_start(now) {
             let count = service.start_limiter.recent_count(now);
             let interval = service.start_limiter.interval();
+            let msg = format!(
+                "start limit reached ({count} starts in {})",
+                format_interval(interval)
+            );
             log::error(format_args!(
                 "start limit reached for {name}: {count} starts within {}; giving up",
                 format_interval(interval)
             ));
+            service.last_reason = Some(msg);
             set_state(service, ServiceState::Failed);
             service.restart_deadline = None;
             return;
@@ -3547,6 +3629,15 @@ fn handle_service_exit(service: &mut Service, now: Instant, successful: bool) {
             delay.as_millis(),
             service.consecutive_restarts
         ));
+        let exit_desc = service
+            .last_exit
+            .map(|e| e.describe())
+            .unwrap_or_else(|| "exited".to_string());
+        service.last_reason = Some(format!(
+            "{exit_desc}; restart scheduled in {}ms (attempt {})",
+            delay.as_millis(),
+            service.consecutive_restarts
+        ));
         service.restart_deadline = Some(
             now.checked_add(delay)
                 .unwrap_or_else(|| now + Duration::from_secs(1)),
@@ -3556,8 +3647,16 @@ fn handle_service_exit(service: &mut Service, now: Instant, successful: bool) {
             set_state(service, ServiceState::Stopping);
         }
         set_state(service, ServiceState::Stopped);
+        if service.last_reason.is_none() {
+            service.last_reason = Some("exited cleanly".to_string());
+        }
         log::info(format_args!("{name}: stopped"));
     } else {
+        let exit_desc = service
+            .last_exit
+            .map(|e| e.describe())
+            .unwrap_or_else(|| "failed".to_string());
+        service.last_reason = Some(exit_desc);
         set_state(service, ServiceState::Failed);
         log::error(format_args!("{name}: failed"));
     }
@@ -5275,5 +5374,48 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("missing.service"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn why_explains_failed_unit_and_blocked_dependent_without_loading() {
+        let seatd = unit(
+            "seatd.service",
+            "[Service]\nType=simple\nExecStart=/bin/true\n",
+        );
+        let greetd = unit(
+            "greetd.service",
+            "[Unit]\nRequires=seatd.service\n[Service]\nType=simple\nExecStart=/bin/true\n",
+        );
+        let mut sup = Supervisor::new(
+            vec![seatd, greetd],
+            None,
+            loader(),
+            PathBuf::from("/nonexistent/runix-enabled"),
+        )
+        .unwrap();
+        {
+            let s = sup.services.get_mut("seatd.service").unwrap();
+            s.state = ServiceState::Failed;
+            s.last_reason = Some("exited with code 1".to_string());
+        }
+        let logs = LogRegistry::new();
+        let now = Instant::now();
+        let Response::Ok(lines) =
+            sup.handle_read_only(&Request::Why(Some("greetd".into())), &logs, now)
+        else {
+            panic!("expected OK for WHY greetd");
+        };
+        assert_eq!(
+            lines,
+            vec![
+                "greetd.service\tstopped\tblocked by failed required unit seatd.service (exited with code 1)"
+            ]
+        );
+        let Response::Err(msg) =
+            sup.handle_read_only(&Request::Why(Some("nope.service".into())), &logs, now)
+        else {
+            panic!("expected ERR for unloaded unit");
+        };
+        assert!(msg.contains("unit not loaded: nope.service"), "{msg}");
     }
 }

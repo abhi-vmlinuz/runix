@@ -1,8 +1,8 @@
 //! Line protocol between `runixctl` and the `runix` control socket.
 //!
 //! One request per connection:
-//! * client sends a single line: `STATUS`, `STATUS <unit>`, `BLAME`,
-//!   `START <unit>`, `STOP <unit>`, `RESTART <unit>`, `RELOAD <unit>`,
+//! * client sends a single line: `STATUS`, `STATUS <unit>`, `BLAME`, `WHY`,
+//!   `WHY <unit>`, `START <unit>`, `STOP <unit>`, `RESTART <unit>`, `RELOAD <unit>`,
 //!   `ENABLE <unit>`, `DISABLE <unit>`, `CAT <unit>`, `OVERRIDE <unit>`,
 //!   `POWEROFF` or `REBOOT` followed by `\n`,
 //! * server replies with `OK\n` optionally followed by payload lines, or
@@ -143,6 +143,7 @@ pub enum Request {
     Status,
     StatusUnit(String),
     Blame,
+    Why(Option<String>),
     Start(String),
     Stop(String),
     Restart(String),
@@ -185,6 +186,11 @@ impl Request {
                     Err("BLAME takes no arguments".to_string())
                 }
             }
+            "WHY" => match rest.as_slice() {
+                [] => Ok(Request::Why(None)),
+                [unit] => Ok(Request::Why(Some((*unit).to_string()))),
+                _ => Err("WHY accepts at most one unit name".to_string()),
+            },
             "POWEROFF" => {
                 if rest.is_empty() {
                     Ok(Request::PowerOff)
@@ -217,6 +223,8 @@ impl Request {
             Request::Status => "STATUS".to_string(),
             Request::StatusUnit(unit) => format!("STATUS {unit}"),
             Request::Blame => "BLAME".to_string(),
+            Request::Why(None) => "WHY".to_string(),
+            Request::Why(Some(unit)) => format!("WHY {unit}"),
             Request::Start(unit) => format!("START {unit}"),
             Request::Stop(unit) => format!("STOP {unit}"),
             Request::Restart(unit) => format!("RESTART {unit}"),
@@ -439,5 +447,20 @@ mod tests {
         assert!(encoded.iter().all(|line| !line.contains('\n')));
         assert_eq!(UnitStatusReport::decode(&encoded), Some(report));
         assert_eq!(UnitStatusReport::decode(&["plain line".into()]), None);
+    }
+
+    #[test]
+    fn why_request_roundtrip_and_errors() {
+        assert_eq!(Request::parse("WHY").unwrap(), Request::Why(None));
+        assert_eq!(Request::Why(None).to_wire(), "WHY");
+        assert_eq!(
+            Request::parse("why sshd.service").unwrap(),
+            Request::Why(Some("sshd.service".into()))
+        );
+        assert_eq!(
+            Request::Why(Some("sshd.service".into())).to_wire(),
+            "WHY sshd.service"
+        );
+        assert!(Request::parse("WHY a b").is_err());
     }
 }
