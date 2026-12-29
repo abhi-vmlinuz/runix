@@ -172,6 +172,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
             umask: None,
             listen_fds: &[],
             listen_fd_names: None,
+            sandbox: None,
         })?;
         log::info(format_args!(
             "spawned child {} ({label}) cmd={}",
@@ -294,6 +295,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
                 umask: None,
                 listen_fds: &[],
                 listen_fd_names: None,
+                sandbox: None,
             })?;
             log::info(format_args!(
                 "spawned child {} (boot-test) cmd={}",
