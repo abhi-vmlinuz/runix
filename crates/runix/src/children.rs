@@ -5,7 +5,9 @@
 //! Spawning applies the blocked-signal-mask reset and optional cgroup
 //! placement in the child between `fork` and `exec`.
 
-use runix_core::units::{ProtectSystem, ServiceSection, StandardInput, StandardOutput};
+use runix_core::units::{
+    ProtectHome, ProtectSystem, ServiceSection, StandardInput, StandardOutput,
+};
 use runix_core::{ChildExit, RunMode};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
@@ -68,6 +70,8 @@ pub struct SandboxSpec {
     pub no_new_privileges: bool,
     pub private_tmp: bool,
     pub protect_system: ProtectSystem,
+    pub protect_home: ProtectHome,
+    pub private_devices: bool,
     /// `(path, optional)` entries bind-mounted writable after `ProtectSystem=`.
     pub read_write_paths: Vec<(CString, bool)>,
     /// Capability numbers to drop via `PR_CAPBSET_DROP` before `setuid`.
@@ -85,6 +89,8 @@ impl SandboxSpec {
         let active = service.no_new_privileges
             || service.private_tmp
             || service.protect_system != ProtectSystem::Off
+            || service.protect_home != ProtectHome::Off
+            || service.private_devices
             || service.capability_bounding_set.is_some();
         if !active {
             return Ok(None);
@@ -123,6 +129,8 @@ impl SandboxSpec {
             no_new_privileges: service.no_new_privileges,
             private_tmp: service.private_tmp,
             protect_system: service.protect_system,
+            protect_home: service.protect_home,
+            private_devices: service.private_devices,
             read_write_paths,
             drop_caps,
         }))
@@ -142,7 +150,10 @@ fn read_cap_last_cap() -> u32 {
 /// Must only be called in `pre_exec` before `exec`.
 unsafe fn apply_sandbox_in_child(spec: &SandboxSpec) -> io::Result<()> {
     let tolerate_eperm = !spec.strict_pid1 && unsafe { libc::geteuid() } != 0;
-    let needs_mount_ns = spec.private_tmp || spec.protect_system != ProtectSystem::Off;
+    let needs_mount_ns = spec.private_tmp
+        || spec.protect_system != ProtectSystem::Off
+        || spec.protect_home != ProtectHome::Off
+        || spec.private_devices;
     if needs_mount_ns {
         let rc = unsafe { libc::unshare(libc::CLONE_NEWNS) };
         if rc != 0 {
@@ -209,6 +220,10 @@ unsafe fn apply_sandbox_in_child(spec: &SandboxSpec) -> io::Result<()> {
                 mount_private_tmpfs(c"/tmp", false)?;
                 mount_private_tmpfs(c"/var/tmp", true)?;
             }
+            protect_home_in_child(spec.protect_home)?;
+            if spec.private_devices {
+                private_devices_in_child()?;
+            }
         }
     }
 
@@ -229,6 +244,205 @@ unsafe fn apply_sandbox_in_child(spec: &SandboxSpec) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn protect_home_in_child(mode: ProtectHome) -> io::Result<()> {
+    const HOME_DIRS: &[&std::ffi::CStr] = &[c"/home", c"/root", c"/run/user"];
+    match mode {
+        ProtectHome::Off => Ok(()),
+        ProtectHome::ReadOnly => {
+            for path in HOME_DIRS {
+                bind_remount_ro(path)?;
+            }
+            Ok(())
+        }
+        ProtectHome::Yes => {
+            for path in HOME_DIRS {
+                mount_empty_tmpfs(
+                    path,
+                    c"mode=0000",
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    true,
+                    true,
+                )?;
+            }
+            Ok(())
+        }
+        ProtectHome::Tmpfs => {
+            for path in HOME_DIRS {
+                mount_empty_tmpfs(
+                    path,
+                    c"mode=0755",
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    false,
+                    true,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn mount_empty_tmpfs(
+    path: &std::ffi::CStr,
+    opts: &std::ffi::CStr,
+    flags: libc::c_ulong,
+    read_only: bool,
+    optional: bool,
+) -> io::Result<()> {
+    let rc = unsafe {
+        libc::mount(
+            c"tmpfs".as_ptr(),
+            path.as_ptr(),
+            c"tmpfs".as_ptr(),
+            flags,
+            opts.as_ptr().cast(),
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if optional && err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    if read_only
+        && unsafe {
+            libc::mount(
+                std::ptr::null(),
+                path.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REMOUNT | flags | libc::MS_RDONLY,
+                std::ptr::null(),
+            )
+        } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Replace `/dev` with a minimal private `tmpfs` containing only standard
+/// pseudo-devices (`null`, `zero`, `full`, `random`, `urandom`, `tty`),
+/// `/dev/fd` and stdio symlinks, and `/dev/shm` + `/dev/pts` when present.
+///
+/// Opens `O_PATH` handles before mounting over `/dev`, then bind-mounts from
+/// `/proc/self/fd/<fd>` so no staging directory or `CAP_MKNOD` is needed.
+fn private_devices_in_child() -> io::Result<()> {
+    const NODES: &[(&std::ffi::CStr, &std::ffi::CStr)] = &[
+        (c"/dev/null", c"/dev/null"),
+        (c"/dev/zero", c"/dev/zero"),
+        (c"/dev/full", c"/dev/full"),
+        (c"/dev/random", c"/dev/random"),
+        (c"/dev/urandom", c"/dev/urandom"),
+        (c"/dev/tty", c"/dev/tty"),
+    ];
+    let mut fds: [libc::c_int; NODES.len()] = [-1; NODES.len()];
+    for (i, (src, _)) in NODES.iter().enumerate() {
+        let fd = unsafe { libc::open(src.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            fds[i] = fd;
+        }
+    }
+    let result = (|| -> io::Result<()> {
+        if unsafe {
+            libc::mount(
+                c"tmpfs".as_ptr(),
+                c"/dev".as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NOEXEC,
+                c"mode=0755,size=64k".as_ptr().cast(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut proc_buf = [0u8; 32];
+        for (i, (_, dst)) in NODES.iter().enumerate() {
+            if fds[i] < 0 {
+                continue;
+            }
+            let target = unsafe { libc::open(dst.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o666) };
+            if target >= 0 {
+                unsafe { libc::close(target) };
+            }
+            let src_len = fmt_proc_fd(&mut proc_buf, fds[i]);
+            if src_len == 0 {
+                continue;
+            }
+            if unsafe {
+                libc::mount(
+                    proc_buf.as_ptr().cast(),
+                    dst.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        unsafe {
+            let _ = libc::symlink(c"/proc/self/fd".as_ptr(), c"/dev/fd".as_ptr());
+            let _ = libc::symlink(c"/proc/self/fd/0".as_ptr(), c"/dev/stdin".as_ptr());
+            let _ = libc::symlink(c"/proc/self/fd/1".as_ptr(), c"/dev/stdout".as_ptr());
+            let _ = libc::symlink(c"/proc/self/fd/2".as_ptr(), c"/dev/stderr".as_ptr());
+            let _ = libc::mkdir(c"/dev/shm".as_ptr(), 0o1777);
+            let _ = libc::mount(
+                c"tmpfs".as_ptr(),
+                c"/dev/shm".as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                c"mode=1777".as_ptr().cast(),
+            );
+            let _ = libc::mkdir(c"/dev/pts".as_ptr(), 0o755);
+            let _ = libc::mount(
+                c"devpts".as_ptr(),
+                c"/dev/pts".as_ptr(),
+                c"devpts".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NOEXEC,
+                c"mode=0620,ptmxmode=0666".as_ptr().cast(),
+            );
+            let _ = libc::symlink(c"pts/ptmx".as_ptr(), c"/dev/ptmx".as_ptr());
+        }
+        Ok(())
+    })();
+    for fd in fds {
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+        }
+    }
+    result
+}
+
+/// Format `/proc/self/fd/<fd>\0` into a stack buffer with zero heap allocation.
+fn fmt_proc_fd(buf: &mut [u8; 32], fd: libc::c_int) -> usize {
+    const PREFIX: &[u8] = b"/proc/self/fd/";
+    if fd < 0 {
+        return 0;
+    }
+    buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut digits = [0u8; 10];
+    let mut n = fd as u32;
+    let mut d = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        d = 1;
+    } else {
+        while n > 0 {
+            digits[d] = b'0' + (n % 10) as u8;
+            n /= 10;
+            d += 1;
+        }
+    }
+    let mut pos = PREFIX.len();
+    for i in (0..d).rev() {
+        buf[pos] = digits[i];
+        pos += 1;
+    }
+    buf[pos] = 0;
+    pos + 1
 }
 
 fn bind_remount_ro(path: &std::ffi::CStr) -> io::Result<()> {

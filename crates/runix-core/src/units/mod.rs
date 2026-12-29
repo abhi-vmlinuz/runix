@@ -298,6 +298,16 @@ pub enum ProtectSystem {
     Strict,
 }
 
+/// Supported `ProtectHome=` modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProtectHome {
+    #[default]
+    Off,
+    Yes,
+    ReadOnly,
+    Tmpfs,
+}
+
 /// One entry in `ReadWritePaths=`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadWritePath {
@@ -354,6 +364,10 @@ pub struct ServiceSection {
     pub private_tmp: bool,
     /// `ProtectSystem=` read-only filesystem protection.
     pub protect_system: ProtectSystem,
+    /// `ProtectHome=` isolation for `/home`, `/root`, and `/run/user`.
+    pub protect_home: ProtectHome,
+    /// `PrivateDevices=` private `/dev` with only standard virtual nodes.
+    pub private_devices: bool,
     /// `ReadWritePaths=` writable exceptions when `ProtectSystem=` is active.
     pub read_write_paths: Vec<ReadWritePath>,
     /// `CapabilityBoundingSet=` allowed capability bitmask (`None` = unrestricted).
@@ -395,6 +409,8 @@ impl Default for ServiceSection {
             no_new_privileges: false,
             private_tmp: false,
             protect_system: ProtectSystem::Off,
+            protect_home: ProtectHome::Off,
+            private_devices: false,
             read_write_paths: Vec::new(),
             capability_bounding_set: None,
         }
@@ -727,6 +743,8 @@ struct RawUnit {
     no_new_privileges: bool,
     private_tmp: bool,
     protect_system: ProtectSystem,
+    protect_home: ProtectHome,
+    private_devices: bool,
     raw_read_write_paths: Vec<String>,
     capability_bounding_set: Option<u64>,
     raw_environment: Vec<(usize, Option<String>)>,
@@ -783,6 +801,8 @@ impl RawUnit {
             no_new_privileges: false,
             private_tmp: false,
             protect_system: ProtectSystem::Off,
+            protect_home: ProtectHome::Off,
+            private_devices: false,
             raw_read_write_paths: Vec::new(),
             capability_bounding_set: None,
             raw_environment: Vec::new(),
@@ -1031,6 +1051,21 @@ impl RawUnit {
                 other => self
                     .warnings
                     .push(format!("unsupported ProtectSystem={other} ignored")),
+            },
+            "ProtectHome" => match value.to_ascii_lowercase().as_str() {
+                "" | "no" | "false" | "off" | "0" => self.protect_home = ProtectHome::Off,
+                "yes" | "true" | "on" | "1" => self.protect_home = ProtectHome::Yes,
+                "read-only" => self.protect_home = ProtectHome::ReadOnly,
+                "tmpfs" => self.protect_home = ProtectHome::Tmpfs,
+                other => self
+                    .warnings
+                    .push(format!("unsupported ProtectHome={other} ignored")),
+            },
+            "PrivateDevices" => match parse_bool(value) {
+                Some(b) => self.private_devices = b,
+                None => self
+                    .warnings
+                    .push(format!("invalid PrivateDevices={value} ignored")),
             },
             "ReadWritePaths" => {
                 if value.is_empty() {
@@ -1386,6 +1421,8 @@ impl RawUnit {
                 no_new_privileges: self.no_new_privileges,
                 private_tmp: self.private_tmp,
                 protect_system: self.protect_system,
+                protect_home: self.protect_home,
+                private_devices: self.private_devices,
                 read_write_paths: self
                     .raw_read_write_paths
                     .into_iter()
@@ -2359,5 +2396,33 @@ Accept=yes
         assert_eq!(reset.service.capability_bounding_set, None);
         assert!(reset.service.read_write_paths.is_empty());
         assert!(reset.warnings.is_empty(), "{:?}", reset.warnings);
+    }
+
+    #[test]
+    fn protect_home_and_private_devices_parse() {
+        let u = parse_unit(
+            "home.service",
+            "[Service]\nExecStart=/bin/true\nProtectHome=read-only\nPrivateDevices=yes\n",
+        )
+        .unwrap();
+        assert_eq!(u.service.protect_home, ProtectHome::ReadOnly);
+        assert!(u.service.private_devices);
+        assert!(u.warnings.is_empty(), "{:?}", u.warnings);
+
+        let u2 = parse_unit(
+            "home2.service",
+            "[Service]\nExecStart=/bin/true\nProtectHome=tmpfs\nPrivateDevices=no\n",
+        )
+        .unwrap();
+        assert_eq!(u2.service.protect_home, ProtectHome::Tmpfs);
+        assert!(!u2.service.private_devices);
+
+        let u3 = parse_unit(
+            "home3.service",
+            "[Service]\nExecStart=/bin/true\nProtectHome=bogus\n",
+        )
+        .unwrap();
+        assert_eq!(u3.service.protect_home, ProtectHome::Off);
+        assert!(u3.warnings.iter().any(|w| w.contains("ProtectHome")));
     }
 }
