@@ -45,6 +45,8 @@ ENVIRONMENT:
     RUNIX_LOG_LEVEL          Console log level: debug|info|warn|error|quiet (default info)
     RUNIX_LOG_TICKS          When set, log every event-loop timer tick
     runix.log_level=<level>  Kernel cmdline option overriding RUNIX_LOG_LEVEL (last wins)
+    runix.log_file=<path>    Kernel cmdline option overriding RUNIX_LOG_FILE (none/off disables)
+    runix.on_fatal=<policy>  PID 1 fatal policy: emergency (default), park, reboot, poweroff
     runix.boot_test=1        Kernel cmdline option: spawn /etc/runix/boot-test.sh
 
 NOTES:
@@ -212,6 +214,83 @@ impl Config {
         }
         Ok(cfg)
     }
+
+    /// Parse arguments when running as PID 1.
+    ///
+    /// The Linux kernel passes unrecognized bare command-line words (such as
+    /// `splash`, `rhgb`, or `single`) directly to PID 1 as `argv[1..]`. Unlike
+    /// subreaper mode, PID 1 never treats arbitrary positional arguments as
+    /// service units and never fails boot because of an unknown flag or value.
+    /// Returns `(config, ignored_args)` so PID 1 can log warnings once the log
+    /// sink is initialized.
+    pub fn parse_pid1<I>(args: I) -> (Self, Vec<String>)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut cfg = Config::default();
+        let mut ignored = Vec::new();
+        let mut it = args.into_iter();
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "-h" | "--help" => cfg.help = true,
+                "-V" | "--version" => cfg.version = true,
+                "--no-mounts" => cfg.no_mounts = true,
+                "--tick-ms" => match it.next() {
+                    Some(value) => match parse_positive(&value, "--tick-ms") {
+                        Ok(ms) => cfg.tick_ms = ms,
+                        Err(_) => ignored.push(format!("--tick-ms {value}")),
+                    },
+                    None => ignored.push(arg),
+                },
+                "--stop-grace-ms" => match it.next() {
+                    Some(value) => match parse_positive(&value, "--stop-grace-ms") {
+                        Ok(ms) => cfg.stop_grace_ms = ms,
+                        Err(_) => ignored.push(format!("--stop-grace-ms {value}")),
+                    },
+                    None => ignored.push(arg),
+                },
+                "--unit-dir" => match it.next() {
+                    Some(value) if !value.is_empty() => cfg.unit_dirs.push(PathBuf::from(value)),
+                    Some(value) => ignored.push(format!("--unit-dir {value}")),
+                    None => ignored.push(arg),
+                },
+                "--enabled-dir" => match it.next() {
+                    Some(value) if !value.is_empty() => {
+                        cfg.enabled_dir = Some(PathBuf::from(value))
+                    }
+                    Some(value) => ignored.push(format!("--enabled-dir {value}")),
+                    None => ignored.push(arg),
+                },
+                "--control-socket" => match it.next() {
+                    Some(value) if !value.is_empty() => {
+                        cfg.control_socket = Some(PathBuf::from(value));
+                    }
+                    Some(value) => ignored.push(format!("--control-socket {value}")),
+                    None => ignored.push(arg),
+                },
+                "--" => {
+                    let cmd: Vec<String> = it.by_ref().collect();
+                    if cmd.is_empty() {
+                        ignored.push(arg);
+                    } else {
+                        cfg.exec = Some(cmd);
+                    }
+                    break;
+                }
+                other if other.starts_with("runix.") => {
+                    // Namespaced kernel parameters are read from /proc/cmdline
+                    // by their owning modules; ignore if forwarded via argv.
+                }
+                _ => {
+                    // Unknown kernel cmdline words (e.g. splash, rhgb, single)
+                    // or unrecognized flags must never become unit names or
+                    // abort PID 1 boot.
+                    ignored.push(arg);
+                }
+            }
+        }
+        (cfg, ignored)
+    }
 }
 
 fn parse_positive(value: &str, option: &'static str) -> Result<u64, ConfigError> {
@@ -373,5 +452,36 @@ mod tests {
     fn everything_after_double_dash_belongs_to_the_command() {
         let cfg = Config::parse(args(&["--", "a", "--", "b"])).unwrap();
         assert_eq!(cfg.exec, Some(args(&["a", "--", "b"])));
+    }
+
+    #[test]
+    fn pid1_ignores_bare_kernel_cmdline_args_and_unknown_flags() {
+        let (cfg, ignored) = Config::parse_pid1(args(&[
+            "splash",
+            "rhgb",
+            "single",
+            "--unknown-flag",
+            "runix.log_level=quiet",
+            "--tick-ms",
+            "250",
+            "--tick-ms",
+            "0",
+            "--unit-dir",
+            "/etc/runix/system",
+        ]));
+        assert!(cfg.units.is_empty());
+        assert_eq!(cfg.tick_ms, 250);
+        assert_eq!(cfg.unit_dirs, vec![PathBuf::from("/etc/runix/system")]);
+        assert_eq!(
+            ignored,
+            vec!["splash", "rhgb", "single", "--unknown-flag", "--tick-ms 0"]
+        );
+    }
+
+    #[test]
+    fn pid1_ignores_trailing_missing_flag_value() {
+        let (cfg, ignored) = Config::parse_pid1(args(&["--unit-dir"]));
+        assert!(cfg.unit_dirs.is_empty());
+        assert_eq!(ignored, vec!["--unit-dir"]);
     }
 }

@@ -187,6 +187,9 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
         ) {
             Ok(units) => units,
             Err(err) => {
+                if mode == RunMode::Pid1 {
+                    return Err(io::Error::other(err));
+                }
                 log::error(format_args!("{err}"));
                 return Ok(1);
             }
@@ -202,8 +205,7 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
             }
             Err(err) => {
                 if mode == RunMode::Pid1 {
-                    log::error(format_args!("cgroup setup failed: {err}"));
-                    return Ok(1);
+                    return Err(io::Error::other(format!("cgroup setup failed: {err}")));
                 }
                 log::warn(format_args!(
                     "cgroups unavailable ({err}); continuing without cgroups"
@@ -218,11 +220,14 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
         let mut sup = match Supervisor::new_with_mode(units, cgroups, loader, enabled_dir, mode) {
             Ok(sup) => sup,
             Err(err) => {
-                log::error(format_args!("{err}"));
                 if let Some(cg) = &cgroup_cleanup {
                     let _ = cg.remove_base();
                 }
                 notify.cleanup();
+                if mode == RunMode::Pid1 {
+                    return Err(io::Error::other(err));
+                }
+                log::error(format_args!("{err}"));
                 return Ok(1);
             }
         };
@@ -245,15 +250,14 @@ pub fn run(cfg: &Config, mode: RunMode) -> io::Result<u8> {
             }
             Err(err) => {
                 if mode == RunMode::Pid1 {
-                    log::error(format_args!(
-                        "cannot bind control socket {}: {err}",
-                        socket_path.display()
-                    ));
                     if let Some(cg) = &cgroup_cleanup {
                         let _ = cg.remove_base();
                     }
                     notify.cleanup();
-                    return Ok(1);
+                    return Err(io::Error::other(format!(
+                        "cannot bind control socket {}: {err}",
+                        socket_path.display()
+                    )));
                 }
                 log::warn(format_args!(
                     "cannot bind control socket {}: {err}; continuing without control socket",
