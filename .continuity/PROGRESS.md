@@ -3,7 +3,7 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
-On branch `fix/log-file-mode` from `main` at `8632e3b` (PR #4–#18 merged; `v0.1.1-beta` published). Lid-close/suspend fix (`I-100`, PR #18) is verified on bare-metal Acer `p6`. Fixed `I-101` (`open_log_file` enforces mode `0644` via `mode()` + `fchmod` on open and rotation). Narrowed `I-099`: no runix-side `openresolv`/NM patchwork; treat `detect_init()` as an upstream `openresolv` enhancement and NM `rc-manager=resolvconf` as standard user config.
+On branch `release/prepare-v0.1.2-beta` from `main` at `9faaabf` (PR #4–#19 merged). Preparing `v0.1.2-beta` (includes `runixctl blame`, `Makefile`/logo/Apache-2.0 README, `I-100` `EINTR` suspend fix verified on bare-metal Acer `p6`, `I-101` `0644` log file mode fix, and narrowed `I-099`). `acer-kbd` also verified on `p6` (`runix-modules-load`, `udev`, `elogind` sleep hook).
 
 ## Current task
 - Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.
