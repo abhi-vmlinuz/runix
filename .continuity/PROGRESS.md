@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `fix/refresh-unit-on-start-restart` from `main` at `7710ec8` (PR #26 merged). Implemented `I-122` (`D-072`): explicit `start` (when inactive) and `restart` re-read edited units and new `Requires=`/`Wants=` dependencies, validate the graph before mutating, stop with the old definition, swap only `service.unit` in `finalize_stop`, and leave automatic `Restart=` on the cached definition. Verified with `./scripts/ci.sh` and `start_and_restart_pick_up_edited_unit_and_reject_broken_edit`. Next: open/merge PR #27, then Phase 2 (degraded boot + restart-storm audit) and whole-repo code audit (keeping PID 1 tiny, putting UX features in `runixctl`).
+On branch `feat/degraded-boot` from `main` at `dccc69d` (PR #27 `I-122` merged). Implemented Phase 2 degraded boot (`D-073`): `load_units` skips missing/malformed enabled units with loud errors while still entering emergency mode if zero enabled units load, and verified `StartLimiter` + `MAX_RESTART_DELAY` (60s) bounds without touching `state.rs`. Verified with `./scripts/ci.sh` and 2 real PID 1 KVM fault-injection boots (degraded boot + cycle -> emergency shell). Next: open/merge PR #28, then whole-repo code audit (keeping PID 1 tiny, putting UX features in `runixctl`).
 
 ## Current task
 - Goal: complete Phase 1 of the PID 1 audit on its own branch and PR, without combining phases 2-4.
