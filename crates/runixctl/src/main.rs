@@ -948,11 +948,13 @@ fn main() -> ExitCode {
     if let Some(cmd) = &cli.offline {
         return match cmd {
             OfflineCmd::Check {
+                root,
                 unit_dirs,
                 enabled_dir,
                 json,
             } => {
-                let (lines, ok) = offline::run_check(unit_dirs, enabled_dir, *json);
+                let (lines, ok) =
+                    offline::run_check(root.as_deref(), unit_dirs, enabled_dir, *json);
                 for line in lines {
                     println!("{line}");
                 }

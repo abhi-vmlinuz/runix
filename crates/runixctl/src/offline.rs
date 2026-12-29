@@ -40,6 +40,7 @@ impl GraphFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfflineCmd {
     Check {
+        root: Option<PathBuf>,
         unit_dirs: Vec<PathBuf>,
         enabled_dir: PathBuf,
         json: bool,
@@ -57,14 +58,22 @@ pub fn parse_check<I>(args: I) -> Result<Option<OfflineCmd>, String>
 where
     I: IntoIterator<Item = String>,
 {
+    let mut root: Option<PathBuf> = None;
     let mut unit_dirs = Vec::new();
-    let mut enabled_dir = PathBuf::from(paths::ENABLED_DIR);
+    let mut enabled_dir: Option<PathBuf> = None;
     let mut json = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
             "--json" => json = true,
+            "--root" => {
+                let value = it.next().ok_or("--root requires a path")?;
+                if value.is_empty() {
+                    return Err("--root requires a non-empty path".to_string());
+                }
+                root = Some(PathBuf::from(value));
+            }
             "--unit-dir" => {
                 let value = it.next().ok_or("--unit-dir requires a path")?;
                 if value.is_empty() {
@@ -77,15 +86,23 @@ where
                 if value.is_empty() {
                     return Err("--enabled-dir requires a non-empty path".to_string());
                 }
-                enabled_dir = PathBuf::from(value);
+                enabled_dir = Some(PathBuf::from(value));
             }
             other => return Err(format!("unknown check argument: {other}")),
         }
     }
+    let prefix = |abs: &str| -> PathBuf {
+        match &root {
+            Some(base) => base.join(abs.trim_start_matches('/')),
+            None => PathBuf::from(abs),
+        }
+    };
     if unit_dirs.is_empty() {
-        unit_dirs = paths::DEFAULT_UNIT_DIRS.iter().map(PathBuf::from).collect();
+        unit_dirs = paths::DEFAULT_UNIT_DIRS.iter().map(|p| prefix(p)).collect();
     }
+    let enabled_dir = enabled_dir.unwrap_or_else(|| prefix(paths::ENABLED_DIR));
     Ok(Some(OfflineCmd::Check {
+        root,
         unit_dirs,
         enabled_dir,
         json,
@@ -256,15 +273,23 @@ fn load_units(unit_dirs: &[PathBuf], enabled_dir: &Path) -> LoadedUnits {
     }
 }
 
-fn check_exec_path(unit: &Unit, warnings: &mut Vec<Finding>, errors: &mut Vec<Finding>) {
+fn check_exec_path(
+    unit: &Unit,
+    root: Option<&Path>,
+    warnings: &mut Vec<Finding>,
+    errors: &mut Vec<Finding>,
+) {
     let has_condition = !unit.unit.condition_path_exists.is_empty()
         || !unit.unit.condition_path_is_directory.is_empty();
     for cmd in &unit.service.exec_start {
         if !cmd.executable.starts_with('/') {
             continue;
         }
-        let path = Path::new(&cmd.executable);
-        let problem = match std::fs::metadata(path) {
+        let resolved = match root {
+            Some(base) => base.join(cmd.executable.trim_start_matches('/')),
+            None => PathBuf::from(&cmd.executable),
+        };
+        let problem = match std::fs::metadata(&resolved) {
             Ok(meta) if meta.permissions().mode() & 0o111 == 0 => {
                 Some(format!("ExecStart is not executable: {}", cmd.executable))
             }
@@ -291,7 +316,12 @@ fn check_exec_path(unit: &Unit, warnings: &mut Vec<Finding>, errors: &mut Vec<Fi
 }
 
 /// Run `runixctl check`, returning `(lines, exit_ok)`.
-pub fn run_check(unit_dirs: &[PathBuf], enabled_dir: &Path, json: bool) -> (Vec<String>, bool) {
+pub fn run_check(
+    root: Option<&Path>,
+    unit_dirs: &[PathBuf],
+    enabled_dir: &Path,
+    json: bool,
+) -> (Vec<String>, bool) {
     let mut loaded = load_units(unit_dirs, enabled_dir);
     let mut errors = std::mem::take(&mut loaded.errors);
     let mut warnings = std::mem::take(&mut loaded.warnings);
@@ -304,7 +334,7 @@ pub fn run_check(unit_dirs: &[PathBuf], enabled_dir: &Path, json: bool) -> (Vec<
                 message: warn.clone(),
             });
         }
-        check_exec_path(unit, &mut warnings, &mut errors);
+        check_exec_path(unit, root, &mut warnings, &mut errors);
     }
 
     let graph = UnitGraph::from_units(loaded.units.iter().cloned());
@@ -691,7 +721,7 @@ mod tests {
             symlink(units.join(name), enabled.join(name)).unwrap();
         }
 
-        let (lines, ok) = run_check(&[units], &enabled, false);
+        let (lines, ok) = run_check(None, &[units], &enabled, false);
         assert!(!ok, "{lines:?}");
         let joined = lines.join("\n");
         assert!(joined.contains("broken.service"), "{joined}");
@@ -715,13 +745,48 @@ mod tests {
         .unwrap();
         symlink(units.join("good.service"), enabled.join("good.service")).unwrap();
 
-        let (lines, ok) = run_check(&[units], &enabled, true);
+        let (lines, ok) = run_check(None, &[units], &enabled, true);
         assert!(ok, "{lines:?}");
         assert!(lines[0].contains("\"ok\":true"), "{lines:?}");
         assert!(
             lines[0].contains("\"order\":[\"good.service\"]"),
             "{lines:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_with_root_resolves_default_dirs_and_exec_paths() {
+        let (root, _, _) = temp_env("root-override");
+        let sys = root.join("etc/runix/system");
+        let enabled = root.join("etc/runix/enabled");
+        let bin_dir = root.join("usr/local/bin");
+        std::fs::create_dir_all(&sys).unwrap();
+        std::fs::create_dir_all(&enabled).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_bin = bin_dir.join("runix-test-only-bin");
+        std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(
+            sys.join("svc.service"),
+            "[Service]\nExecStart=/usr/local/bin/runix-test-only-bin\n",
+        )
+        .unwrap();
+        symlink(sys.join("svc.service"), enabled.join("svc.service")).unwrap();
+
+        let Some(OfflineCmd::Check {
+            root: parsed_root,
+            unit_dirs,
+            enabled_dir,
+            json,
+        }) = parse_check(["--root".to_string(), root.to_string_lossy().into_owned()]).unwrap()
+        else {
+            panic!("expected OfflineCmd::Check");
+        };
+        let (lines, ok) = run_check(parsed_root.as_deref(), &unit_dirs, &enabled_dir, json);
+        assert!(ok, "{lines:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

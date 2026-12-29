@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `release/prepare-v0.1.4-beta` from `main` at `50ae7e1` (PR #30 `runixctl why` merged). Bumped workspace crates and `packaging/arch/PKGBUILD` to `0.1.4-beta`. Next: `./scripts/ci.sh`, PR #31, cut signed `v0.1.4-beta` release, and patch bare-metal Arch `p6`.
+On branch `feat/runixctl-check-root` from `main` at `2212610` (`v0.1.4-beta` released and verified). Added optional `--root <PATH>` to `runixctl check` (resolving default unit/enabled dirs and absolute `ExecStart=` paths under `<PATH>`), updated `man/runixctl.1` and `docs/CLI.md`, and verified with `./scripts/ci.sh` (`runixctl` 19/19). Next: open/merge PR #32 and bare-metal `p6` testing.
 
 ## Current task
 - Goal: merge PR #29 (`runixctl check` and `runixctl graph`), then build `runixctl why` and `runixctl diff`/`plan`.
