@@ -13,6 +13,122 @@ use std::fmt;
 /// Max length of a request line accepted by the server.
 pub const MAX_REQUEST_LEN: usize = 4096;
 
+/// Version tag identifying a structured `STATUS <unit>` payload (`I-096`).
+pub const STATUS_UNIT_HEADER: &str = "RUNIX-STATUS/1";
+
+/// Structured payload for `STATUS <unit>` responses (I-096, D-070).
+///
+/// Carried inside `Response::Ok(lines)` as tagged, escaped records so
+/// arbitrary service log lines (including newlines, tabs, backslashes, or
+/// strings resembling headings) can never desync framing or inject fields.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnitStatusReport {
+    pub header: String,
+    /// Canonical lowercase state token (`running`, `starting`, `stopping`,
+    /// `stopped`, `failed`).
+    pub state: String,
+    pub state_summary: String,
+    pub unit_line: String,
+    pub process: Vec<String>,
+    pub deps: Vec<(String, String)>,
+    pub recent: Vec<String>,
+}
+
+impl UnitStatusReport {
+    /// Encode this report into tagged wire lines.
+    pub fn encode(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(5 + self.process.len() + self.deps.len() + self.recent.len());
+        out.push(STATUS_UNIT_HEADER.to_string());
+        out.push(format!("header {}", escape_field(&self.header)));
+        out.push(format!("state {}", escape_field(&self.state)));
+        out.push(format!(
+            "state_summary {}",
+            escape_field(&self.state_summary)
+        ));
+        out.push(format!("unit_line {}", escape_field(&self.unit_line)));
+        for line in &self.process {
+            out.push(format!("process {}", escape_field(line)));
+        }
+        for (label, value) in &self.deps {
+            out.push(format!("dep {} {}", escape_field(label), escape_field(value)));
+        }
+        for line in &self.recent {
+            out.push(format!("log {}", escape_field(line)));
+        }
+        out
+    }
+
+    /// Decode tagged wire lines into a `UnitStatusReport`.
+    /// Returns `None` if `lines` does not start with [`STATUS_UNIT_HEADER`].
+    pub fn decode(lines: &[String]) -> Option<Self> {
+        if lines.first().map(String::as_str) != Some(STATUS_UNIT_HEADER) {
+            return None;
+        }
+        let mut report = Self::default();
+        for line in &lines[1..] {
+            if let Some(v) = line.strip_prefix("header ") {
+                report.header = unescape_field(v);
+            } else if let Some(v) = line.strip_prefix("state ") {
+                report.state = unescape_field(v);
+            } else if let Some(v) = line.strip_prefix("state_summary ") {
+                report.state_summary = unescape_field(v);
+            } else if let Some(v) = line.strip_prefix("unit_line ") {
+                report.unit_line = unescape_field(v);
+            } else if let Some(v) = line.strip_prefix("process ") {
+                report.process.push(unescape_field(v));
+            } else if let Some(rest) = line.strip_prefix("dep ") {
+                if let Some((label, value)) = rest.split_once(' ') {
+                    report
+                        .deps
+                        .push((unescape_field(label), unescape_field(value)));
+                }
+            } else if let Some(v) = line.strip_prefix("log ") {
+                report.recent.push(unescape_field(v));
+            }
+        }
+        Some(report)
+    }
+}
+
+fn escape_field(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            ' ' => out.push_str("\\s"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_field(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('0') => out.push('\0'),
+                Some('s') => out.push(' '),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Default control socket path (PID 1).
 pub const DEFAULT_SOCKET: &str = crate::paths::CONTROL_SOCKET;
 

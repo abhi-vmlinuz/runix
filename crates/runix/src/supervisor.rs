@@ -649,7 +649,7 @@ impl Supervisor {
         lines
     }
 
-    /// Detailed, human-readable status lines for one unit.
+    /// Structured status lines for one unit (`RUNIX-STATUS/1`, I-096 / D-070).
     fn unit_status_lines(
         &self,
         service: &Service,
@@ -659,15 +659,7 @@ impl Supervisor {
     ) -> Vec<String> {
         let unit = &service.unit;
         let description = unit.unit.description.as_deref().unwrap_or("-");
-        let mut lines = Vec::new();
-        lines.push(format!(
-            "{} {} — {}",
-            state_glyph(service.state),
-            unit.name,
-            description
-        ));
-        lines.push(format_state_summary(service, now));
-        if inspect_files {
+        let unit_line = if inspect_files {
             let unit_path = self
                 .loader
                 .find_unit_file(&unit.name)
@@ -678,43 +670,43 @@ impl Supervisor {
             } else {
                 "disabled"
             };
-            lines.push(format!("Unit: {unit_path} ({enabled})"));
+            format!("Unit: {unit_path} ({enabled})")
         } else {
-            lines.push(format!("Unit: {} (loaded)", unit.name));
-        }
+            format!("Unit: {} (loaded)", unit.name)
+        };
 
-        lines.push("  Process".to_string());
+        let mut process = Vec::new();
         if let Some(sock) = &unit.socket {
-            lines.push(format!(
-                "    Type: socket · Triggers: {}",
+            process.push(format!(
+                "Type: socket · Triggers: {}",
                 sock.target_service(&unit.name)
             ));
             for addr in &sock.listen_stream {
-                lines.push(format!("    ListenStream: {addr}"));
+                process.push(format!("ListenStream: {addr}"));
             }
             for addr in &sock.listen_datagram {
-                lines.push(format!("    ListenDatagram: {addr}"));
+                process.push(format!("ListenDatagram: {addr}"));
             }
             if let Some(mode) = sock.socket_mode {
-                lines.push(format!("    SocketMode: {mode:04o}"));
+                process.push(format!("SocketMode: {mode:04o}"));
             }
         } else if let Some(timer) = &unit.timer {
-            lines.push(format!(
-                "    Type: timer · Triggers: {}",
+            process.push(format!(
+                "Type: timer · Triggers: {}",
                 timer.target_unit(&unit.name)
             ));
             if let Some(d) = timer.on_boot_sec {
-                lines.push(format!("    OnBootSec: {}", format_interval(d)));
+                process.push(format!("OnBootSec: {}", format_interval(d)));
             }
             if let Some(d) = timer.on_startup_sec {
-                lines.push(format!("    OnStartupSec: {}", format_interval(d)));
+                process.push(format!("OnStartupSec: {}", format_interval(d)));
             }
             if let Some(d) = timer.on_unit_active_sec {
-                lines.push(format!("    OnUnitActiveSec: {}", format_interval(d)));
+                process.push(format!("OnUnitActiveSec: {}", format_interval(d)));
             }
             if let Some(next) = service.timer_next_trigger {
                 let wait = next.saturating_duration_since(now);
-                lines.push(format!("    Next: in {}", format_interval(wait)));
+                process.push(format!("Next: in {}", format_interval(wait)));
             }
         } else {
             let exec = unit
@@ -723,39 +715,39 @@ impl Supervisor {
                 .first()
                 .map(|cmd| cmd.argv.join(" "))
                 .unwrap_or_else(|| "-".to_string());
-            lines.push(format!(
-                "    Type: {} · User: {}:{}",
+            process.push(format!(
+                "Type: {} · User: {}:{}",
                 unit.service.service_type,
                 unit.service.user.as_deref().unwrap_or("root"),
                 unit.service.group.as_deref().unwrap_or("root")
             ));
-            lines.push(format!("    Exec: {exec}"));
+            process.push(format!("Exec: {exec}"));
         }
         if let Some(dir) = &unit.service.working_directory {
-            lines.push(format!("    WorkingDirectory: {dir}"));
+            process.push(format!("WorkingDirectory: {dir}"));
         }
-        lines.push(format!(
-            "    Standard streams: stdin={} stdout={} stderr={}",
+        process.push(format!(
+            "Standard streams: stdin={} stdout={} stderr={}",
             unit.service.standard_input, unit.service.standard_output, unit.service.standard_error
         ));
         if let Some(tty) = &unit.service.tty_path {
-            lines.push(format!("    TTYPath: {tty}"));
+            process.push(format!("TTYPath: {tty}"));
         }
-        lines.push(format!(
-            "    Restart: {} ({}), consecutive restarts: {}",
+        process.push(format!(
+            "Restart: {} ({}), consecutive restarts: {}",
             unit.service.restart,
             format_interval(unit.service.restart_sec),
             service.consecutive_restarts
         ));
-        lines.push(format!(
-            "    Last exit: {}",
+        process.push(format!(
+            "Last exit: {}",
             service
                 .last_exit
                 .map(|exit| exit.describe())
                 .unwrap_or_else(|| "-".to_string())
         ));
         if let Some(cg) = &service.cgroup_dir {
-            lines.push(format!("    Cgroup: {}", cg.display()));
+            process.push(format!("Cgroup: {}", cg.display()));
         }
         let (memory, processes) = if inspect_files {
             read_cgroup_metrics(service)
@@ -766,31 +758,31 @@ impl Supervisor {
         let process_text = processes
             .map(|count| format!("{count} active"))
             .unwrap_or_else(|| "-".to_string());
-        lines.push(format!(
-            "    Memory: {memory_text} · Processes: {process_text}"
+        process.push(format!(
+            "Memory: {memory_text} · Processes: {process_text}"
         ));
 
-        lines.push("  Dependencies".to_string());
-        lines.push(format!(
-            "    Requires: {}",
-            format_unit_list(&unit.unit.requires)
-        ));
-        lines.push(format!("    Wants: {}", format_unit_list(&unit.unit.wants)));
-        lines.push(format!("    After: {}", format_unit_list(&unit.unit.after)));
-        lines.push(format!(
-            "    Before: {}",
-            format_unit_list(&unit.unit.before)
-        ));
+        let deps = vec![
+            ("Requires".to_string(), format_unit_list(&unit.unit.requires)),
+            ("Wants".to_string(), format_unit_list(&unit.unit.wants)),
+            ("After".to_string(), format_unit_list(&unit.unit.after)),
+            ("Before".to_string(), format_unit_list(&unit.unit.before)),
+        ];
 
-        let recent = logs.recent_lines(&unit.name);
-        if !recent.is_empty() {
-            lines.push("  Recent Output".to_string());
-            let start = recent.len().saturating_sub(10);
-            for line in &recent[start..] {
-                lines.push(format!("    │ {line}"));
-            }
+        let all_recent = logs.recent_lines(&unit.name);
+        let start = all_recent.len().saturating_sub(10);
+        let recent = all_recent[start..].to_vec();
+
+        runix_core::protocol::UnitStatusReport {
+            header: format!("{} {} — {}", state_glyph(service.state), unit.name, description),
+            state: service.state.to_string(),
+            state_summary: format_state_summary(service, now),
+            unit_line,
+            process,
+            deps,
+            recent,
         }
-        lines
+        .encode()
     }
 
     /// Take a pending power action requested via the control socket.

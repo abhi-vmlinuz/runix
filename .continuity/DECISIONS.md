@@ -490,3 +490,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Adding `libcap`/seccomp crates or enforcing `ProtectSystem=strict` without `ReadWritePaths=` (which would break upstream units such as `chronyd.service`).
 - Because: Upstream Arch/Fedora units rely on `ReadWritePaths=` and unit directories under `ProtectSystem=strict`, and `MS_REC | MS_PRIVATE` must happen before any bind/remount so host mount propagation is never mutated.
 - Verification: `./scripts/ci.sh` PASSED (`cargo fmt --check`, `cargo clippy -D warnings`, all unit and integration tests including `sandbox_directives_parse_invert_and_reset`, updated `real_units.rs` assertions, and `no_new_privileges_is_enforced_in_child`, static musl build, man pages, completions). Real Arch Linux PID 1 KVM boot (`scripts/virsh-arch-interactive-test.sh` overlay) PASSED with 93ms shutdown and 13ms sync.
+
+## D-070: Structured `STATUS <unit>` wire encoding (`I-096`)
+- Date: 2026-12-29
+- Chose: Add `UnitStatusReport` and `STATUS_UNIT_HEADER` (`RUNIX-STATUS/1`) to `crates/runix-core/src/protocol.rs` (stable). Encode `STATUS <unit>` payloads as tagged escaped lines (`header`, `state`, `state_summary`, `unit_line`, `process`, `dep <label> <value>`, `log`) inside `Response::Ok(lines)`. Escaping covers `\`, `\n`, `\r`, `\0`, and space so `dep` labels split unambiguously and arbitrary service log output can never inject fields or break framing. Update `render_status_unit` in `crates/runixctl/src/main.rs` to decode `UnitStatusReport` directly instead of scraping section headings or `lines[1]`, keeping the exact TTY and piped output format (with plain passthrough fallback if `RUNIX-STATUS/1` is absent).
+- Over: Adding `serde`/`serde_json` or changing the outer `Request`/`Response` framing used by every other command.
+- Because: Zero extra dependencies keeps the static musl binaries tiny, avoids touching unaffected commands (`BLAME`, `START`, `STOP`, etc.), and completely removes brittle string scraping between `runix` and `runixctl`.
+- Verification: pending `./scripts/ci.sh`.

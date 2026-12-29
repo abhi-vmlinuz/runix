@@ -333,113 +333,103 @@ fn style_header_with_color(line: &str, color_code: &str) -> String {
     format!("{color_code}{glyph}\x1b[0m \x1b[1m{unit}\x1b[0m{tail}")
 }
 
-fn dependency_is_empty(line: &str) -> bool {
-    line.trim_end().ends_with(": -")
-}
-
-/// Render a detailed `STATUS <unit>` response.
+/// Render a detailed `STATUS <unit>` response from the structured
+/// `RUNIX-STATUS/1` payload (I-096, D-070).
 ///
+/// Falls back to plain passthrough if the server sends unstructured lines.
 /// When `color` is false (stdout is not a TTY), no ANSI escapes are produced
 /// and any pre-existing ANSI in server lines is stripped. Empty dependency
 /// fields are hidden unless `all` is true.
 pub fn render_status_unit(lines: &[String], all: bool, color: bool) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let state = lines
-        .get(1)
-        .and_then(|line| line.split_whitespace().next())
-        .unwrap_or("");
-    let color_code = state_color(state);
-    let mut i = 0;
-    while i < lines.len() {
-        let line = &lines[i];
-        if i == 0 {
-            if color {
-                out.push(style_header_with_color(
-                    line,
-                    if color_code.is_empty() {
-                        "\x1b[0m"
-                    } else {
-                        color_code
-                    },
-                ));
-            } else {
-                out.push(strip_ansi(line));
-            }
-            i += 1;
-            continue;
-        }
-        if line == "  Process" {
-            out.push(String::new());
-            out.push(if color {
-                "\x1b[1m  Process\x1b[0m".to_string()
-            } else {
-                "  Process".to_string()
-            });
-            i += 1;
-            while i < lines.len() && lines[i].starts_with("    ") {
-                out.push(if color {
-                    lines[i].clone()
-                } else {
-                    strip_ansi(&lines[i])
-                });
-                i += 1;
-            }
-            continue;
-        }
-        if line == "  Dependencies" {
-            let mut children = Vec::new();
-            let mut j = i + 1;
-            while j < lines.len() && lines[j].starts_with("    ") {
-                children.push(lines[j].clone());
-                j += 1;
-            }
-            let visible: Vec<String> = if all {
-                children
-            } else {
-                children
-                    .into_iter()
-                    .filter(|line| !dependency_is_empty(line))
-                    .collect()
-            };
-            if !visible.is_empty() {
-                out.push(String::new());
-                out.push(if color {
-                    "\x1b[1m  Dependencies\x1b[0m".to_string()
-                } else {
-                    "  Dependencies".to_string()
-                });
-                for child in visible {
-                    out.push(if color { child } else { strip_ansi(&child) });
-                }
-            }
-            i = j;
-            continue;
-        }
-        if line == "  Recent Output" {
-            out.push(String::new());
-            out.push(if color {
-                "\x1b[1m  Recent Output\x1b[0m".to_string()
-            } else {
-                "  Recent Output".to_string()
-            });
-            i += 1;
-            while i < lines.len() && lines[i].starts_with("    │ ") {
-                let rest = lines[i].strip_prefix("    │ ").unwrap_or("");
+    let Some(report) = runix_core::protocol::UnitStatusReport::decode(lines) else {
+        return lines
+            .iter()
+            .map(|line| {
                 if color {
-                    out.push(format!("    \x1b[2m│\x1b[0m {rest}"));
+                    line.clone()
                 } else {
-                    out.push(format!("    │ {rest}"));
+                    strip_ansi(line)
                 }
-                i += 1;
-            }
-            continue;
-        }
+            })
+            .collect();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let color_code = state_color(&report.state);
+    if !report.header.is_empty() {
         out.push(if color {
-            line.clone()
+            style_header_with_color(
+                &report.header,
+                if color_code.is_empty() {
+                    "\x1b[0m"
+                } else {
+                    color_code
+                },
+            )
         } else {
-            strip_ansi(line)
+            strip_ansi(&report.header)
         });
-        i += 1;
+    }
+    if !report.state_summary.is_empty() {
+        out.push(if color {
+            report.state_summary
+        } else {
+            strip_ansi(&report.state_summary)
+        });
+    }
+    if !report.unit_line.is_empty() {
+        out.push(if color {
+            report.unit_line
+        } else {
+            strip_ansi(&report.unit_line)
+        });
+    }
+    if !report.process.is_empty() {
+        out.push(String::new());
+        out.push(if color {
+            "\x1b[1m  Process\x1b[0m".to_string()
+        } else {
+            "  Process".to_string()
+        });
+        for item in report.process {
+            let line = format!("    {item}");
+            out.push(if color { line } else { strip_ansi(&line) });
+        }
+    }
+    let visible_deps: Vec<(String, String)> = if all {
+        report.deps
+    } else {
+        report
+            .deps
+            .into_iter()
+            .filter(|(_, value)| value != "-")
+            .collect()
+    };
+    if !visible_deps.is_empty() {
+        out.push(String::new());
+        out.push(if color {
+            "\x1b[1m  Dependencies\x1b[0m".to_string()
+        } else {
+            "  Dependencies".to_string()
+        });
+        for (label, value) in visible_deps {
+            let line = format!("    {label}: {value}");
+            out.push(if color { line } else { strip_ansi(&line) });
+        }
+    }
+    if !report.recent.is_empty() {
+        out.push(String::new());
+        out.push(if color {
+            "\x1b[1m  Recent Output\x1b[0m".to_string()
+        } else {
+            "  Recent Output".to_string()
+        });
+        for item in report.recent {
+            if color {
+                out.push(format!("    \x1b[2m│\x1b[0m {item}"));
+            } else {
+                out.push(format!("    │ {}", strip_ansi(&item)));
+            }
+        }
     }
     out
 }
