@@ -7,6 +7,8 @@
 * **Core Goal:** Combine the low overhead, determinism, and simplicity of **`runit`**, **`s6`**, and **`dinit`** with native support for standard **`systemd` `.service` unit files**—eliminating D-Bus dependencies, binary logging formats, and monolithic bloat.
 * **Unix Policy ("Do One Thing Well"):** `runix` strictly handles PID 1 initialization, process supervision, dependency resolution, and lifecycle management. Networking (`dhcpcd`/`iwd`), user sessions (`seatd`/`elogind`), and log rotation are delegated to dedicated external daemons.
 
+> "An init system should be designed under the assumption that something will eventually fail. A missing service, malformed configuration, failed mount or unexpected kernel argument should not render the entire machine inaccessible."
+
 ---
 
 ## 2. Architectural Pillars (Borrowed Design Patterns)

@@ -8,6 +8,7 @@
 mod cgroups;
 mod children;
 mod control;
+mod emergency;
 mod epoll_tokens;
 mod event_loop;
 mod log;
@@ -34,23 +35,26 @@ fn main() -> ExitCode {
     panic_guard::install(mode);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cfg = match Config::parse(args) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            log::error(format_args!("{err}"));
-            if mode != RunMode::Pid1 {
+    let (cfg, ignored_args) = match mode {
+        RunMode::Pid1 => Config::parse_pid1(args),
+        RunMode::Subreaper => match Config::parse(args) {
+            Ok(cfg) => (cfg, Vec::new()),
+            Err(err) => {
+                log::error(format_args!("{err}"));
                 eprint!("{HELP}");
+                return ExitCode::from(2);
             }
-            return exit_or_park_in_pid1(mode, 2);
-        }
+        },
     };
-    if cfg.help {
-        print!("{HELP}");
-        return exit_or_park_in_pid1(mode, 0);
-    }
-    if cfg.version {
-        println!("runix {VERSION}");
-        return exit_or_park_in_pid1(mode, 0);
+    if mode == RunMode::Subreaper {
+        if cfg.help {
+            print!("{HELP}");
+            return ExitCode::from(0);
+        }
+        if cfg.version {
+            println!("runix {VERSION}");
+            return ExitCode::from(0);
+        }
     }
 
     log::info(format_args!(
@@ -64,12 +68,21 @@ fn main() -> ExitCode {
             } else {
                 log::info(format_args!("stage 1: mounting early filesystems"));
                 if let Err(err) = mounts::mount_early() {
-                    log::error(format_args!("{err}"));
-                    return exit_or_park_in_pid1(mode, 1);
+                    emergency::enter(&format!("early mount failed: {err}"));
                 }
             }
             // /run is now mounted (tmpfs); open the persistent log sink.
             log::init_file(mode);
+            if cfg.help || cfg.version {
+                log::warn(format_args!(
+                    "ignoring --help/--version in PID 1 mode; continuing boot"
+                ));
+            }
+            for arg in &ignored_args {
+                log::warn(format_args!(
+                    "ignoring non-unit kernel cmdline argument: {arg}"
+                ));
+            }
         }
         RunMode::Subreaper => {
             log::init_file(mode);
@@ -82,7 +95,7 @@ fn main() -> ExitCode {
                     "PR_SET_CHILD_SUBREAPER failed: {}",
                     std::io::Error::last_os_error()
                 ));
-                return exit_or_park_in_pid1(mode, 1);
+                return ExitCode::from(1);
             }
             log::info(format_args!("PR_SET_CHILD_SUBREAPER enabled"));
         }
@@ -96,35 +109,18 @@ fn main() -> ExitCode {
     }
 
     match event_loop::run(&cfg, mode) {
-        Ok(code) => exit_or_park_in_pid1(mode, code),
+        Ok(code) => {
+            if mode == RunMode::Pid1 {
+                emergency::enter(&format!("event loop exited unexpectedly (code {code})"));
+            }
+            ExitCode::from(code)
+        }
         Err(err) => {
+            if mode == RunMode::Pid1 {
+                emergency::enter(&err.to_string());
+            }
             log::error(format_args!("fatal: {err}"));
-            exit_or_park_in_pid1(mode, 1)
+            ExitCode::from(1)
         }
     }
-}
-
-/// Return normally in subreaper mode, but never return in PID 1 mode.
-///
-/// Exiting PID 1 makes the kernel panic with "Attempted to kill init", so any
-/// fatal path in PID 1 logs and parks forever instead.
-fn exit_or_park_in_pid1(mode: RunMode, code: u8) -> ExitCode {
-    if mode == RunMode::Pid1 {
-        log::error(format_args!(
-            "fatal error in PID 1; syncing and rebooting in 5s"
-        ));
-        unsafe {
-            libc::sync();
-        }
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        if let Err(err) = rustix::system::reboot(rustix::system::RebootCommand::Restart) {
-            log::error(format_args!(
-                "emergency reboot failed ({err}); parking forever instead of panicking the kernel"
-            ));
-        }
-        loop {
-            std::thread::park();
-        }
-    }
-    ExitCode::from(code)
 }

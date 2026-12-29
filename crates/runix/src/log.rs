@@ -25,7 +25,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Mutex, OnceLock};
 
 const LEVEL_DEBUG: u8 = 0;
 const LEVEL_INFO: u8 = 1;
@@ -207,6 +207,71 @@ pub fn error(args: Arguments<'_>) {
     }
 }
 
+/// Write an emergency line bypassing `LOG_LEVEL` (including `quiet`).
+///
+/// Writes best-effort to the persistent log file (using `try_lock` so panic
+/// hooks cannot deadlock), `/dev/kmsg` with `<2>` (LOG_CRIT), and the console
+/// (falling back to opening `/dev/console` directly).
+pub fn emergency(args: Arguments<'_>) {
+    let mut line = String::with_capacity(160);
+    line.push_str("runix: emergency: ");
+    let _ = std::fmt::write(&mut line, args);
+    line.push('\n');
+    write_emergency_raw(&line);
+}
+
+/// Write a pre-formatted emergency line without taking blocking locks.
+pub fn emergency_raw(line: &str) {
+    write_emergency_raw(line);
+}
+
+fn write_emergency_raw(line: &str) {
+    let bytes = line.as_bytes();
+    let mut wrote_console = false;
+    if let Some(out) = console() {
+        match out {
+            Console::File(file) => {
+                let mut file = file;
+                wrote_console = file.write(bytes).is_ok();
+            }
+            Console::Socket(file) => {
+                let n = unsafe {
+                    libc::send(
+                        file.as_raw_fd(),
+                        bytes.as_ptr().cast(),
+                        bytes.len(),
+                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                    )
+                };
+                wrote_console = n >= 0;
+            }
+        }
+    }
+    if !wrote_console
+        && let Ok(mut console) = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open("/dev/console")
+    {
+        let _ = console.write(bytes);
+    }
+    if let Ok(mut kmsg) = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open("/dev/kmsg")
+    {
+        let mut buf = Vec::with_capacity(bytes.len() + 3);
+        buf.extend_from_slice(b"<2>");
+        buf.extend_from_slice(bytes);
+        let _ = kmsg.write(&buf);
+    }
+    if let Ok(mut guard) = LOG_FILE.try_lock()
+        && let Some(sink) = guard.as_mut()
+    {
+        sink.write_line(line);
+    }
+}
+
 /// Write one service log line: `runix: <unit>: <message>`.
 pub fn service(unit: &str, message: &str) {
     let to_console = enabled(LEVEL_INFO);
@@ -247,18 +312,36 @@ fn open_console() -> Option<Console> {
     if kind.is_file() {
         return Some(Console::File(stderr));
     }
+    // Reopen independently so O_NONBLOCK does not leak onto the caller's stderr.
+    // Before /proc is mounted in PID 1 (no initramfs), /proc/self/fd/2 does not
+    // exist yet; fall back to /dev/console directly.
     OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open("/proc/self/fd/2")
+        .or_else(|_| {
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open("/dev/console")
+        })
         .ok()
         .map(Console::File)
 }
 
-static CONSOLE: LazyLock<Option<Console>> = LazyLock::new(open_console);
+static CONSOLE: OnceLock<Console> = OnceLock::new();
+
+fn console() -> Option<&'static Console> {
+    if let Some(out) = CONSOLE.get() {
+        return Some(out);
+    }
+    let opened = open_console()?;
+    let _ = CONSOLE.set(opened);
+    CONSOLE.get()
+}
 
 fn write_atomic(line: &str, to_console: bool) {
-    if to_console && let Some(out) = CONSOLE.as_ref() {
+    if to_console && let Some(out) = console() {
         let bytes = line.as_bytes();
         match out {
             Console::File(file) => {

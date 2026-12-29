@@ -497,3 +497,15 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Adding `serde`/`serde_json` or changing the outer `Request`/`Response` framing used by every other command.
 - Because: Zero extra dependencies keeps the static musl binaries tiny, avoids touching unaffected commands (`BLAME`, `START`, `STOP`, etc.), and completely removes brittle string scraping between `runix` and `runixctl`.
 - Verification: `./scripts/ci.sh` PASSED (`cargo fmt --check`, `cargo clippy -D warnings`, all unit and integration tests including `unit_status_report_roundtrip_escapes_delimiters_and_newlines` and updated `control.rs`/`supervisor.rs`/`runixctl` tests, static musl build, man pages, completions).
+
+## D-071: PID 1 kernel cmdline isolation, emergency mode, and early console fallback (`I-120`, `I-121`)
+- Date: 2026-12-29
+- Chose:
+  - Add `Config::parse_pid1` in `crates/runix-core/src/cli.rs` so PID 1 never treats unrecognized bare kernel cmdline words (e.g. `splash`, `rhgb`, `single`) or unknown flags as service units or fatal errors; warnings are logged after `log::init_file`. Keep `Config::parse` unchanged for subreaper mode.
+  - Replace unconditional 5s auto-reboot (`main.rs` / `I-032`) and unconditional `PowerOff` (`panic_guard.rs`) with `crates/runix/src/emergency.rs`: `sync()`, print diagnostics via `log::emergency` (bypassing `runix.log_level=quiet`, writing to console + `/dev/kmsg` + log file via `try_lock`), best-effort `plymouth quit` (2s bounded wait) if present, spawn `/sbin/sulogin` (fallback `/bin/sh`) with unblocked signals on `/dev/console`, and loop reaping zombies until manual `reboot -f`/`poweroff -f`/SysRq (or park if no working shell). Explicit auto-action is opt-in via `runix.on_fatal=emergency|park|reboot|poweroff`.
+  - Fix `log::CONSOLE` (`I-121`) to use `OnceLock<Console>` with `/dev/console` fallback when `/proc/self/fd/2` does not exist before `mount_early()`.
+  - Return `io::Error::other(...)` with the exact startup error message from `event_loop::run` in PID 1 mode instead of anonymous `Ok(1)`.
+  - Add the user's resilience motto to `Overview.md` (with explicit user approval for the frozen file).
+- Over: Special-casing `splash` only, keeping blind auto-reboot on fatal PID 1 errors, building a custom auth/policy-engine hierarchy, or coupling Plymouth deeply into PID 1.
+- Because: Persistent errors under blind auto-reboot cause unrecoverable bootloops, and `runix.log_level=quiet` hid the fatal error completely on screen.
+- Verification: `./scripts/ci.sh` PASSED (`runix` 65, `runix-core` 90, `real_units` 10, `runixctl` 14 + integration tests, static musl build, man pages, completions). Real PID 1 KVM fault-injection tests on `target/rootfs.qcow2` overlays passed: (1) `splash rhgb bogusarg runix.log_file=/nonexistent/nope/runix.log` logged all 3 warnings and booted cleanly (`stopped all services in 12ms`), (2) missing enabled unit with `runix.log_level=quiet` printed emergency reason and spawned `/sbin/sulogin` (no reboot after 12s), (3) `runix.on_fatal=park` printed reason to console + kmsg and parked, (4) missing shells parked cleanly with no kernel panic.
