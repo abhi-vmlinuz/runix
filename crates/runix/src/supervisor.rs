@@ -4082,15 +4082,32 @@ pub fn load_units(
     if !enabled.is_empty() {
         let mut units = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut errors: Vec<String> = Vec::new();
         let mut queue: VecDeque<String> = enabled.into_iter().collect();
         while let Some(name) = queue.pop_front() {
-            let canonical = request_unit_name(&name)?;
+            let canonical = match request_unit_name(&name) {
+                Ok(canonical) => canonical,
+                Err(err) => {
+                    let msg = format!("{name}: {err}");
+                    log::error(format_args!("skipping invalid enabled unit: {msg}"));
+                    errors.push(msg);
+                    continue;
+                }
+            };
             if !seen.insert(canonical.clone()) {
                 continue;
             }
-            let unit = loader
-                .load(&canonical)
-                .map_err(|err| format!("{canonical}: {err}"))?;
+            let unit = match loader.load(&canonical) {
+                Ok(unit) => unit,
+                Err(err) => {
+                    let msg = format!("{canonical}: {err}");
+                    log::error(format_args!(
+                        "skipping missing or malformed unit (degraded boot): {msg}"
+                    ));
+                    errors.push(msg);
+                    continue;
+                }
+            };
             for dep in unit.unit.requires.iter().chain(unit.unit.wants.iter()) {
                 if (dep.ends_with(".service")
                     || dep.ends_with(".socket")
@@ -4102,6 +4119,20 @@ pub fn load_units(
                 }
             }
             units.push(unit);
+        }
+        if units.is_empty() {
+            let reason = errors
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "no enabled units could be loaded".to_string());
+            return Err(reason);
+        }
+        if !errors.is_empty() {
+            log::warn(format_args!(
+                "degraded boot: skipped {} broken/missing unit(s); continuing with {} unit(s)",
+                errors.len(),
+                units.len()
+            ));
         }
         return Ok(units);
     }
@@ -5166,5 +5197,83 @@ mod tests {
         sup.begin_stop("tick.timer", &mut rt, Duration::from_secs(1), now);
         assert_eq!(sup.services["tick.timer"].state, ServiceState::Stopped);
         assert_eq!(sup.services["tick.timer"].timer_next_trigger, None);
+    }
+
+    #[test]
+    fn load_units_skips_missing_and_malformed_enabled_units_when_others_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "runix-degraded-load-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let unit_dir = dir.join("units");
+        let enabled_dir = dir.join("enabled");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::create_dir_all(&enabled_dir).unwrap();
+
+        std::fs::write(
+            unit_dir.join("good.service"),
+            "[Service]\nType=oneshot\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        std::fs::write(unit_dir.join("broken.service"), "[Service\nnot valid").unwrap();
+        symlink(
+            unit_dir.join("good.service"),
+            enabled_dir.join("good.service"),
+        )
+        .unwrap();
+        symlink(
+            unit_dir.join("broken.service"),
+            enabled_dir.join("broken.service"),
+        )
+        .unwrap();
+        symlink(
+            unit_dir.join("missing.service"),
+            enabled_dir.join("missing.service"),
+        )
+        .unwrap();
+
+        let loaded = load_units(
+            &UnitLoader::new(vec![unit_dir]),
+            &Config::default(),
+            &enabled_dir,
+        )
+        .unwrap();
+        let names: Vec<&str> = loaded.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, vec!["good.service"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_units_errors_when_all_enabled_units_fail() {
+        let dir = std::env::temp_dir().join(format!(
+            "runix-all-bad-load-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let unit_dir = dir.join("units");
+        let enabled_dir = dir.join("enabled");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::create_dir_all(&enabled_dir).unwrap();
+
+        symlink(
+            unit_dir.join("missing.service"),
+            enabled_dir.join("missing.service"),
+        )
+        .unwrap();
+        let err = load_units(
+            &UnitLoader::new(vec![unit_dir]),
+            &Config::default(),
+            &enabled_dir,
+        )
+        .unwrap_err();
+        assert!(err.contains("missing.service"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
