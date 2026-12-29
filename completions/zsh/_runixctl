@@ -20,6 +20,7 @@ _runixctl() {
         'status:Show all units or detailed status for one unit'
         'blame:Show unit activation times, slowest first'
         'why:Explain why units started, failed, skipped, or are blocked'
+        'watch:Stream live unit state transitions'
         'check:Validate enabled units, binaries, and graph offline'
         'graph:Export dependency graph offline (ascii, dot, mermaid, json)'
         'start:Start a unit'
@@ -54,6 +55,9 @@ _runixctl() {
                     ;;
                 why)
                     _arguments '--failed[Filter to failed, blocked, or skipped units]' '--json[Emit JSON output]' '1:unit:_runixctl_units'
+                    ;;
+                watch)
+                    _arguments '--json[Emit NDJSON event stream]'
                     ;;
                 check)
                     _arguments '--root=[Resolve paths under root]:dir:_directories' '*--unit-dir=[Unit directory]:dir:_directories' '--enabled-dir=[Enabled directory]:dir:_directories' '--json[Emit JSON output]'
