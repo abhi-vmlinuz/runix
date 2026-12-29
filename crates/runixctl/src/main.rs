@@ -918,6 +918,20 @@ fn render_why(
     out
 }
 
+fn write_lines(lines: &[String]) -> ExitCode {
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        if let Err(err) = writeln!(out, "{line}") {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("runixctl: write error: {err}");
+            return ExitCode::from(1);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let mut raw_args = std::env::args();
     let argv0 = raw_args.next().unwrap_or_else(|| "runixctl".to_string());
@@ -955,8 +969,9 @@ fn main() -> ExitCode {
             } => {
                 let (lines, ok) =
                     offline::run_check(root.as_deref(), unit_dirs, enabled_dir, *json);
-                for line in lines {
-                    println!("{line}");
+                let write_code = write_lines(&lines);
+                if write_code != ExitCode::SUCCESS {
+                    return write_code;
                 }
                 if ok {
                     ExitCode::SUCCESS
@@ -970,12 +985,7 @@ fn main() -> ExitCode {
                 format,
                 root,
             } => match offline::run_graph(unit_dirs, enabled_dir, *format, root.as_deref()) {
-                Ok(lines) => {
-                    for line in lines {
-                        println!("{line}");
-                    }
-                    ExitCode::SUCCESS
-                }
+                Ok(lines) => write_lines(&lines),
                 Err(err) => {
                     eprintln!("runixctl: {err}");
                     ExitCode::from(1)
@@ -1019,8 +1029,9 @@ fn main() -> ExitCode {
                 _ if color => lines,
                 _ => lines.into_iter().map(|line| strip_ansi(&line)).collect(),
             };
-            for line in lines {
-                println!("{line}");
+            let write_code = write_lines(&lines);
+            if write_code != ExitCode::SUCCESS {
+                return write_code;
             }
             if cli.now
                 && let Request::Enable(unit) = request
@@ -1028,14 +1039,12 @@ fn main() -> ExitCode {
                 let start_req = Request::Start(unit.clone());
                 return match send_request(&cli.socket, &start_req) {
                     Ok(Response::Ok(start_lines)) => {
-                        for line in start_lines {
-                            if color {
-                                println!("{line}");
-                            } else {
-                                println!("{}", strip_ansi(&line));
-                            }
-                        }
-                        ExitCode::SUCCESS
+                        let out_lines: Vec<String> = if color {
+                            start_lines
+                        } else {
+                            start_lines.into_iter().map(|l| strip_ansi(&l)).collect()
+                        };
+                        write_lines(&out_lines)
                     }
                     Ok(Response::Err(message)) => {
                         eprintln!("runixctl: {message}");

@@ -3,11 +3,11 @@
 _runixctl_units() {
     {
         if command -v runixctl >/dev/null 2>&1; then
-            runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}'
+            runixctl status 2>/dev/null | awk '$1 ~ /\.(service|socket|timer)$/ {print $1}'
         fi
         for dir in /etc/runix/system /run/runix/system /usr/lib/runix/system \
                    /etc/systemd/system /run/systemd/system /usr/lib/systemd/system; do
-            [ -d "$dir" ] && find "$dir" -maxdepth 1 -name '*.service' -printf '%f\n' 2>/dev/null
+            [ -d "$dir" ] && find "$dir" -maxdepth 1 \( -name '*.service' -o -name '*.socket' -o -name '*.timer' \) -printf '%f\n' 2>/dev/null
         done
     } | grep -v '@' | sort -u
 }
@@ -17,19 +17,25 @@ _runixctl() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    opts="-h --help -V --version --all --now --socket"
-    commands="status blame start stop restart enable disable cat override poweroff reboot halt shutdown"
+    opts="-h --help -V --version --all --now --failed --json --root --format --unit-dir --enabled-dir --socket"
+    commands="status blame why check graph start stop restart reload enable disable cat override poweroff reboot halt shutdown notify"
 
-    if [[ "$prev" == "--socket" ]]; then
-        COMPREPLY=( $(compgen -f -- "$cur") )
-        return 0
-    fi
+    case "$prev" in
+        --socket|--root|--unit-dir|--enabled-dir)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        --format)
+            COMPREPLY=( $(compgen -W "ascii dot mermaid json" -- "$cur") )
+            return 0
+            ;;
+    esac
 
     cmd=""
     i=1
     while [[ $i -lt $COMP_CWORD ]]; do
         case "${COMP_WORDS[i]}" in
-            --socket) i=$((i + 2)); continue ;;
+            --socket|--root|--format|--unit-dir|--enabled-dir) i=$((i + 2)); continue ;;
             -*) i=$((i + 1)); continue ;;
             *) cmd="${COMP_WORDS[i]}"; break ;;
         esac
@@ -44,13 +50,23 @@ _runixctl() {
         return 0
     fi
 
+    if [[ "$cur" == -* ]]; then
+        case "$cmd" in
+            status) COMPREPLY=( $(compgen -W "--all --socket -h --help" -- "$cur") ) ;;
+            why) COMPREPLY=( $(compgen -W "--failed --json --socket -h --help" -- "$cur") ) ;;
+            check) COMPREPLY=( $(compgen -W "--root --unit-dir --enabled-dir --json -h --help" -- "$cur") ) ;;
+            graph) COMPREPLY=( $(compgen -W "--format --unit-dir --enabled-dir -h --help" -- "$cur") ) ;;
+            enable) COMPREPLY=( $(compgen -W "--now --socket -h --help" -- "$cur") ) ;;
+            notify) COMPREPLY=( $(compgen -W "--ready --reloading --stopping --status= --mainpid= -h --help" -- "$cur") ) ;;
+            shutdown) COMPREPLY=( $(compgen -W "-h -P -H -r --no-wall --help" -- "$cur") ) ;;
+            *) COMPREPLY=( $(compgen -W "$opts" -- "$cur") ) ;;
+        esac
+        return 0
+    fi
+
     case "$cmd" in
-        status|start|stop|restart|enable|disable|cat|override)
+        status|why|graph|start|stop|restart|reload|enable|disable|cat|override)
             COMPREPLY=( $(compgen -W "$(_runixctl_units)" -- "$cur") )
-            return 0
-            ;;
-        *)
-            COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
             return 0
             ;;
     esac

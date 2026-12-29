@@ -940,6 +940,13 @@ impl Supervisor {
     /// Queue every loaded unit to start and start whatever is ready.
     pub fn start_initial(&mut self, rt: &mut Runtime, now: Instant) {
         self.pending_starts = self.order.iter().cloned().collect();
+        for name in &self.order {
+            if let Some(service) = self.services.get_mut(name)
+                && service.last_reason.is_none()
+            {
+                service.last_reason = Some("started at boot".to_string());
+            }
+        }
         self.advance_starts(rt, now);
     }
 
@@ -1320,6 +1327,7 @@ impl Supervisor {
             if let Some(svc) = self.services.get_mut(&dep) {
                 svc.stop_requested = false;
                 svc.restart_deadline = None;
+                svc.last_reason = Some("socket-activated".to_string());
             }
             self.pending_starts.insert(dep);
         }
@@ -1441,7 +1449,41 @@ impl Supervisor {
     }
 
     fn why_reason_for(&self, service: &Service) -> String {
+        let dur_suffix = || {
+            service
+                .activation_duration
+                .map(|d| format!(" ({})", format_duration_human(d)))
+                .unwrap_or_default()
+        };
+        if service.state == ServiceState::Running {
+            let origin = service.last_reason.as_deref().unwrap_or("active");
+            return if let Some(dur) = service.activation_duration {
+                format!("{origin} (active, {})", format_duration_human(dur))
+            } else if origin == "active" {
+                "active".to_string()
+            } else {
+                format!("{origin} (active)")
+            };
+        }
         if let Some(reason) = &service.last_reason {
+            if reason == "oneshot completed cleanly" {
+                return format!("{reason}{}", dur_suffix());
+            }
+            if matches!(
+                reason.as_str(),
+                "started at boot"
+                    | "started by control request"
+                    | "restarted by control request"
+                    | "socket-activated"
+            ) && service.state == ServiceState::Stopped
+            {
+                if service.unit.service.service_type == ServiceType::Oneshot {
+                    return format!("oneshot completed cleanly{}", dur_suffix());
+                }
+                if let Some(exit) = service.last_exit {
+                    return format!("{reason}; {}{}", exit.describe(), dur_suffix());
+                }
+            }
             return reason.clone();
         }
         if matches!(service.state, ServiceState::Stopped | ServiceState::Failed) {
@@ -1460,7 +1502,7 @@ impl Supervisor {
             return exit.describe();
         }
         match service.state {
-            ServiceState::Running => "running".to_string(),
+            ServiceState::Running => "active".to_string(),
             ServiceState::Starting => "starting".to_string(),
             ServiceState::Stopping => "stopping".to_string(),
             ServiceState::Stopped => "not started".to_string(),
@@ -1597,6 +1639,7 @@ impl Supervisor {
                     if let Some(service) = self.services.get_mut(&dep) {
                         service.stop_requested = false;
                         service.restart_deadline = None;
+                        service.last_reason = Some("started by control request".to_string());
                     }
                     self.pending_starts.insert(dep);
                 }
@@ -3648,7 +3691,11 @@ fn handle_service_exit(service: &mut Service, now: Instant, successful: bool) {
         }
         set_state(service, ServiceState::Stopped);
         if service.last_reason.is_none() {
-            service.last_reason = Some("exited cleanly".to_string());
+            if service.unit.service.service_type == ServiceType::Oneshot {
+                service.last_reason = Some("oneshot completed cleanly".to_string());
+            } else {
+                service.last_reason = Some("exited cleanly".to_string());
+            }
         }
         log::info(format_args!("{name}: stopped"));
     } else {

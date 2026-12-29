@@ -4,11 +4,11 @@ _runixctl_units() {
     local -a units dir
     units=(${(f)"$({
         if (( $+commands[runixctl] )); then
-            runixctl status 2>/dev/null | awk '$1 ~ /\.service$/ {print $1}'
+            runixctl status 2>/dev/null | awk '$1 ~ /\.(service|socket|timer)$/ {print $1}'
         fi
         for dir in /etc/runix/system /run/runix/system /usr/lib/runix/system \
                    /etc/systemd/system /run/systemd/system /usr/lib/systemd/system; do
-            [[ -d $dir ]] && find $dir -maxdepth 1 -name '*.service' -printf '%f\n' 2>/dev/null
+            [[ -d $dir ]] && find $dir -maxdepth 1 \( -name '*.service' -o -name '*.socket' -o -name '*.timer' \) -printf '%f\n' 2>/dev/null
         done
     } | grep -v '@' | sort -u)"})
     compadd -a units
@@ -19,15 +19,22 @@ _runixctl() {
     commands=(
         'status:Show all units or detailed status for one unit'
         'blame:Show unit activation times, slowest first'
+        'why:Explain why units started, failed, skipped, or are blocked'
+        'check:Validate enabled units, binaries, and graph offline'
+        'graph:Export dependency graph offline (ascii, dot, mermaid, json)'
         'start:Start a unit'
         'stop:Stop a unit'
         'restart:Stop then start a unit'
+        'reload:Run ExecReload= for a running unit'
         'enable:Enable a unit'
         'disable:Disable a unit'
         'cat:Print the resolved unit text (base + drop-ins)'
         'override:Copy the resolved unit into the native override directory'
         'poweroff:Power off the machine or exit the supervisor'
         'reboot:Reboot the machine or exit the supervisor'
+        'halt:Alias for poweroff'
+        'shutdown:Immediate shutdown (-h/-P/-H poweroff, -r reboot)'
+        'notify:Send sd_notify datagram to NOTIFY_SOCKET'
     )
     _arguments -C -s \
         '(-h --help)'{-h,--help}'[Show help and exit]' \
@@ -45,7 +52,16 @@ _runixctl() {
                 enable)
                     _arguments '--now[Start the unit after enabling]' '1:unit:_runixctl_units'
                     ;;
-                status|start|stop|restart|disable|cat|override)
+                why)
+                    _arguments '--failed[Filter to failed, blocked, or skipped units]' '--json[Emit JSON output]' '1:unit:_runixctl_units'
+                    ;;
+                check)
+                    _arguments '--root=[Resolve paths under root]:dir:_directories' '*--unit-dir=[Unit directory]:dir:_directories' '--enabled-dir=[Enabled directory]:dir:_directories' '--json[Emit JSON output]'
+                    ;;
+                graph)
+                    _arguments '--format=[Output format]:format:(ascii dot mermaid json)' '*--unit-dir=[Unit directory]:dir:_directories' '--enabled-dir=[Enabled directory]:dir:_directories' '1:unit:_runixctl_units'
+                    ;;
+                status|start|stop|restart|reload|disable|cat|override)
                     _runixctl_units
                     ;;
             esac
