@@ -243,13 +243,13 @@ fn dbus_broker_unit_parses_and_maps_notify_reload() {
         runix_core::units::ProtectSystem::Full
     );
     assert!(unit.service.private_tmp);
+    assert!(unit.service.private_devices);
     for expected in [
         "DefaultDependencies",
         "Conflicts",
         "Sockets",
         "OOMScoreAdjust",
         "LimitNOFILE",
-        "PrivateDevices",
         "[Install] Alias",
     ] {
         assert!(
