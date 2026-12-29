@@ -28,7 +28,7 @@ pub struct Identity {
 #[derive(Debug)]
 struct UserEntry {
     uid: u32,
-    gid: u32,
+    gid: Option<u32>,
     name: String,
 }
 
@@ -42,14 +42,14 @@ fn lookup_user_entry(name: &str) -> io::Result<UserEntry> {
                 let c_name = std::ffi::CStr::from_ptr((*pw).pw_name);
                 return Ok(UserEntry {
                     uid,
-                    gid: (*pw).pw_gid,
+                    gid: Some((*pw).pw_gid),
                     name: c_name.to_string_lossy().into_owned(),
                 });
             }
         }
         return Ok(UserEntry {
             uid,
-            gid: 0,
+            gid: None,
             name: String::new(),
         });
     }
@@ -68,7 +68,7 @@ fn lookup_user_entry(name: &str) -> io::Result<UserEntry> {
         let c_name = std::ffi::CStr::from_ptr((*pw).pw_name);
         Ok(UserEntry {
             uid: (*pw).pw_uid,
-            gid: (*pw).pw_gid,
+            gid: Some((*pw).pw_gid),
             name: c_name.to_string_lossy().into_owned(),
         })
     }
@@ -138,25 +138,53 @@ fn user_groups(name: &str, primary_gid: u32) -> Vec<u32> {
 
 /// Resolve `User=` / `Group=` into a complete identity.
 pub fn resolve_identity(user: Option<&str>, group: Option<&str>) -> io::Result<Identity> {
-    let mut identity = Identity::default();
-    let mut primary_gid: Option<u32> = None;
+    let mut identity = Identity {
+        gid: group.map(lookup_group_id).transpose()?,
+        ..Identity::default()
+    };
 
     if let Some(user) = user {
         let entry = lookup_user_entry(user)?;
         identity.uid = Some(entry.uid);
-        primary_gid = Some(entry.gid);
-        identity.groups = user_groups(&entry.name, entry.gid);
-        if !identity.groups.contains(&entry.gid) {
-            identity.groups.push(entry.gid);
-        }
+        let gid = identity.gid.or(entry.gid).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("numeric user '{user}' has no passwd entry; specify Group="),
+            )
+        })?;
+        identity.gid = Some(gid);
+        identity.groups = user_groups(&entry.name, gid);
     }
 
-    identity.gid = match group {
-        Some(group) => Some(lookup_group_id(group)?),
-        None => primary_gid,
-    };
-
     Ok(identity)
+}
+
+/// Compare in the parent: an unprivileged supervisor may inherit the requested
+/// groups but cannot call setgroups, even to reinstall the same list.
+pub fn needs_setgroups(identity: &Identity) -> io::Result<bool> {
+    if identity.uid.is_none() && identity.gid.is_none() {
+        return Ok(false);
+    }
+    // An unprivileged process cannot call setgroups, even to install the
+    // groups it already has. Leave its supplementary groups untouched.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(false);
+    }
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut current = vec![0 as libc::gid_t; count as usize];
+    if count > 0 {
+        let read = unsafe { libc::getgroups(count, current.as_mut_ptr()) };
+        if read < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        current.truncate(read as usize);
+    }
+    let current_set: std::collections::BTreeSet<u32> = current.into_iter().collect();
+    let target_set: std::collections::BTreeSet<u32> = identity.groups.iter().copied().collect();
+    Ok(current_set != target_set)
 }
 
 /// Apply a resolved identity in a freshly forked child.
@@ -165,30 +193,30 @@ pub fn resolve_identity(user: Option<&str>, group: Option<&str>) -> io::Result<I
 /// Must only be called between `fork` and `exec` in a single-threaded process.
 /// Uses only async-signal-safe syscalls (`geteuid`, `getegid`, `setgroups`,
 /// `setgid`, `setuid`) and no allocation.
-pub unsafe fn apply_in_child(identity: &Identity) -> io::Result<()> {
+pub unsafe fn apply_in_child(identity: &Identity, set_groups: bool) -> io::Result<()> {
     unsafe {
         let euid = libc::geteuid();
         let egid = libc::getegid();
         let changing_uid = identity.uid.is_some_and(|uid| uid != euid);
         let changing_gid = identity.gid.is_some_and(|gid| gid != egid);
 
-        if changing_uid && !identity.groups.is_empty() {
+        if set_groups {
             let groups = identity.groups.as_ptr().cast::<libc::gid_t>();
             if libc::setgroups(identity.groups.len(), groups) != 0 {
                 return Err(io::Error::from_raw_os_error(*libc::__errno_location()));
             }
         }
-        if changing_gid {
-            let gid = identity.gid.expect("changing_gid implies Some");
-            if libc::setgid(gid as libc::gid_t) != 0 {
-                return Err(io::Error::from_raw_os_error(*libc::__errno_location()));
-            }
+        if changing_gid
+            && let Some(gid) = identity.gid
+            && libc::setgid(gid as libc::gid_t) != 0
+        {
+            return Err(io::Error::from_raw_os_error(*libc::__errno_location()));
         }
-        if changing_uid {
-            let uid = identity.uid.expect("changing_uid implies Some");
-            if libc::setuid(uid as libc::uid_t) != 0 {
-                return Err(io::Error::from_raw_os_error(*libc::__errno_location()));
-            }
+        if changing_uid
+            && let Some(uid) = identity.uid
+            && libc::setuid(uid as libc::uid_t) != 0
+        {
+            return Err(io::Error::from_raw_os_error(*libc::__errno_location()));
         }
         Ok(())
     }
@@ -241,9 +269,27 @@ mod tests {
     }
 
     #[test]
+    fn numeric_user_without_passwd_entry_requires_explicit_group() {
+        let err = resolve_identity(Some("4294967294"), None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let identity = resolve_identity(Some("4294967294"), Some("1234")).unwrap();
+        assert_eq!(identity.uid, Some(4294967294));
+        assert_eq!(identity.gid, Some(1234));
+        assert!(identity.groups.is_empty());
+    }
+
+    #[test]
     fn resolve_identity_default_is_empty() {
         let identity = resolve_identity(None, None).unwrap();
         assert_eq!(identity, Identity::default());
+    }
+
+    #[test]
+    fn explicit_numeric_group_does_not_gain_root_groups() {
+        let identity = resolve_identity(None, Some("1234")).unwrap();
+        assert_eq!(identity.uid, None);
+        assert_eq!(identity.gid, Some(1234));
+        assert!(identity.groups.is_empty());
     }
 
     #[test]
@@ -257,7 +303,7 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
-            let rc = unsafe { apply_in_child(&identity) };
+            let rc = unsafe { apply_in_child(&identity, false) };
             let code = if rc.is_ok() { 0 } else { 1 };
             unsafe { libc::_exit(code) };
         }

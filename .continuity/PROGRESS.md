@@ -1,61 +1,54 @@
 # Progress
 
-_Rewrite this file each session. Don't let it grow forever._
-
 ## Last known state
-On branch `release/prepare-v0.1.2-beta` from `main` at `9faaabf` (PR #4–#19 merged). Preparing `v0.1.2-beta` (includes `runixctl blame`, `Makefile`/logo/Apache-2.0 README, `I-100` `EINTR` suspend fix verified on bare-metal Acer `p6`, `I-101` `0644` log file mode fix, and narrowed `I-099`). `acer-kbd` also verified on `p6` (`runix-modules-load`, `udev`, `elogind` sleep hook).
+On branch `fix/pid1-runtime-safety` from `main` at `638d699` (`v0.1.2-beta`). Phase 1 PID 1 fault-tolerance, safety and control-authorization fixes (I-102 through I-119) are implemented. The implementation commit is `cabf6b9`; the Arch cleanup, documentation and continuity update follow in the next commit. `./scripts/ci.sh` passes: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, 216 Rust tests, static musl build, man pages and completions. No PR has been opened or merged.
 
 ## Current task
-- Goal: keep the runix Arch desktop usable on real hardware and track the next OS-hardening items from DMS doctor.
-- In scope (files/dirs): `crates/runix-core/src/units/mod.rs`, `crates/runix/src/{children,event_loop,log,logs,main,supervisor}.rs`, `crates/runix-core/tests/real_units.rs`, `crates/runix/tests/{supervisor,control}.rs`, `crates/runixctl/src/main.rs`, `scripts/arch/*`, `scripts/{build-arch-desktop,install-runix-on-arch,write-arch-image-to-partitions,patch-runix-on-existing-arch,virsh-arch-bootloader-test,virsh-arch-interactive-test,ci}.sh`, `completions/*`, `man/*`, `docs/milestone15.tex`, `.continuity`.
-- Out of scope for this completed session: `.timer` units (I-003), DMS doctor/session helper items (I-081), GRUB real boot (I-060), 50GB partition validation (I-061).
-- Status: complete; PR #3 merged into `main`.
+- Goal: complete Phase 1 of the PID 1 audit on its own branch and PR, without combining phases 2-4.
+- Status: code, scripts, docs and regression tests complete; final commit and CI rerun pending in this session.
+- In scope: `crates/runix-core/src/{units/mod.rs,units/loader.rs,cli.rs}`, `crates/runix/src/{cgroups,children,control,event_loop,log,logs,notify,sockets,supervisor,users,main,epoll_tokens,safe_dir}.rs`, `crates/runix/tests/{control,supervisor}.rs`, `scripts/arch/interactive-boot-test.sh`, `scripts/{build-arch-desktop,install-runix-on-arch,patch-runix-on-existing-arch,virsh-arch-interactive-test,virsh-arch-bootloader-test,virsh-arch-wm-test}.sh`, `packaging/arch/PKGBUILD`, `man/*`, `docs/{CLI.md,README.md}`, `README.md`, `.continuity`.
+- Out of scope: Phase 2 `.timer` units (I-003), Phase 3 sandbox enforcement (I-009), Phase 4 structured `runixctl` wire protocol (I-096), DMS session helpers (I-081), GRUB boot testing (I-060), 50GB partition validation (I-061).
 
 ## Last session
 - Done:
-  - Added `StandardInput`, `StandardOutput`, `StandardError`, `TTYPath` to the unit IR/parser and implemented tty stdio in `ChildTable::spawn` (`setsid`, open `TTYPath`, `TIOCSCTTY`, `dup2` before privilege drop).
-  - Added `RUNIX_LOG_LEVEL`/`runix.log_level=` log levels; generated Arch boot entries use `runix.log_level=warn`.
-  - Fixed `getty-tty1.service` to run canonical `agetty --noreset - linux` on `/dev/tty1` with no daemon `After=` dependencies; Docker/containerd units discard stdout/stderr and use quiet daemon log levels.
-  - Replaced the QEMU-specific image `network.service` with generic `scripts/arch/runix-network.sh` (USB tether modules + `dhcpcd -B -4 -q -Z 'docker* veth* virbr* br-* dummy*'`).
-  - Installed `bash-completion` in the image so root's login shell loads `runix`/`runixctl` completions.
-  - Added on-demand unit loading (`ensure_unit_loaded`) and redesigned `runixctl status [UNIT]` (protocol `STATUS <unit>`): overview table + summary + Failed causes; detailed per-unit Last exit and Recent output.
-  - Fixed `/var/log/journal` 2755 root:systemd-journal, added `linux-firmware` and `mtools`, and added `runix-sync-boot` + `95-runix-esp-sync.hook` to mirror `/boot` kernel/initramfs onto ARCHESP.
-  - Fixed setuid/setgid preservation by extracting the Arch cloud image under fakeroot; fixed default service umask 0022 and `user-runtime-dir.service` `/run/user` 0755; added `uinput` modules-load for keyd.
-  - Added `scripts/patch-runix-on-existing-arch.sh` for no-download in-place p6 updates (chown before chmod).
-  - Verified: pty stdin test, log-level test, 161 Rust tests, 49/49 interactive VM test, serial getty login with active elogind session and niri tty1 start, UEFI systemd-boot bootloader test (44 PASS lines), real-laptop DMS+niri confirmation.
-- Half-finished (files touched, what's missing): none.
+  - Added `SO_PEERCRED` authorization for the control socket (`control.rs`): PID 1 allows UID 0 full access; non-root UIDs get only in-memory `STATUS` overview, loaded-unit `STATUS <unit>` (never loads a unit or touches the filesystem) and `BLAME`; all other commands return `permission denied: root required`. Subreaper accepts only its effective UID.
+  - PID 1 creates `/run/runix` as root:root `0755` and binds `control.sock` with an `0111` bind-time mask (born `0666`); subreaper default is `$TMPDIR/runix-<pid>/control.sock` in a `0700` directory with a `0600` socket. Removed `scripts/arch/control-socket-perms.service` and all active Arch packaging/install/build/VM references; updated migration cleanup in install/patch scripts.
+  - Bounded control traffic: 8 accepts per event, 32 clients total, 8 per UID, 256 KiB response cap, 5s connection lifetime, 250ms listener backoff with timer resume, terminal read/write error retirement, and nonblocking partial writes.
+  - Ended unit-name path traversal via core basename validation in the parser, loader and every control request; validated `Also=`/`WantedBy=`/dependency names and stored directories through descriptor-anchored no-follow traversal (`safe_dir.rs`).
+  - Hardened notify/PID handling: `SO_PASSCRED` sender PID authentication (`notify.rs`), unit-membership validation for `MAINPID=` and `PIDFile=`, nonblocking bounded `PIDFile` reads with scheduled retries, checked cgroup attachment `EINTR` writes, pre-fork argv/envp arrays, and pre-exec process-group setup.
+  - Hardened lifecycle and resources: recursive cgroup PID/population checks, no sleeping on cgroup `EBUSY`, retained cgroup state on failures with timer retry, repeated stop preserves an active `ExecStop`, shutdown cancels queued restarts and blocks new starts, stop hooks reuse the start-time identity, UTF-8-safe recent-log truncation, one 4 KiB log read per dispatch, nonblocking console output for pipe/tty, safe log rotation that never truncates after a failed rename, injective cgroup/notify names, tagged non-wrapping epoll tokens, and checked timespan/deadline arithmetic.
+  - Updated `man/runix.8`, `man/runixctl.1`, `docs/CLI.md`, `docs/README.md`, `README.md`, `crates/runix-core/src/cli.rs`, and `scripts/arch/interactive-boot-test.sh` (asserts `/run/runix` 0755 root:root, `control.sock` 0666 root:root, non-root `status`/`blame`/loaded status allowed, unloaded status not loaded, and all mutating commands denied).
+  - Added regressions for PID 1 non-root control policy, unloaded status non-loading, permission denials, unit-name traversal, multibyte UTF-8 log truncation, unsafe socket parent/symlink handling, failed log rotation preservation, bounded log dispatch, notify sender authentication, bounded/nonblocking PIDFile reads and delayed polling, nested cgroup PIDs, checked timespans, token boundaries, repeated stop idempotence, shutdown restart cancellation, and full-console-pipe nonblocking behavior.
+- Verification: `./scripts/ci.sh` passed with exit 0; 216 Rust tests (63 runix unit, 11 control integration, 4 subreaper integration, 29 supervisor integration, 85 runix-core unit, 10 real-unit tests, 14 runixctl unit), clippy `-D warnings`, fmt check, static musl builds, man pages and completions. `sh -n scripts/arch/interactive-boot-test.sh` and `bash -n` on changed shell scripts passed. VM/KVM boot tests were not run.
+- Half-finished (files touched, what's missing): none in Phase 1 code; commit/continuity update is the remaining step.
 
 ## Next up
-1. Build a runix-native niri session startup helper for the DMS doctor gaps (I-081): start pipewire/wireplumber, `xdg-desktop-portal` + backend, `gnome-keyring-daemon`, `accounts-daemon`, optionally power-profiles-daemon; configure niri portals.conf; decide NetworkManager vs dhcpcd for DMS network page.
-2. Optional boot-time optimization: switch Docker/containerd/sshd (or D-Bus) to `.socket` activation on Arch if desired (`.socket` support landed in D-056).
-3. Keep stock systemd boot entry working; test GRUB path (I-060) and 50GB partition validation (I-061) when hardware changes are available.
+1. Finish the two-author Phase 1 commit sequence and open a PR against `main` (merge with `--merge`).
+2. Phase 2: implement minimal monotonic `.timer` units (I-003) on a new branch/PR with `DECISIONS.md` entry for `crates/runix-core/src/units/mod.rs`.
+3. Phase 3: sandbox enforcement (I-009) and Phase 4: structured control wire protocol (I-096), each on its own branch/PR.
 
 ## Open questions / blockers
-- Real laptop confirmation of USB tethering with the generic dhcpcd manager networking and root completions after the latest patch is pending.
-- Prebuilt ESP initramfs is the cloud-image one until `mkinitcpio -P` is run on the laptop (I-073); pacman kernel updates now sync to ESP through the hook.
-- DMS + niri are confirmed working on the real laptop; `/home/arch/doctor.txt` has 9 warnings recorded in I-081.
+- The real PID 1 Arch VM/boot test was not run in this environment; unit tests exercise PID 1 authorization with a real Unix socket as a non-root peer, and the interactive boot script contains the bare-metal/VM assertions.
+- Historical `docs/milestone9.tex`, `docs/milestone10.tex`, and `docs/milestone14.tex` retain old `control-socket-perms.service` descriptions as historical snapshots.
+- No PR/push yet for Phase 1.
 
 ## Noticed, not touched
 - GRUB boot path not boot-tested (I-060).
 - 50GB bare-metal partition validation (I-061).
 - DMS doctor optional/gap items (I-081).
-- `.timer` units still deferred (I-003).
+- `.timer` units deferred to Phase 2 (I-003).
 
 ## Don't redo
 - Do not modify `/sbin/init` in the target; keep stock systemd bootable and add separate boot entries.
-- Do not spawn agetty with stdin `/dev/null` and pipe stdout/stderr; use `StandardInput=tty` + `TTYPath=/dev/tty1` and `agetty --noreset - linux`.
-- Do not add `After=elogind.service` (or any daemon dependency) to getty; it must start first.
-- Do not put `quiet`/`runix.log_level=warn` on VM test entries that assert info lifecycle lines; the bootloader test appends `runix.log_level=info` last (last occurrence wins).
+- Do not resurrect `scripts/arch/control-socket-perms.service` or a late oneshot that chmods/chgrps the control socket; `control.rs` owns its directory/socket modes and authorization.
+- Do not make the PID 1 control socket root-only: non-root `status`/`blame`/loaded-status are intentional read-only operations.
+- Do not let non-root `STATUS <unit>` call `ensure_unit_loaded` or read unit files; it must use in-memory supervisor state only.
 - Do not use `rustix::process::set_child_subreaper(None)` (clears flag); use `libc::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)`.
 - Do not use `[ -s ]` on cgroupfs/procfs virtual files; read content instead.
 - Do not put `<serial>` outside `<devices>` in libvirt XML.
 - Do not boot a test VM directly from a base qcow2 that a live domain uses; create an overlay.
-- Niri requires hardware EGL (virgl); sway works with `WLR_RENDERER=pixman` on 2D virtio-gpu.
-- guestfish: one command per line, no `;` chaining; use `stat`, not `ls -l`.
-- Arch `sshd.service` is `Type=notify-reload` and requires `sshdgenkeys.service` for host keys.
-- pacman in user-namespace chroot: comment `DownloadUser = alpm`, `CheckSpace`, set `SigLevel = Never` (test image only).
-- `dbus-broker-launch` needs journald socket + inherited listener; wrapper clears NOTIFY_SOCKET for systemd-socket-activate and sends READY after chmod 0666.
-- Xorg needs `-keeptty -logfile /dev/stderr` when supervised without a tty; `/tmp/.X11-unix` and `/tmp/.ICE-unix` must be 1777.
-- In Arch VM boot tests, wait for `eth0` explicitly (`docker0` may appear first) and for non-127.0.0.53 resolv.conf/DNS before running pacman/docker.
-- If using udev with the test boot test, append `net.ifnames=0` to cmdline or the interface is renamed from eth0.
+- Do not spawn agetty with stdin `/dev/null` and pipe stdout/stderr; use `StandardInput=tty` + `TTYPath=/dev/tty1` and `agetty --noreset - linux`.
+- Do not add `After=elogind.service` (or any daemon dependency) to getty; it must start first.
+- Do not put `quiet`/`runix.log_level=warn` on VM test entries that assert info lifecycle lines; the bootloader test appends `runix.log_level=info` last (last occurrence wins).
 - Do not clear setuid bits by running chown after chmod in permission-restoring scripts; chown first, then chmod.
+- Do not change `Overview.md`; it is frozen.

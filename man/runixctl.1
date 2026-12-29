@@ -32,6 +32,12 @@ show dependency keys whose value is
 .TP
 .B \-\-socket " PATH"
 Control socket path (default: /run/runix/control.sock).
+In PID 1 mode non-root callers may only use read-only
+.B status
+(overview or an already-loaded unit) and
+.BR blame ;
+all mutating commands require UID 0.
+In subreaper mode only the daemon's effective UID may connect.
 .SH COMMANDS
 .TP
 .B status

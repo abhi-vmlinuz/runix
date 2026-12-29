@@ -87,6 +87,9 @@ impl UnitLoader {
     /// instead of falling through to a lower-priority directory.
     pub fn find_unit_file(&self, name: &str) -> Option<PathBuf> {
         let canonical = normalize_unit_name(name);
+        if !super::valid_unit_name(&canonical) {
+            return None;
+        }
         for dir in &self.dirs {
             let candidate = dir.join(&canonical);
             if let Ok(meta) = fs::symlink_metadata(&candidate) {
@@ -129,6 +132,9 @@ impl UnitLoader {
     /// an earlier (higher priority) directory shadows the later one.
     pub fn dropin_files(&self, name: &str) -> Vec<PathBuf> {
         let canonical = normalize_unit_name(name);
+        if !super::valid_unit_name(&canonical) {
+            return Vec::new();
+        }
         let mut classes = Vec::new();
         if let Some(template) = template_name(&canonical) {
             classes.push(format!("{template}.d"));
@@ -295,6 +301,31 @@ mod tests {
         );
         assert_eq!(template_name("sshd.service"), None);
         assert_eq!(template_name("getty@.service"), None);
+    }
+
+    #[test]
+    fn refuses_paths_that_escape_the_unit_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "runix-loader-escape-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = root.join("units");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            root.join("outside.service"),
+            "[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        let loader = UnitLoader::new(vec![dir.clone()]);
+        assert!(loader.find_unit_file("../outside.service").is_none());
+        assert!(loader.find_unit_file("../outside").is_none());
+        assert!(loader.load("../outside").is_err());
+        assert!(loader.dropin_files("../outside").is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

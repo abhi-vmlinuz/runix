@@ -56,7 +56,7 @@ install -Dm0755 "$RUNIXCTL_BIN" "$TARGET/usr/bin/runixctl"
 
 echo "== updating runix units and helper scripts"
 for unit in dbus-broker modules-load sysctl udev udev-trigger elogind \
-    control-socket-perms network wpa_supplicant; do
+    network wpa_supplicant; do
     install -m0644 "$ROOT_DIR/scripts/arch/$unit.service" "$SYSTEM_DIR/$unit.service"
 done
 # Switch previously enabled custom units to unmodified upstream systemd units.
@@ -73,7 +73,8 @@ fi
 # accounts-daemon are D-Bus activated on demand).
 rm -f "$TARGET/etc/runix/enabled/journald.service" "$SYSTEM_DIR/journald.service" \
     "$TARGET/etc/runix/enabled/polkit.service" "$SYSTEM_DIR/polkit.service" \
-    "$TARGET/etc/runix/enabled/accounts-daemon.service" "$SYSTEM_DIR/accounts-daemon.service"
+    "$TARGET/etc/runix/enabled/accounts-daemon.service" "$SYSTEM_DIR/accounts-daemon.service" \
+    "$TARGET/etc/runix/enabled/control-socket-perms.service" "$SYSTEM_DIR/control-socket-perms.service"
 install -m0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$SYSTEM_DIR/NetworkManager.service"
 install -m0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
 install -m0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$TARGET/usr/local/bin/runix-dbus-broker"

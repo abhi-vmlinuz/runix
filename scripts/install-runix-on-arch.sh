@@ -105,7 +105,8 @@ install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$SYSTEM_DIR/sysctl.serv
 install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$SYSTEM_DIR/udev.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$SYSTEM_DIR/udev-trigger.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$SYSTEM_DIR/elogind.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/control-socket-perms.service" "$SYSTEM_DIR/control-socket-perms.service"
+# Older releases installed a oneshot that changed the daemon's socket mode.
+rm -f "$ENABLED_DIR/control-socket-perms.service" "$SYSTEM_DIR/control-socket-perms.service"
 install -m 0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$SYSTEM_DIR/getty-tty1.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$SYSTEM_DIR/network.service"
@@ -206,7 +207,7 @@ EOF
 
 echo "== configuring enabled units in $ENABLED_DIR"
 # Remove only runix-managed entries, then recreate the selected set.
-MANAGED_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service control-socket-perms.service network.service iwd.service NetworkManager.service wpa_supplicant.service bluetooth.service containerd.service docker.service docker.socket niri.service sway.service getty-tty1.service sshdgenkeys.service sshd.service"
+MANAGED_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service network.service iwd.service NetworkManager.service wpa_supplicant.service bluetooth.service containerd.service docker.service docker.socket niri.service sway.service getty-tty1.service sshdgenkeys.service sshd.service"
 for unit in $MANAGED_UNITS; do
     rm -f "$ENABLED_DIR/$unit"
 done
@@ -216,7 +217,7 @@ enable_unit() {
     ln -sfn "/etc/runix/system/$unit" "$ENABLED_DIR/$unit"
 }
 
-CORE_UNITS="user-runtime-dir.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service control-socket-perms.service getty-tty1.service"
+CORE_UNITS="user-runtime-dir.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service getty-tty1.service"
 for unit in $CORE_UNITS; do
     enable_unit "$unit"
 done

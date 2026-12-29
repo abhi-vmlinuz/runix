@@ -38,9 +38,15 @@ When the process ID is not 1,
 enables
 .BR PR_SET_CHILD_SUBREAPER ,
 uses the delegated cgroup of the current process (falling back to no cgroups
-if it is not writable), uses a per-process control socket and exits cleanly
-with status 0 on termination signals.
+if it is not writable), uses a private 0700 control directory with a 0600
+control socket and exits cleanly on termination signals.
 This mode is intended for development, tests and CI.
+In PID 1 mode, /run/runix is 0755 root:root and control.sock is 0666;
+the server checks SO_PEERCRED on every connection.
+UID 0 may use every command.
+Other users may only run status (overview), status for already-loaded units,
+and blame; all other commands are denied.
+A subreaper only accepts connections from its own effective UID.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help
@@ -77,7 +83,7 @@ In subreaper mode the default is $TMPDIR/runix-enabled-<pid>.
 .B \-\-control\-socket " PATH"
 Control socket path.
 Default in PID 1: /run/runix/control.sock.
-In subreaper mode the default is $TMPDIR/runix-control-<pid>.sock.
+In subreaper mode the default is $TMPDIR/runix-<pid>/control.sock.
 .TP
 .BI \-\- " COMMAND [ARGS...]"
 Development/test helper: spawn a single command under supervision.

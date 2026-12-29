@@ -176,6 +176,49 @@ ExecStart=/bin/sh -c 'echo "DEMO_CGROUP=$(cat /proc/self/cgroup)"; echo "hello f
 }
 
 #[test]
+fn full_console_pipe_does_not_block_supervision_or_shutdown() {
+    let units = TempUnits::new("console-full");
+    units.write(
+        "noisy.service",
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'yes x | head -c 300000; exec sleep 30'\n",
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("noisy.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    // Hold the read end without draining it so the console pipe fills up.
+    let stderr = child.stderr.take().unwrap();
+    sleep(Duration::from_millis(450));
+    let pid = child.id() as i32;
+    let started = std::time::Instant::now();
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if started.elapsed() < Duration::from_secs(2) => {
+                sleep(Duration::from_millis(10));
+            }
+            None => {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                panic!("runix blocked on a full console pipe");
+            }
+        }
+    };
+    drop(stderr);
+    assert!(status.success(), "runix status: {status}");
+}
+
+#[test]
 fn restart_backoff_and_start_limit() {
     let units = TempUnits::new("restart");
     units.write(
@@ -587,6 +630,43 @@ fn forking_pidfile_is_read_and_tracked() {
     );
     assert!(
         !stderr.contains("scheduling restart of forks.service"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn forking_pidfile_created_after_parent_exit_is_polled_without_blocking() {
+    let units = TempUnits::new("delayed-pidfile");
+    let pidfile = units.dir.join("delayed.pid");
+    let helper = units.dir.join("daemon.py");
+    fs::write(
+        &helper,
+        r#"import os, sys, time
+time.sleep(0.06)
+with open(sys.argv[1], "w") as f:
+    f.write(str(os.getpid()))
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    units.write(
+        "delayed.service",
+        &format!(
+            "[Service]\nType=forking\nRestart=no\nPIDFile={}\nExecStart=/bin/sh -c '/usr/bin/python3 {} {} & exit 0'\n",
+            pidfile.display(),
+            helper.display(),
+            pidfile.display()
+        ),
+    );
+    let result = run_runix(&units.dir, &["delayed.service"], Duration::from_millis(700));
+    let stderr = &result.stderr;
+    assert!(result.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("delayed.service: forking parent exited 0; main pid from PIDFile"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("scheduling restart of delayed.service"),
         "{stderr}"
     );
 }

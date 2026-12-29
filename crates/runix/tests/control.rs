@@ -22,6 +22,8 @@ fn temp_dir(label: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
 
@@ -50,15 +52,9 @@ fn wait_for_file(path: &Path, what: &str) {
     }
 }
 
-fn send_ready(runix_pid: u32) {
-    let notify_path = std::env::temp_dir()
-        .join(format!("runix-notify-{runix_pid}"))
-        .join("notify-demo.service.sock");
-    wait_for_file(&notify_path, "notify socket");
-    let sender = UnixDatagram::unbound().unwrap();
-    sender
-        .send_to(b"READY=1\nSTATUS=all systems go\n", &notify_path)
-        .unwrap();
+fn send_ready(trigger: &Path, expected_socket: &Path) {
+    wait_for_file(expected_socket, "notify socket");
+    fs::write(trigger, b"go").unwrap();
 }
 
 fn unit_row(lines: &[String], unit: &str) -> Option<String> {
@@ -142,16 +138,35 @@ fn notify_readiness_and_control_lifecycle() {
     let enabled = root.join("enabled");
     let socket = root.join("control.sock");
     fs::create_dir_all(&units).unwrap();
+    let trigger = root.join("notify-trigger");
+    let notify_helper = root.join("notify_service.py");
+    fs::write(
+        &notify_helper,
+        r#"import os, socket, sys, time
+sock = os.environ["NOTIFY_SOCKET"]
+print(f"NOTIFY_SOCKET={sock}", flush=True)
+while not os.path.exists(sys.argv[1]):
+    time.sleep(0.02)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.sendto(b"READY=1\nSTATUS=all systems go\n", sock)
+time.sleep(300)
+"#,
+    )
+    .unwrap();
     fs::write(
         units.join("notify-demo.service"),
-        r#"
+        format!(
+            r#"
 [Unit]
 Description=Notify demo
 [Service]
 Type=notify
 Restart=no
-ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
+ExecStart=/usr/bin/python3 {} {}
 "#,
+            notify_helper.display(),
+            trigger.display()
+        ),
     )
     .unwrap();
 
@@ -170,6 +185,9 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
         .spawn()
         .expect("spawn runix");
     let runix_pid = child.id();
+    let expected_socket = std::env::temp_dir()
+        .join(format!("runix-notify-{runix_pid}"))
+        .join("notify-demo.service.sock");
 
     wait_for_file(&socket, "control socket");
     sleep(Duration::from_millis(50));
@@ -190,11 +208,22 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
         ])
     );
 
-    // The service got NOTIFY_SOCKET from runix and READY=1 moves it to running.
-    let expected_socket = std::env::temp_dir()
-        .join(format!("runix-notify-{runix_pid}"))
-        .join("notify-demo.service.sock");
-    send_ready(runix_pid);
+    // A datagram from outside the unit must not be able to satisfy READY=1.
+    wait_for_file(&expected_socket, "notify socket");
+    let spoof = UnixDatagram::unbound().unwrap();
+    spoof
+        .send_to(b"READY=1\nSTATUS=spoofed\n", &expected_socket)
+        .unwrap();
+    sleep(Duration::from_millis(80));
+    let lines = status_lines(&socket);
+    assert_eq!(
+        unit_state(&lines, "notify-demo.service").as_deref(),
+        Some("starting"),
+        "outside notify sender was accepted: {lines:?}"
+    );
+
+    // The service itself got NOTIFY_SOCKET and READY=1 moves it to running.
+    send_ready(&trigger, &expected_socket);
     let lines = wait_for_running(&socket);
     assert!(
         unit_pid(&lines, "notify-demo.service").is_some_and(|pid| pid != "-"),
@@ -238,16 +267,16 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
     );
 
     // start again: requires a fresh READY=1
+    let _ = fs::remove_file(&trigger);
     assert_eq!(
         send(&socket, "START notify-demo.service").unwrap(),
         Response::Ok(vec!["notify-demo.service: start requested".to_string()])
     );
-    wait_for_file(&expected_socket, "notify socket after restart");
-    let sender = UnixDatagram::unbound().unwrap();
-    sender.send_to(b"READY=1\n", &expected_socket).unwrap();
+    send_ready(&trigger, &expected_socket);
     wait_for_running(&socket);
 
     // restart (async: stop, then start again waiting for READY=1)
+    let _ = fs::remove_file(&trigger);
     assert_eq!(
         send(&socket, "RESTART notify-demo.service").unwrap(),
         Response::Ok(vec!["notify-demo.service: restart requested".to_string()])
@@ -288,6 +317,10 @@ ExecStart=/bin/sh -c 'echo "NOTIFY_SOCKET=$$NOTIFY_SOCKET"; exec sleep 30'
             expected_socket.display()
         )),
         "service did not see NOTIFY_SOCKET:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("notify-demo.service: rejecting notification from pid "),
+        "{stderr}"
     );
     assert!(
         stderr.contains("notify-demo.service: readiness received (READY=1)"),
@@ -413,6 +446,80 @@ fn stalled_and_oversized_control_clients_do_not_block_other_requests() {
     assert!(status.success(), "stderr:\n{stderr}");
     assert!(
         stderr.contains("subreaper mode: exiting cleanly"),
+        "{stderr}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repeated_stop_does_not_reset_in_flight_exec_stop() {
+    let root = temp_dir("repeat-stop");
+    let units = root.join("units");
+    let enabled = root.join("enabled");
+    let socket = root.join("control.sock");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(
+        units.join("slowstop.service"),
+        r#"
+[Service]
+Type=simple
+Restart=no
+TimeoutStopSec=2s
+ExecStart=/bin/sh -c 'exec sleep 30'
+ExecStop=/bin/sh -c 'echo stop-hook-ran; sleep 0.25'
+"#,
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units)
+        .arg("--enabled-dir")
+        .arg(&enabled)
+        .arg("--control-socket")
+        .arg(&socket)
+        .arg("slowstop.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    wait_for_file(&socket, "control socket");
+    wait_for_unit_state(&socket, "slowstop.service", "running");
+
+    assert_eq!(
+        send(&socket, "STOP slowstop.service").unwrap(),
+        Response::Ok(vec!["slowstop.service: stop requested".to_string()])
+    );
+    sleep(Duration::from_millis(30));
+    assert_eq!(
+        send(&socket, "STOP slowstop.service").unwrap(),
+        Response::Ok(vec!["slowstop.service: stop requested".to_string()])
+    );
+    wait_for_unit_state(&socket, "slowstop.service", "stopped");
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    assert!(child.wait().unwrap().success());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(
+        stderr.matches("slowstop.service: started ExecStop").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.contains("(slowstop.service (ExecStop)) exited with code 0"))
+            .count(),
+        1,
         "{stderr}"
     );
     let _ = fs::remove_dir_all(&root);
