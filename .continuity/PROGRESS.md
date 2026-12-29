@@ -17,10 +17,10 @@ On branch `feat/runixctl-check-graph` from `main` at `44fc729` (PRs #26, #27, an
   - **PR #28 (`44fc729`, `D-073`)**: `supervisor::load_units` skips missing/malformed enabled units with loud errors (degraded boot), still returns `Err` when zero enabled units load, and keeps cycle detection strict. Audited `StartLimiter` + `MAX_RESTART_DELAY` (60s cap; already bounded). Verified in 2 real PID 1 KVM fault-injection boots.
   - **PR #29 (`feat/runixctl-check-graph`, `D-074`)**: added offline `runixctl check` and `runixctl graph` (0 bytes added to PID 1) and logged the three positioning principles (*minimal by architecture*, *observable by design*, *recoverable by default*).
 - Verification: `./scripts/ci.sh` passed on all 4 PRs (latest on PR #29: `runix` 67, `control` 12, `subreaper` 4, `supervisor` 31, `runix-core` 90, `real_units` 10, `runixctl` 17, static musl build, man pages, completions).
-- Half-finished: `man/runixctl.1` and `docs/CLI.md` have not yet been updated for `check`/`graph`.
+- Half-finished: none; `man/runix.8`, `man/runixctl.1`, and `docs/CLI.md` are now updated through PR #29.
 
 ## Next up
-1. Merge **PR #29** (`--merge`) and update `man/runixctl.1` / `docs/CLI.md` for `check`/`graph` (either before or alongside next PR).
+1. Merge **PR #29** (`--merge`).
 2. Implement **`runixctl why [unit]` / `--failed` / `--json`** (tiny `last_reason` tracking in PID 1 + formatting in `runixctl`).
 3. Implement **`runixctl diff` / `plan`** (read-only comparison of disk vs. loaded unit definitions, pairing with `I-122`).
 4. Cut `v0.1.4-beta` when ready to patch bare-metal `p6` (so `splash` + Plymouth works cleanly on Arch) and continue daily-driving.
