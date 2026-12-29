@@ -313,14 +313,17 @@ non-root callers using in-memory supervisor state only.
 ### `runixctl check`
 
 ```
-runixctl check [--unit-dir <DIR>]... [--enabled-dir <DIR>] [--json]
+runixctl check [--root <PATH>] [--unit-dir <DIR>]... [--enabled-dir <DIR>] [--json]
 ```
 
 Offline pre-boot validator reusing `runix-core` (does not connect to PID 1).
 Checks enabled symlinks, unit syntax, parser warnings, dependency cycles,
 missing `Requires=`/`Wants=` targets, and absolute `ExecStart=` binary
 existence/executability (`WARN` instead of `FAIL` when `-` ignore-failure or
-path conditions are set). Exits `1` if any error is found, `0` otherwise.
+path conditions are set). Passing `--root <PATH>` resolves default unit/enabled
+directories and absolute `ExecStart=` paths under `<PATH>` (for checking a
+mounted partition such as `/mnt/archroot`). Exits `1` if any error is found,
+`0` otherwise.
 
 ### `runixctl graph`
 

@@ -91,7 +91,7 @@ dependency, or stopped/restarted by control request).
 Readable by non-root callers from in-memory supervisor state only (never loads
 units from disk).
 .TP
-.B check " [--unit-dir DIR]... [--enabled-dir DIR] [--json]"
+.B check " [--root PATH] [--unit-dir DIR]... [--enabled-dir DIR] [--json]"
 Validate enabled unit symlinks, unit syntax, parser warnings, dependency cycles,
 missing
 .B Requires=/Wants=
@@ -99,6 +99,13 @@ targets, and absolute
 .B ExecStart=
 binary existence/executability completely offline using
 .BR runix-core .
+With
+.BR \-\-root ,
+default unit/enabled directories and absolute
+.B ExecStart=
+paths are resolved under
+.IR PATH
+(useful for validating a mounted partition before rebooting).
 Warnings are emitted instead of errors for missing executables on commands with
 .B \-
 ignore-failure or path conditions.
