@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `feat/runixctl-why` from `main` at `6fc97a3` (PR #29 merged). Implemented `Request::Why` (`D-075`), `Service::last_reason`, and `runixctl why [--failed] [--json] [UNIT]` with synced `man/runix.8`, `man/runixctl.1`, and `docs/CLI.md`. Next: run `./scripts/ci.sh`, open/merge PR #30, cut signed `v0.1.4-beta`, and patch/prepare Arch `p6` install.
+On branch `release/prepare-v0.1.4-beta` from `main` at `50ae7e1` (PR #30 `runixctl why` merged). Bumped workspace crates and `packaging/arch/PKGBUILD` to `0.1.4-beta`. Next: `./scripts/ci.sh`, PR #31, cut signed `v0.1.4-beta` release, and patch bare-metal Arch `p6`.
 
 ## Current task
 - Goal: merge PR #29 (`runixctl check` and `runixctl graph`), then build `runixctl why` and `runixctl diff`/`plan`.
