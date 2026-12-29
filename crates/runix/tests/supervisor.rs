@@ -1473,3 +1473,53 @@ ExecStop=/bin/sh -c 'sleep 30'
         "expected ExecStop timeout log:\n{stderr}"
     );
 }
+
+#[test]
+fn timer_unit_triggers_target_service_in_subreaper() {
+    let units = TempUnits::new("timer");
+    let marker = units.dir.join("fired.txt");
+    units.write(
+        "pulse.service",
+        &format!(
+            "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo ok >> {}'\n",
+            marker.display()
+        ),
+    );
+    units.write(
+        "pulse.timer",
+        "[Timer]\nOnStartupSec=100ms\nUnit=pulse.service\n",
+    );
+    let bin = env!("CARGO_BIN_EXE_runix");
+    let mut child = Command::new(bin)
+        .args(["--tick-ms", "25", "--stop-grace-ms", "500", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("pulse.timer")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+    let pid = child.id() as i32;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        sleep(Duration::from_millis(25));
+    }
+    let fired = marker.exists();
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(fired, "timer never triggered pulse.service:\n{stderr}");
+    assert!(
+        stderr.contains("pulse.timer: triggering pulse.service"),
+        "stderr:\n{stderr}"
+    );
+}

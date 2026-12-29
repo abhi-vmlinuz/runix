@@ -1,7 +1,7 @@
 # Progress
 
 ## Last known state
-On branch `release/prepare-v0.1.3-beta` from `main` at `64c6a0f` (PR #21 merged: Phase 1 PID 1 safety and `SO_PEERCRED` control-access hardening, `I-102` through `I-119`, verified by `./scripts/ci.sh` and real Arch PID 1 KVM boot). Preparing `v0.1.3-beta`. Next: patch `p6` and proceed to Phase 2 (`.timer` units, `I-003`).
+On branch `feat/timer-units` from `main` at `8920f48` (`v0.1.3-beta` published). Implemented Phase 2 minimal monotonic `.timer` units (`I-003`, `D-068`): `TimerSection` parsing (`OnBootSec=`, `OnStartupSec=`, `OnUnitActiveSec=`, `Unit=`, `OnCalendar=` warning), `epoll` deadline scheduling via `Supervisor::next_deadline()`/`check_unit_timers()`, duplicate-trigger suppression, stop cancellation, and regression tests. Ready for `./scripts/ci.sh` and PR review.
 
 ## Current task
 - Goal: complete Phase 1 of the PID 1 audit on its own branch and PR, without combining phases 2-4.

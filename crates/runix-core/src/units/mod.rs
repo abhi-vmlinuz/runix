@@ -2096,4 +2096,49 @@ Accept=yes
         assert_eq!(svc.service.timeout_stop, Some(Duration::ZERO));
         assert!(svc.warnings.is_empty(), "{:?}", svc.warnings);
     }
+
+    #[test]
+    fn timer_unit_parses_monotonic_directives_and_guards() {
+        let timer = parse_unit(
+            "cleanup.timer",
+            "[Unit]\nDescription=Cleanup\n[Timer]\nOnBootSec=10s\nOnStartupSec=500ms\nOnUnitActiveSec=5min\nOnCalendar=daily\nUnit=worker.service\n",
+        )
+        .unwrap();
+        assert!(timer.is_timer());
+        let t = timer.timer.as_ref().unwrap();
+        assert_eq!(t.on_boot_sec, Some(Duration::from_secs(10)));
+        assert_eq!(t.on_startup_sec, Some(Duration::from_millis(500)));
+        assert_eq!(t.on_unit_active_sec, Some(Duration::from_secs(300)));
+        assert_eq!(t.target_unit("cleanup.timer"), "worker.service");
+        assert!(
+            timer
+                .warnings
+                .iter()
+                .any(|w| w.contains("OnCalendar= is not supported")),
+            "{:?}",
+            timer.warnings
+        );
+
+        let default_target = parse_unit("backup.timer", "[Timer]\nOnUnitActiveSec=0\n").unwrap();
+        let dt = default_target.timer.as_ref().unwrap();
+        assert_eq!(dt.target_unit("backup.timer"), "backup.service");
+        assert_eq!(dt.on_unit_active_sec, None);
+        assert!(
+            default_target
+                .warnings
+                .iter()
+                .any(|w| w.contains("OnUnitActiveSec=0 ignored")),
+            "{:?}",
+            default_target.warnings
+        );
+
+        assert!(matches!(
+            parse_unit("bad.timer", "[Timer]\nUnit=../escape.service\n"),
+            Err(ParseError::InvalidUnitName(_))
+        ));
+        assert!(matches!(
+            parse_unit("bad-span.timer", "[Timer]\nOnStartupSec=nope\n"),
+            Err(ParseError::InvalidTimeSpan { .. })
+        ));
+    }
 }

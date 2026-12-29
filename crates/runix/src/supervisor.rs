@@ -2248,14 +2248,8 @@ impl Supervisor {
             service.timer_boot_fired = false;
             service.timer_startup_fired = false;
             service.timer_last_trigger = None;
-            service.timer_next_trigger = compute_timer_deadline(
-                &timer,
-                self.started_at,
-                now,
-                false,
-                false,
-                None,
-            );
+            service.timer_next_trigger =
+                compute_timer_deadline(&timer, self.started_at, now, false, false, None);
             record_activation_done(service, now);
             set_state(service, ServiceState::Running);
             return;
@@ -4841,5 +4835,94 @@ mod tests {
             "{lines:?}"
         );
         assert!(!lines.iter().any(|l| l.contains("never.service")));
+    }
+
+    #[test]
+    fn timer_deadlines_start_stop_and_skip_active_target() {
+        let now = Instant::now();
+        let t_unit = parse_unit(
+            "tick.timer",
+            "[Timer]\nOnBootSec=10s\nOnStartupSec=5s\nOnUnitActiveSec=20s\nUnit=job.service\n",
+        )
+        .unwrap();
+        let t = t_unit.timer.as_ref().unwrap();
+        assert_eq!(
+            compute_timer_deadline(t, now, now, false, false, None),
+            Some(now + Duration::from_secs(5))
+        );
+        assert_eq!(
+            compute_timer_deadline(t, now, now, false, true, None),
+            Some(now + Duration::from_secs(10))
+        );
+        assert_eq!(
+            compute_timer_deadline(t, now, now, true, true, Some(now)),
+            Some(now + Duration::from_secs(20))
+        );
+
+        let standalone = parse_unit("rep.timer", "[Timer]\nOnUnitActiveSec=15s\n").unwrap();
+        assert_eq!(
+            compute_timer_deadline(
+                standalone.timer.as_ref().unwrap(),
+                now,
+                now,
+                false,
+                false,
+                None
+            ),
+            Some(now + Duration::from_secs(15))
+        );
+
+        let job = unit(
+            "job.service",
+            "[Service]\nType=oneshot\nExecStart=/bin/true\n",
+        );
+        let mut sup = Supervisor::new(
+            vec![t_unit, job],
+            None,
+            loader(),
+            PathBuf::from("/nonexistent/runix-enabled"),
+        )
+        .unwrap();
+        let mut rt = Runtime {
+            children: ChildTable::new(),
+            logs: LogRegistry::new(),
+            epoll: rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC)
+                .unwrap(),
+            notify: NotifyRegistry::new(RunMode::Subreaper),
+            sockets: SocketRegistry::new(),
+            stop_grace: Duration::from_secs(1),
+        };
+
+        sup.start_service("tick.timer", &mut rt, now);
+        assert_eq!(sup.services["tick.timer"].state, ServiceState::Running);
+        assert!(sup.next_deadline().is_some());
+
+        let status = sup.unit_status_lines(&sup.services["tick.timer"], &rt.logs, now, false);
+        assert!(
+            status
+                .iter()
+                .any(|l| l.contains("Type: timer · Triggers: job.service")),
+            "{status:?}"
+        );
+
+        // Duplicate trigger suppression: when target is already running, firing
+        // advances the timer without queuing another start.
+        sup.services.get_mut("job.service").unwrap().state = ServiceState::Running;
+        sup.services
+            .get_mut("tick.timer")
+            .unwrap()
+            .timer_next_trigger = Some(now);
+        sup.check_unit_timers(&mut rt, now + Duration::from_millis(10));
+        assert!(!sup.pending_starts.contains("job.service"));
+        assert!(
+            sup.services["tick.timer"]
+                .timer_next_trigger
+                .is_some_and(|next| next > now)
+        );
+
+        // Stopping clears the pending deadline immediately.
+        sup.begin_stop("tick.timer", &mut rt, Duration::from_secs(1), now);
+        assert_eq!(sup.services["tick.timer"].state, ServiceState::Stopped);
+        assert_eq!(sup.services["tick.timer"].timer_next_trigger, None);
     }
 }
