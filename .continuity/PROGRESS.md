@@ -3,6 +3,9 @@
 _Rewrite this file each session. Don't let it grow forever._
 
 ## Last known state
+Phase 1 audit checkpoint: `fix/pid1-runtime-safety` based on `main` `638d699` (`v0.1.2-beta`). Source findings and fix proposals are in I-102 through I-119. No runtime changes, tests or CI run at this checkpoint. Await control/notify access policy and Phase 1 approval before implementation. The scope below describes the preceding desktop session; the approved audit covers `crates/runix/src/` and relevant core contracts. Phases 2-4 are separate future branches.
+
+Prior release notes:
 On branch `release/prepare-v0.1.2-beta` from `main` at `9faaabf` (PR #4–#19 merged). Preparing `v0.1.2-beta` (includes `runixctl blame`, `Makefile`/logo/Apache-2.0 README, `I-100` `EINTR` suspend fix verified on bare-metal Acer `p6`, `I-101` `0644` log file mode fix, and narrowed `I-099`). `acer-kbd` also verified on `p6` (`runix-modules-load`, `udev`, `elogind` sleep hook).
 
 ## Current task
