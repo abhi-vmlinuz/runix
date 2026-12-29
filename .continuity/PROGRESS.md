@@ -1,36 +1,34 @@
 # Progress
 
 ## Last known state
-On branch `feat/runixctl-check-graph` from `main` at `44fc729` (PR #28 merged). Implemented offline `runixctl check` (`--json`, `--unit-dir`, `--enabled-dir`) and `runixctl graph` (`ascii`/`dot`/`mermaid`/`json`, optional root unit) in `crates/runixctl/src/offline.rs` with zero changes to PID 1 or `runix-core` (`D-074`). Also logged the three positioning principles in `D-074`. Verified with `./scripts/ci.sh` and smoke-tested on `units/`. Next: open/merge PR #29, then `runixctl why` and `runixctl diff`/`plan` (and `v0.1.4-beta` when ready for `p6` bare-metal test).
+On branch `feat/runixctl-check-graph` from `main` at `44fc729` (PRs #26, #27, and #28 merged). Implemented offline `runixctl check` (`--json`, `--unit-dir`, `--enabled-dir`) and `runixctl graph` (`ascii`/`dot`/`mermaid`/`json`, optional root unit) in `crates/runixctl/src/offline.rs` with zero changes to PID 1 or `runix-core` (`D-074`). Also logged the three positioning principles in `D-074`. Verified with `./scripts/ci.sh` and smoke-tested on `units/`.
 
 ## Current task
-- Goal: complete Phase 1 of the PID 1 audit on its own branch and PR, without combining phases 2-4.
-- Status: code, scripts, docs and regression tests complete; final commit and CI rerun pending in this session.
-- In scope: `crates/runix-core/src/{units/mod.rs,units/loader.rs,cli.rs}`, `crates/runix/src/{cgroups,children,control,event_loop,log,logs,notify,sockets,supervisor,users,main,epoll_tokens,safe_dir}.rs`, `crates/runix/tests/{control,supervisor}.rs`, `scripts/arch/interactive-boot-test.sh`, `scripts/{build-arch-desktop,install-runix-on-arch,patch-runix-on-existing-arch,virsh-arch-interactive-test,virsh-arch-bootloader-test,virsh-arch-wm-test}.sh`, `packaging/arch/PKGBUILD`, `man/*`, `docs/{CLI.md,README.md}`, `README.md`, `.continuity`.
-- Out of scope: Phase 2 `.timer` units (I-003), Phase 3 sandbox enforcement (I-009), Phase 4 structured `runixctl` wire protocol (I-096), DMS session helpers (I-081), GRUB boot testing (I-060), 50GB partition validation (I-061).
+- Goal: merge PR #29 (`runixctl check` and `runixctl graph`), then build `runixctl why` and `runixctl diff`/`plan`.
+- Status: PR #29 open and CI-verified; ready to merge with `--merge`.
+- In scope: `crates/runixctl/src/{offline,main}.rs`, `.continuity/`.
+- Out of scope: whole-repo code audit (low priority, deferred), `runixctl watch --json`, `generations`/`rollback`, `runixctl run`, DMS session helpers (`I-081`), GRUB boot testing (`I-060`), 50GB partition validation (`I-061`).
 
 ## Last session
-- Done:
-  - Added `SO_PEERCRED` authorization for the control socket (`control.rs`): PID 1 allows UID 0 full access; non-root UIDs get only in-memory `STATUS` overview, loaded-unit `STATUS <unit>` (never loads a unit or touches the filesystem) and `BLAME`; all other commands return `permission denied: root required`. Subreaper accepts only its effective UID.
-  - PID 1 creates `/run/runix` as root:root `0755` and binds `control.sock` with an `0111` bind-time mask (born `0666`); subreaper default is `$TMPDIR/runix-<pid>/control.sock` in a `0700` directory with a `0600` socket. Removed `scripts/arch/control-socket-perms.service` and all active Arch packaging/install/build/VM references; updated migration cleanup in install/patch scripts.
-  - Bounded control traffic: 8 accepts per event, 32 clients total, 8 per UID, 256 KiB response cap, 5s connection lifetime, 250ms listener backoff with timer resume, terminal read/write error retirement, and nonblocking partial writes.
-  - Ended unit-name path traversal via core basename validation in the parser, loader and every control request; validated `Also=`/`WantedBy=`/dependency names and stored directories through descriptor-anchored no-follow traversal (`safe_dir.rs`).
-  - Hardened notify/PID handling: `SO_PASSCRED` sender PID authentication (`notify.rs`), unit-membership validation for `MAINPID=` and `PIDFile=`, nonblocking bounded `PIDFile` reads with scheduled retries, checked cgroup attachment `EINTR` writes, pre-fork argv/envp arrays, and pre-exec process-group setup.
-  - Hardened lifecycle and resources: recursive cgroup PID/population checks, no sleeping on cgroup `EBUSY`, retained cgroup state on failures with timer retry, repeated stop preserves an active `ExecStop`, shutdown cancels queued restarts and blocks new starts, stop hooks reuse the start-time identity, UTF-8-safe recent-log truncation, one 4 KiB log read per dispatch, nonblocking console output for pipe/tty, safe log rotation that never truncates after a failed rename, injective cgroup/notify names, tagged non-wrapping epoll tokens, and checked timespan/deadline arithmetic.
-  - Updated `man/runix.8`, `man/runixctl.1`, `docs/CLI.md`, `docs/README.md`, `README.md`, `crates/runix-core/src/cli.rs`, and `scripts/arch/interactive-boot-test.sh` (asserts `/run/runix` 0755 root:root, `control.sock` 0666 root:root, non-root `status`/`blame`/loaded status allowed, unloaded status not loaded, and all mutating commands denied).
-  - Added regressions for PID 1 non-root control policy, unloaded status non-loading, permission denials, unit-name traversal, multibyte UTF-8 log truncation, unsafe socket parent/symlink handling, failed log rotation preservation, bounded log dispatch, notify sender authentication, bounded/nonblocking PIDFile reads and delayed polling, nested cgroup PIDs, checked timespans, token boundaries, repeated stop idempotence, shutdown restart cancellation, and full-console-pipe nonblocking behavior.
-- Verification: `./scripts/ci.sh` passed with exit 0; 216 Rust tests (63 runix unit, 11 control integration, 4 subreaper integration, 29 supervisor integration, 85 runix-core unit, 10 real-unit tests, 14 runixctl unit), clippy `-D warnings`, fmt check, static musl builds, man pages and completions. `sh -n scripts/arch/interactive-boot-test.sh` and `bash -n` on changed shell scripts passed. VM/KVM boot tests were not run.
-- Half-finished (files touched, what's missing): none in Phase 1 code; commit/continuity update is the remaining step.
+- Done (2026-12-29):
+  - Diagnosed `p6` bare-metal bootloop (`v0.1.3-beta` exact signed binary): caused by bare `splash` kernel arg parsed as `splash.service` + `runix.log_level=quiet` hiding `log::error`.
+  - **PR #26 (`7710ec8`, `I-120`, `I-121`, `D-071`)**: added `Config::parse_pid1` (ignores unknown bare args/flags), `log::emergency` (bypasses `quiet`, writes console + `/dev/kmsg` + log file via `try_lock`), `crates/runix/src/emergency.rs` (maintenance shell `/sbin/sulogin` -> `/bin/sh` + zombie reaping; `runix.on_fatal=` opt-in), routed `panic_guard.rs` to emergency mode, fixed `OnceLock<Console>` `/dev/console` fallback before `/proc` mounts (`I-121`), and added the resilience motto to `Overview.md` (`ALLOW_FROZEN=1`). Verified in 4 real PID 1 KVM fault-injection boots.
+  - **PR #27 (`dccc69d`, `I-122`, `D-072`)**: explicit `start` (when inactive) and `restart` re-read edited units + new `Requires=`/`Wants=` deps via `stage_unit_reload`/`apply_unit_reload`, keeping the old definition during `ExecStop=` and leaving automatic `Restart=` on the cached definition. Added `start_and_restart_pick_up_edited_unit_and_reject_broken_edit` (`1111 -> broken rejected -> 2222 -> stop/3333/start`).
+  - **PR #28 (`44fc729`, `D-073`)**: `supervisor::load_units` skips missing/malformed enabled units with loud errors (degraded boot), still returns `Err` when zero enabled units load, and keeps cycle detection strict. Audited `StartLimiter` + `MAX_RESTART_DELAY` (60s cap; already bounded). Verified in 2 real PID 1 KVM fault-injection boots.
+  - **PR #29 (`feat/runixctl-check-graph`, `D-074`)**: added offline `runixctl check` and `runixctl graph` (0 bytes added to PID 1) and logged the three positioning principles (*minimal by architecture*, *observable by design*, *recoverable by default*).
+- Verification: `./scripts/ci.sh` passed on all 4 PRs (latest on PR #29: `runix` 67, `control` 12, `subreaper` 4, `supervisor` 31, `runix-core` 90, `real_units` 10, `runixctl` 17, static musl build, man pages, completions).
+- Half-finished: `man/runixctl.1` and `docs/CLI.md` have not yet been updated for `check`/`graph`.
 
 ## Next up
-1. Finish the two-author Phase 1 commit sequence and open a PR against `main` (merge with `--merge`).
-2. Phase 2: implement minimal monotonic `.timer` units (I-003) on a new branch/PR with `DECISIONS.md` entry for `crates/runix-core/src/units/mod.rs`.
-3. Phase 3: sandbox enforcement (I-009) and Phase 4: structured control wire protocol (I-096), each on its own branch/PR.
+1. Merge **PR #29** (`--merge`) and update `man/runixctl.1` / `docs/CLI.md` for `check`/`graph` (either before or alongside next PR).
+2. Implement **`runixctl why [unit]` / `--failed` / `--json`** (tiny `last_reason` tracking in PID 1 + formatting in `runixctl`).
+3. Implement **`runixctl diff` / `plan`** (read-only comparison of disk vs. loaded unit definitions, pairing with `I-122`).
+4. Cut `v0.1.4-beta` when ready to patch bare-metal `p6` (so `splash` + Plymouth works cleanly on Arch) and continue daily-driving.
+5. Whole-repo code audit (low priority, deferred).
 
 ## Open questions / blockers
-- The real PID 1 Arch VM/boot test was not run in this environment; unit tests exercise PID 1 authorization with a real Unix socket as a non-root peer, and the interactive boot script contains the bare-metal/VM assertions.
+- Bare-metal `p6` still runs `v0.1.3-beta` (`d29ab6fff38b...`); it has not been patched with PRs #26-#29 yet.
 - Historical `docs/milestone9.tex`, `docs/milestone10.tex`, and `docs/milestone14.tex` retain old `control-socket-perms.service` descriptions as historical snapshots.
-- No PR/push yet for Phase 1.
 
 ## Noticed, not touched
 - GRUB boot path not boot-tested (I-060).
