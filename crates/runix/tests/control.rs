@@ -894,33 +894,45 @@ fn enable_loads_unit_and_status_reports_per_unit_details() {
     let Response::Ok(stopped_details) = send(&socket, "STATUS keyd").unwrap() else {
         panic!("STATUS keyd failed");
     };
+    let stopped_report = runix_core::protocol::UnitStatusReport::decode(&stopped_details)
+        .expect("structured status");
+    assert_eq!(
+        stopped_report.header,
+        "○ keyd.service — Key remapping daemon"
+    );
+    assert_eq!(stopped_report.state, "stopped");
+    assert_eq!(stopped_report.state_summary, "stopped");
+    assert_eq!(
+        stopped_report.unit_line,
+        format!("Unit: {} (disabled)", units.join("keyd.service").display())
+    );
     for expected in [
-        "○ keyd.service — Key remapping daemon".to_string(),
-        "stopped".to_string(),
-        format!("Unit: {} (disabled)", units.join("keyd.service").display()),
-        "  Process".to_string(),
-        "    Type: simple · User: root:root".to_string(),
-        "    Exec: /bin/sh -c exec sleep 30".to_string(),
-        "    Standard streams: stdin=null stdout=null stderr=capture".to_string(),
-        "    Restart: no (100ms), consecutive restarts: 0".to_string(),
-        "    Last exit: -".to_string(),
-        "  Dependencies".to_string(),
-        "    Requires: -".to_string(),
-        "    Wants: -".to_string(),
-        "    After: -".to_string(),
-        "    Before: -".to_string(),
+        "Type: simple · User: root:root",
+        "Exec: /bin/sh -c exec sleep 30",
+        "Standard streams: stdin=null stdout=null stderr=capture",
+        "Restart: no (100ms), consecutive restarts: 0",
+        "Last exit: -",
     ] {
         assert!(
-            stopped_details.contains(&expected),
-            "missing {expected:?} in {stopped_details:?}"
+            stopped_report.process.contains(&expected.to_string()),
+            "missing {expected:?} in {stopped_report:?}"
         );
     }
     assert!(
-        stopped_details
+        stopped_report
+            .process
             .iter()
-            .any(|line| line.starts_with("    Memory: ") && line.contains(" · Processes: ")),
-        "{stopped_details:?}"
+            .any(|line| line.starts_with("Memory: ") && line.contains(" · Processes: ")),
+        "{stopped_report:?}"
     );
+    for dep in ["Requires", "Wants", "After", "Before"] {
+        assert!(
+            stopped_report
+                .deps
+                .contains(&(dep.to_string(), "-".to_string())),
+            "missing {dep} in {stopped_report:?}"
+        );
+    }
 
     // ENABLE loads the unit into the running supervisor (without starting it).
     let enabled_response = send(&socket, "ENABLE keyd").unwrap();
@@ -958,43 +970,49 @@ fn enable_loads_unit_and_status_reports_per_unit_details() {
     let Response::Ok(details) = send(&socket, "STATUS keyd").unwrap() else {
         panic!("STATUS keyd failed");
     };
-    assert_eq!(details[0], "● keyd.service — Key remapping daemon");
+    let report =
+        runix_core::protocol::UnitStatusReport::decode(&details).expect("structured status");
+    assert_eq!(report.header, "● keyd.service — Key remapping daemon");
+    assert_eq!(report.state, "running");
     assert!(
-        details[1].starts_with("running (PID ") && details[1].contains(" · up "),
-        "{details:?}"
+        report.state_summary.starts_with("running (PID ")
+            && report.state_summary.contains(" · up "),
+        "{report:?}"
     );
     assert!(
-        details[2].starts_with("Unit: ") && details[2].ends_with("(enabled)"),
-        "{details:?}"
+        report.unit_line.starts_with("Unit: ") && report.unit_line.ends_with("(enabled)"),
+        "{report:?}"
     );
     for expected in [
-        "  Process",
-        "    Type: simple · User: root:root",
-        "    Standard streams: stdin=null stdout=null stderr=capture",
-        "    Restart: no (100ms), consecutive restarts: 0",
-        "    Last exit: -",
-        "  Dependencies",
-        "    Requires: -",
-        "    Wants: -",
-        "    After: -",
-        "    Before: -",
+        "Type: simple · User: root:root",
+        "Standard streams: stdin=null stdout=null stderr=capture",
+        "Restart: no (100ms), consecutive restarts: 0",
+        "Last exit: -",
     ] {
         assert!(
-            details.contains(&expected.to_string()),
-            "missing {expected:?} in {details:?}"
+            report.process.contains(&expected.to_string()),
+            "missing {expected:?} in {report:?}"
+        );
+    }
+    for dep in ["Requires", "Wants", "After", "Before"] {
+        assert!(
+            report.deps.contains(&(dep.to_string(), "-".to_string())),
+            "missing {dep} in {report:?}"
         );
     }
     assert!(
-        details
+        report
+            .process
             .iter()
-            .any(|line| line.starts_with("    Exec: /bin/sh -c ")),
+            .any(|line| line.starts_with("Exec: /bin/sh -c ")),
         "{details:?}"
     );
     assert!(
-        details
+        report
+            .process
             .iter()
-            .any(|line| line.starts_with("    Memory: ") && line.contains(" · Processes: ")),
-        "{details:?}"
+            .any(|line| line.starts_with("Memory: ") && line.contains(" · Processes: ")),
+        "{report:?}"
     );
 
     // START also loads an installed-but-never-enabled unit on demand.
@@ -1068,25 +1086,32 @@ fn failed_unit_overview_and_status_show_exit_and_output() {
     let Response::Ok(details) = send(&socket, "STATUS fail").unwrap() else {
         panic!("STATUS fail failed");
     };
-    assert_eq!(details[0], "✗ fail.service — Failing demo");
+    let report =
+        runix_core::protocol::UnitStatusReport::decode(&details).expect("structured status");
+    assert_eq!(report.header, "✗ fail.service — Failing demo");
+    assert_eq!(report.state, "failed");
     assert!(
-        details[1].starts_with("failed (exit code 42) · ") && details[1].ends_with(" ago"),
-        "{details:?}"
+        report.state_summary.starts_with("failed (exit code 42) · ")
+            && report.state_summary.ends_with(" ago"),
+        "{report:?}"
     );
     for expected in [
-        "  Process",
-        "    Exec: /bin/sh -c echo boom-cause; echo boom-stderr >&2; exit 42",
-        "    Last exit: exited with code 42",
-        "  Dependencies",
-        "  Recent Output",
-        "    │ boom-cause",
-        "    │ boom-stderr",
+        "Exec: /bin/sh -c echo boom-cause; echo boom-stderr >&2; exit 42",
+        "Last exit: exited with code 42",
     ] {
         assert!(
-            details.contains(&expected.to_string()),
-            "missing {expected:?} in {details:?}"
+            report.process.contains(&expected.to_string()),
+            "missing {expected:?} in {report:?}"
         );
     }
+    assert!(
+        report.recent.contains(&"boom-cause".to_string()),
+        "{report:?}"
+    );
+    assert!(
+        report.recent.contains(&"boom-stderr".to_string()),
+        "{report:?}"
+    );
 
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
@@ -1135,24 +1160,28 @@ fn recent_output_is_limited_to_last_ten_lines() {
     let Response::Ok(details) = send(&socket, "STATUS noisy").unwrap() else {
         panic!("STATUS noisy failed");
     };
+    let report =
+        runix_core::protocol::UnitStatusReport::decode(&details).expect("structured status");
     assert!(
-        details[1].starts_with("failed (exit code 3) · "),
-        "{details:?}"
+        report.state_summary.starts_with("failed (exit code 3) · "),
+        "{report:?}"
     );
     assert!(
-        details.contains(&"    Last exit: exited with code 3".to_string()),
-        "{details:?}"
+        report
+            .process
+            .contains(&"Last exit: exited with code 3".to_string()),
+        "{report:?}"
     );
     for n in 6..=15 {
         assert!(
-            details.contains(&format!("    │ line-{n}")),
-            "missing line-{n} in {details:?}"
+            report.recent.contains(&format!("line-{n}")),
+            "missing line-{n} in {report:?}"
         );
     }
     for n in 1..=5 {
         assert!(
-            !details.contains(&format!("    │ line-{n}")),
-            "line-{n} should have been dropped: {details:?}"
+            !report.recent.contains(&format!("line-{n}")),
+            "line-{n} should have been dropped: {report:?}"
         );
     }
     unsafe {
