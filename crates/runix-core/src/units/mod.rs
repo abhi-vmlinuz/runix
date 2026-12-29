@@ -61,15 +61,17 @@ pub fn valid_unit_name(name: &str) -> bool {
         })
 }
 
-/// A parsed `.service` or `.socket` unit.
+/// A parsed `.service`, `.socket`, or `.timer` unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
-    /// Canonical unit name, e.g. `sshd.service`, `getty@ttyS0.service`, or `dbus.socket`.
+    /// Canonical unit name, e.g. `sshd.service`, `getty@ttyS0.service`, `dbus.socket`, or `demo.timer`.
     pub name: String,
     pub unit: UnitSection,
     pub service: ServiceSection,
     /// Present for `.socket` units (or units containing a `[Socket]` section).
     pub socket: Option<SocketSection>,
+    /// Present for `.timer` units (or units containing a `[Timer]` section).
+    pub timer: Option<TimerSection>,
     pub install: InstallSection,
     /// Directives/specifiers that were ignored instead of failing the parse.
     pub warnings: Vec<String>,
@@ -79,6 +81,11 @@ impl Unit {
     /// True when this unit is a `.socket` activation unit.
     pub fn is_socket(&self) -> bool {
         self.name.ends_with(".socket")
+    }
+
+    /// True when this unit is a `.timer` unit.
+    pub fn is_timer(&self) -> bool {
+        self.name.ends_with(".timer")
     }
 
     /// True when `[Install] WantedBy=` contains `target`.
@@ -131,6 +138,32 @@ impl SocketSection {
         let stem = socket_unit_name
             .strip_suffix(".socket")
             .unwrap_or(socket_unit_name);
+        format!("{stem}.service")
+    }
+}
+
+/// `[Timer]` section for minimal monotonic timer units (I-003).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TimerSection {
+    /// Delay after supervisor start (boot) before firing once.
+    pub on_boot_sec: Option<Duration>,
+    /// Delay after timer activation before firing once.
+    pub on_startup_sec: Option<Duration>,
+    /// Repeating interval after the timer fires / target unit becomes active.
+    pub on_unit_active_sec: Option<Duration>,
+    /// Target unit to trigger (defaults to `<stem>.service`).
+    pub unit: Option<String>,
+}
+
+impl TimerSection {
+    /// Resolve the unit name triggered by this timer unit.
+    pub fn target_unit(&self, timer_unit_name: &str) -> String {
+        if let Some(unit) = &self.unit {
+            return normalize_unit_name(unit);
+        }
+        let stem = timer_unit_name
+            .strip_suffix(".timer")
+            .unwrap_or(timer_unit_name);
         format!("{stem}.service")
     }
 }
@@ -466,6 +499,10 @@ pub fn parse_unit_with_env_file_reader(
                     raw.saw_socket_section = true;
                     Section::Socket
                 }
+                "Timer" => {
+                    raw.saw_timer_section = true;
+                    Section::Timer
+                }
                 "Install" => Section::Install,
                 other => {
                     raw.warnings.push(format!("ignored section [{other}]"));
@@ -493,6 +530,7 @@ pub fn parse_unit_with_env_file_reader(
             Some(Section::Unit) => raw.parse_unit_key(key, value, line_no)?,
             Some(Section::Service) => raw.parse_service_key(key, value, line_no)?,
             Some(Section::Socket) => raw.parse_socket_key(key, value, line_no)?,
+            Some(Section::Timer) => raw.parse_timer_key(key, value, line_no)?,
             Some(Section::Install) => raw.parse_install_key(key, value, line_no)?,
             Some(Section::Other) => {
                 // Already warned about the section header; ignore its keys.
@@ -508,6 +546,7 @@ enum Section {
     Unit,
     Service,
     Socket,
+    Timer,
     Install,
     Other,
 }
@@ -656,6 +695,8 @@ struct RawUnit {
     raw_environment_files: Vec<(usize, String)>,
     saw_socket_section: bool,
     socket: SocketSection,
+    saw_timer_section: bool,
+    timer: TimerSection,
     wanted_by: Vec<String>,
     also: Vec<String>,
     warnings: Vec<String>,
@@ -705,6 +746,8 @@ impl RawUnit {
             raw_environment_files: Vec::new(),
             saw_socket_section: false,
             socket: SocketSection::default(),
+            saw_timer_section: false,
+            timer: TimerSection::default(),
             wanted_by: Vec::new(),
             also: Vec::new(),
             warnings: Vec::new(),
@@ -998,6 +1041,37 @@ impl RawUnit {
         Ok(())
     }
 
+    fn parse_timer_key(&mut self, key: &str, value: &str, line: usize) -> Result<(), ParseError> {
+        match key {
+            "OnBootSec" => {
+                self.timer.on_boot_sec = parse_optional_timer_span(value, line)?;
+            }
+            "OnStartupSec" => {
+                self.timer.on_startup_sec = parse_optional_timer_span(value, line)?;
+            }
+            "OnUnitActiveSec" => {
+                let parsed = parse_optional_timer_span(value, line)?;
+                if parsed.is_some_and(|d| d.is_zero()) {
+                    self.warnings.push(
+                        "OnUnitActiveSec=0 ignored to prevent busy-looping epoll".to_string(),
+                    );
+                    self.timer.on_unit_active_sec = None;
+                } else {
+                    self.timer.on_unit_active_sec = parsed;
+                }
+            }
+            "Unit" => self.timer.unit = non_empty(value),
+            "OnCalendar" => self.warnings.push(
+                "OnCalendar= is not supported in minimal monotonic .timer units (I-003); ignored"
+                    .to_string(),
+            ),
+            other => self
+                .warnings
+                .push(format!("ignored directive [Timer] {other}")),
+        }
+        Ok(())
+    }
+
     fn parse_install_key(
         &mut self,
         key: &str,
@@ -1135,6 +1209,23 @@ impl RawUnit {
         } else {
             None
         };
+        let timer = if self.saw_timer_section || self.name.ends_with(".timer") {
+            let mut t = self.timer;
+            if let Some(u) = t.unit.take() {
+                let expanded = normalize_unit_name(&specs.expand(&u));
+                if !valid_unit_name(&expanded) {
+                    return Err(ParseError::InvalidUnitName(expanded));
+                }
+                t.unit = Some(expanded);
+            }
+            let target = t.target_unit(&self.name);
+            if !valid_unit_name(&target) {
+                return Err(ParseError::InvalidUnitName(target));
+            }
+            Some(t)
+        } else {
+            None
+        };
 
         if specs.instance().is_some_and(str::is_empty) {
             warnings.push(format!(
@@ -1188,6 +1279,7 @@ impl RawUnit {
                 tty_path: self.tty_path.map(|v| specs.expand(&v)),
             },
             socket,
+            timer,
             install: InstallSection { wanted_by, also },
             warnings,
         })
@@ -1236,6 +1328,18 @@ fn parse_optional_mode(key: &str, value: &str, warnings: &mut Vec<String>) -> Op
             None
         }
     }
+}
+
+fn parse_optional_timer_span(value: &str, line: usize) -> Result<Option<Duration>, ParseError> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    parse_timespan(value)
+        .map(Some)
+        .map_err(|_| ParseError::InvalidTimeSpan {
+            line,
+            value: value.to_string(),
+        })
 }
 
 fn non_empty(value: &str) -> Option<String> {
