@@ -44,6 +44,12 @@ The unit is not started if a required unit is missing or fails.
 The unit waits for loaded
 .B Requires=
 units to finish activating.
+Stopping a required unit does
+.I not
+cascade to stop dependents (matching
+.BR runit / s6
+semantics): each unit is stopped explicitly with
+.BR runixctl\ stop .
 .TP
 .B Wants=
 Soft dependencies.
