@@ -27,7 +27,7 @@ COMMANDS:
     status [--all] [UNIT]  Show all units, or detailed status for one unit
     blame              Show unit activation times, slowest first
     why [--failed] [--json] [UNIT] Explain why units started, failed, skipped, or are blocked
-    watch [--json]     Stream live unit state transitions (NDJSON with --json)
+    watch              Stream live unit state transitions
     check [OPTS]       Validate enabled units, binaries, and graph offline (--json)
     graph [OPTS] [UNIT] Export dependency graph (ascii, dot, mermaid, json)
     start <UNIT>       Start a unit (loads an installed unit on demand)
@@ -270,8 +270,8 @@ impl Cli {
         if failed && command != "WHY" {
             return Err("--failed is only valid with why".to_string());
         }
-        if json && command != "WHY" && command != "WATCH" {
-            return Err("--json is only valid with why, watch, or check".to_string());
+        if json && command != "WHY" {
+            return Err("--json is only valid with why or check".to_string());
         }
         let request = match command.as_str() {
             "STATUS" => match positionals.len() {
@@ -928,7 +928,7 @@ fn render_why(
     out
 }
 
-fn run_watch(socket: &Path, json: bool) -> ExitCode {
+fn run_watch(socket: &Path) -> ExitCode {
     use std::io::{BufRead, BufReader};
     let mut stream = match UnixStream::connect(socket) {
         Ok(s) => s,
@@ -975,11 +975,7 @@ fn run_watch(socket: &Path, json: bool) -> ExitCode {
                 if text.is_empty() {
                     continue;
                 }
-                let formatted = if json {
-                    text.to_string()
-                } else {
-                    format_watch_line(text)
-                };
+                let formatted = format_watch_line(text);
                 if let Err(err) = writeln!(out, "{formatted}").and_then(|()| out.flush()) {
                     if err.kind() == std::io::ErrorKind::BrokenPipe {
                         return ExitCode::SUCCESS;
@@ -1129,7 +1125,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     if matches!(request, Request::Watch) {
-        return run_watch(&cli.socket, cli.json);
+        return run_watch(&cli.socket);
     }
     match send_request(&cli.socket, request) {
         Ok(Response::Ok(lines)) => {
@@ -1556,9 +1552,9 @@ mod tests {
 
     #[test]
     fn parses_and_formats_watch() {
-        let cli = Cli::parse(args(&["watch", "--json"])).unwrap();
+        let cli = Cli::parse(args(&["watch"])).unwrap();
         assert_eq!(cli.request, Some(Request::Watch));
-        assert!(cli.json);
+        assert!(Cli::parse(args(&["watch", "--json"])).is_err());
         assert!(Cli::parse(args(&["watch", "--failed"])).is_err());
         assert!(Cli::parse(args(&["watch", "extra"])).is_err());
         assert_eq!(
