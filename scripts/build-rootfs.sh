@@ -148,7 +148,7 @@ Description=sd_notify demo service using socat
 [Service]
 Type=notify
 Restart=no
-ExecStart=/bin/sh -c '{ echo READY=1; echo "STATUS=rootfs notify demo ready"; } | socat -u - UNIX-SENDTO:$$NOTIFY_SOCKET; exec sleep 300'
+ExecStart=/bin/sh -c '{ echo READY=1; echo "STATUS=rootfs notify demo ready"; sleep 1; } | socat -u - UNIX-SENDTO:$$NOTIFY_SOCKET; exec sleep 300'
 EOF
 
 cat > "$ROOTFS_DIR/etc/runix/system/oneshot.service" <<'EOF'

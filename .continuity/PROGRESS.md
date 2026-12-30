@@ -1,13 +1,13 @@
 # Progress
 
 ## Last known state
-On branch `chore/arch-socket-activated-dbus` from `main` at `4b1a83d` (PR #40 merged). Replaced `scripts/arch/runix-dbus-broker.sh` with upstream `dbus.socket` + `scripts/arch/dbus.socket.d/10-runix-service.conf` (`Service=dbus-broker.service`) and socket-activated classic `dbus-daemon --system --address=systemd: --nofork --nopidfile`. Verified live in a throwaway Arch KVM overlay (`PolicyKit1` and `Accounts` activated cleanly, `INTERACTIVE_TEST: PASSED`).
+On branch `fix/notify-demo-helper-race` from `main` at `66a0759` (PR #41 merged: `runix-dbus-broker.sh` replaced with upstream `dbus.socket` + drop-in). Fixed `I-127` in `scripts/build-rootfs.sh` (`notify-demo.service` keeps `socat` alive briefly via `sleep 1` while keeping `I-105`'s strict `SO_PASSCRED` check and `0666` socket mode for self-dropping daemons).
 
 ## Current task
-- Goal: merge PR #41 (`chore/arch-socket-activated-dbus`), then address `I-127` (`on_notify` exiting-helper race) carefully without weakening `I-105`.
-- Status: edits ready; running syntax checks and merging PR #41.
-- In scope: `scripts/arch/`, `scripts/{build-arch-desktop,install-runix-on-arch,patch-runix-on-existing-arch,ci}.sh`, `packaging/arch/`, `docs/README.md`, `.continuity/`.
-- Out of scope: bare-metal `p4` (Void), installing Debian on `p6`, `Overview.md`, `units/mod.rs`, `protocol.rs`, `state.rs`.
+- Goal: verify Void VM overlay and merge `fix/notify-demo-helper-race`, then user patches Arch `p6` with `main` and daily-drives with optional `runix.log_level=debug runix.log_file=/var/log/runix.log`.
+- Status: verifying `notify-demo.service` in Void VM overlay.
+- In scope: `scripts/build-rootfs.sh`, `.continuity/`.
+- Out of scope: weakening `I-105` / `NOTIFY_SOCKET` `SO_PASSCRED`, bare-metal `p4` (Void), installing Debian on `p6`.
 
 ## Last session
 - Done (2026-12-30):
