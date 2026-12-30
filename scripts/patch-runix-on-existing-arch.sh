@@ -61,6 +61,8 @@ for unit in dbus-broker sysctl udev udev-trigger elogind \
 done
 install -Dm0644 "$ROOT_DIR/scripts/arch/systemd-modules-load.service.d/runix-order.conf" \
     "$SYSTEM_DIR/systemd-modules-load.service.d/runix-order.conf"
+install -Dm0644 "$ROOT_DIR/scripts/arch/bluetooth.service.d/10-runix-no-condition.conf" \
+    "$SYSTEM_DIR/bluetooth.service.d/10-runix-no-condition.conf"
 # Switch previously enabled custom units to unmodified upstream systemd units.
 for unit in containerd.service docker.service bluetooth.service; do
     rm -f "$SYSTEM_DIR/$unit"

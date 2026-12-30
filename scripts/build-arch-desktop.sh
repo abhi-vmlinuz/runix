@@ -215,6 +215,7 @@ install -m 0644 "$ROOT_DIR/scripts/arch/session-check.service" "$ROOTFS_DIR/etc/
 install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$ROOTFS_DIR/etc/runix/system/getty-tty1.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$ROOTFS_DIR/etc/runix/system/network.service"
 install -Dm 0644 "$ROOT_DIR/scripts/arch/systemd-modules-load.service.d/runix-order.conf" "$ROOTFS_DIR/etc/runix/system/systemd-modules-load.service.d/runix-order.conf"
+install -Dm 0644 "$ROOT_DIR/scripts/arch/bluetooth.service.d/10-runix-no-condition.conf" "$ROOTFS_DIR/etc/runix/system/bluetooth.service.d/10-runix-no-condition.conf"
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$ROOTFS_DIR/etc/runix/system/sysctl.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$ROOTFS_DIR/etc/runix/system/udev.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$ROOTFS_DIR/etc/runix/system/udev-trigger.service"
