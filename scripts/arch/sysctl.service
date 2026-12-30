@@ -1,6 +1,6 @@
 [Unit]
 Description=Apply kernel sysctl settings
-After=modules-load.service
+After=systemd-modules-load.service
 
 [Service]
 Type=oneshot

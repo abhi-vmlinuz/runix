@@ -55,10 +55,12 @@ install -Dm0755 "$RUNIXCTL_BIN" "$TARGET/usr/bin/runixctl"
 "$ROOT_DIR/scripts/install-docs.sh" "$TARGET"
 
 echo "== updating runix units and helper scripts"
-for unit in dbus-broker modules-load sysctl udev udev-trigger elogind \
+for unit in dbus-broker sysctl udev udev-trigger elogind \
     network wpa_supplicant; do
     install -m0644 "$ROOT_DIR/scripts/arch/$unit.service" "$SYSTEM_DIR/$unit.service"
 done
+install -Dm0644 "$ROOT_DIR/scripts/arch/systemd-modules-load.service.d/runix-order.conf" \
+    "$SYSTEM_DIR/systemd-modules-load.service.d/runix-order.conf"
 # Switch previously enabled custom units to unmodified upstream systemd units.
 for unit in containerd.service docker.service bluetooth.service; do
     rm -f "$SYSTEM_DIR/$unit"
@@ -66,6 +68,16 @@ for unit in containerd.service docker.service bluetooth.service; do
         ln -sfn "/usr/lib/systemd/system/$unit" "$TARGET/etc/runix/enabled/$unit"
     fi
 done
+if [ -e "$TARGET/etc/runix/enabled/modules-load.service" ] || [ -L "$TARGET/etc/runix/enabled/modules-load.service" ]; then
+    rm -f "$TARGET/etc/runix/enabled/modules-load.service"
+    if [ -f "$TARGET/usr/lib/systemd/system/systemd-modules-load.service" ]; then
+        ln -sfn "/usr/lib/systemd/system/systemd-modules-load.service" \
+            "$TARGET/etc/runix/enabled/systemd-modules-load.service"
+    fi
+fi
+rm -f "$SYSTEM_DIR/modules-load.service" \
+    "$TARGET/usr/local/bin/runix-modules-load" \
+    "$TARGET/usr/local/bin/runix-niri-session"
 if [ -L "$TARGET/etc/runix/enabled/docker.service" ] && [ -f "$TARGET/usr/lib/systemd/system/docker.socket" ]; then
     ln -sfn "/usr/lib/systemd/system/docker.socket" "$TARGET/etc/runix/enabled/docker.socket"
 fi
@@ -78,10 +90,12 @@ rm -f "$TARGET/etc/runix/enabled/journald.service" "$SYSTEM_DIR/journald.service
 install -m0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$SYSTEM_DIR/NetworkManager.service"
 install -m0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
 install -m0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$TARGET/usr/local/bin/runix-dbus-broker"
-install -m0755 "$ROOT_DIR/scripts/arch/runix-modules-load.sh" "$TARGET/usr/local/bin/runix-modules-load"
-install -m0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$TARGET/usr/local/bin/runix-network"
+if [ -L "$TARGET/etc/runix/enabled/network.service" ]; then
+    install -m0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$TARGET/usr/local/bin/runix-network"
+else
+    rm -f "$TARGET/usr/local/bin/runix-network"
+fi
 install -m0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$TARGET/usr/local/bin/runix-sync-boot"
-install -m0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$TARGET/usr/local/bin/runix-niri-session"
 install -m0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$TARGET/etc/pacman.d/hooks/95-runix-esp-sync.hook"
 install -Dm0644 "$ROOT_DIR/scripts/arch/49-runix-wheel-network.rules" "$TARGET/usr/share/polkit-1/rules.d/49-runix-wheel-network.rules"
 mkdir -p "$TARGET/etc/udev/rules.d"

@@ -100,21 +100,22 @@ echo "== installing man pages and shell completions"
 
 echo "== installing native units into $SYSTEM_DIR"
 install -m 0644 "$ROOT_DIR/scripts/arch/dbus-broker.service" "$SYSTEM_DIR/dbus-broker.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/modules-load.service" "$SYSTEM_DIR/modules-load.service"
+install -Dm 0644 "$ROOT_DIR/scripts/arch/systemd-modules-load.service.d/runix-order.conf" "$SYSTEM_DIR/systemd-modules-load.service.d/runix-order.conf"
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$SYSTEM_DIR/sysctl.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$SYSTEM_DIR/udev.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$SYSTEM_DIR/udev-trigger.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/elogind.service" "$SYSTEM_DIR/elogind.service"
-# Older releases installed a oneshot that changed the daemon's socket mode.
-rm -f "$ENABLED_DIR/control-socket-perms.service" "$SYSTEM_DIR/control-socket-perms.service"
+# Older releases installed a oneshot that changed the daemon's socket mode and
+# a custom modules-load wrapper.
+rm -f "$ENABLED_DIR/control-socket-perms.service" "$SYSTEM_DIR/control-socket-perms.service" \
+    "$ENABLED_DIR/modules-load.service" "$SYSTEM_DIR/modules-load.service" \
+    "$(in_target /usr/local/bin/runix-modules-load)" \
+    "$(in_target /usr/local/bin/runix-niri-session)"
 install -m 0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$SYSTEM_DIR/getty-tty1.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$SYSTEM_DIR/network.service"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$(in_target /usr/local/bin/runix-dbus-broker)"
-install -m 0755 "$ROOT_DIR/scripts/arch/runix-modules-load.sh" "$(in_target /usr/local/bin/runix-modules-load)"
-install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$(in_target /usr/local/bin/runix-network)"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$(in_target /usr/local/bin/runix-sync-boot)"
-install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$(in_target /usr/local/bin/runix-niri-session)"
 mkdir -p "$(in_target /etc/modules-load.d)"
 printf 'uinput\n' > "$(in_target /etc/modules-load.d/runix-uinput.conf)"
 if [ -d "$(in_target /etc/pacman.d)" ]; then
@@ -207,7 +208,7 @@ EOF
 
 echo "== configuring enabled units in $ENABLED_DIR"
 # Remove only runix-managed entries, then recreate the selected set.
-MANAGED_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service network.service iwd.service NetworkManager.service wpa_supplicant.service bluetooth.service containerd.service docker.service docker.socket niri.service sway.service getty-tty1.service sshdgenkeys.service sshd.service"
+MANAGED_UNITS="user-runtime-dir.service journald.service dbus-broker.service modules-load.service systemd-modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service polkit.service network.service iwd.service NetworkManager.service wpa_supplicant.service bluetooth.service containerd.service docker.service docker.socket niri.service sway.service getty-tty1.service sshdgenkeys.service sshd.service"
 for unit in $MANAGED_UNITS; do
     rm -f "$ENABLED_DIR/$unit"
 done
@@ -217,15 +218,21 @@ enable_unit() {
     ln -sfn "/etc/runix/system/$unit" "$ENABLED_DIR/$unit"
 }
 
-CORE_UNITS="user-runtime-dir.service dbus-broker.service modules-load.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service getty-tty1.service"
+CORE_UNITS="user-runtime-dir.service dbus-broker.service sysctl.service udev.service udev-trigger.service seatd.service elogind.service getty-tty1.service"
 for unit in $CORE_UNITS; do
     enable_unit "$unit"
 done
+if [ -f "$(in_target /usr/lib/systemd/system/systemd-modules-load.service)" ]; then
+    ln -sfn "/usr/lib/systemd/system/systemd-modules-load.service" "$ENABLED_DIR/systemd-modules-load.service"
+fi
 
 NETWORK="${RUNIX_NETWORK:-dhcpcd}"
 for net in $NETWORK; do
     case "$net" in
-        dhcpcd) enable_unit network.service ;;
+        dhcpcd)
+            install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$(in_target /usr/local/bin/runix-network)"
+            enable_unit network.service
+            ;;
         networkmanager) enable_unit NetworkManager.service ;;
         iwd) enable_unit iwd.service ;;
         *)

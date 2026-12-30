@@ -192,13 +192,14 @@ mkdir -p "$ROOTFS_DIR/usr/local/bin" "$ROOTFS_DIR/etc/niri" "$ROOTFS_DIR/etc/run
 install -m 0755 "$RUNIX_BIN" "$ROOTFS_DIR/sbin/runix"
 install -m 0755 "$RUNIXCTL_BIN" "$ROOTFS_DIR/usr/bin/runixctl"
 "$ROOT_DIR/scripts/install-docs.sh" "$ROOTFS_DIR"
-install -m 0755 "$ROOT_DIR/scripts/runix-wm-demo.sh" "$ROOTFS_DIR/usr/local/bin/runix-wm-demo"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$ROOTFS_DIR/usr/local/bin/runix-dbus-broker"
-install -m 0755 "$ROOT_DIR/scripts/arch/runix-modules-load.sh" "$ROOTFS_DIR/usr/local/bin/runix-modules-load"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$ROOTFS_DIR/usr/local/bin/runix-network"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$ROOTFS_DIR/usr/local/bin/runix-sync-boot"
-install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-session"
-install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-capture.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-capture"
+if [ "$WM_COMPOSITOR" != "interactive" ]; then
+    install -m 0755 "$ROOT_DIR/scripts/runix-wm-demo.sh" "$ROOTFS_DIR/usr/local/bin/runix-wm-demo"
+    install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-session.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-session"
+    install -m 0755 "$ROOT_DIR/scripts/arch/runix-niri-capture.sh" "$ROOTFS_DIR/usr/local/bin/runix-niri-capture"
+fi
 mkdir -p "$ROOTFS_DIR/etc/pacman.d/hooks"
 install -m 0644 "$ROOT_DIR/scripts/arch/runix-esp-sync.hook" "$ROOTFS_DIR/etc/pacman.d/hooks/95-runix-esp-sync.hook"
 install -m 0644 "$ROOT_DIR/scripts/niri-config.kdl" "$ROOTFS_DIR/etc/niri/config.kdl"
@@ -213,7 +214,7 @@ install -m 0644 "$ROOT_DIR/scripts/arch/xfce.service" "$ROOTFS_DIR/etc/runix/sys
 install -m 0644 "$ROOT_DIR/scripts/arch/session-check.service" "$ROOTFS_DIR/etc/runix/system/session-check.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$ROOTFS_DIR/etc/runix/system/getty-tty1.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$ROOTFS_DIR/etc/runix/system/network.service"
-install -m 0644 "$ROOT_DIR/scripts/arch/modules-load.service" "$ROOTFS_DIR/etc/runix/system/modules-load.service"
+install -Dm 0644 "$ROOT_DIR/scripts/arch/systemd-modules-load.service.d/runix-order.conf" "$ROOTFS_DIR/etc/runix/system/systemd-modules-load.service.d/runix-order.conf"
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$ROOTFS_DIR/etc/runix/system/sysctl.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$ROOTFS_DIR/etc/runix/system/udev.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$ROOTFS_DIR/etc/runix/system/udev-trigger.service"
@@ -228,7 +229,9 @@ install -m 0644 "$ROOT_DIR/scripts/arch/modules-dev.conf" "$ROOTFS_DIR/etc/modul
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl-dev.conf" "$ROOTFS_DIR/etc/sysctl.d/99-runix-dev.conf"
 install -m 0755 "$ROOT_DIR/scripts/arch/interactive-boot-test.sh" "$ROOTFS_DIR/etc/runix/boot-test.sh"
 mkdir -p "$ROOTFS_DIR/home/arch/.config/autostart"
-install -m 0644 "$ROOT_DIR/scripts/arch/runix-demo.desktop" "$ROOTFS_DIR/home/arch/.config/autostart/runix-demo.desktop"
+if [ "$WM_COMPOSITOR" != "interactive" ]; then
+    install -m 0644 "$ROOT_DIR/scripts/arch/runix-demo.desktop" "$ROOTFS_DIR/home/arch/.config/autostart/runix-demo.desktop"
+fi
 install -m 0644 "$ROOT_DIR/scripts/arch/polkit-agent.desktop" "$ROOTFS_DIR/home/arch/.config/autostart/polkit-agent.desktop"
 install -m 0644 "$ROOT_DIR/scripts/arch/sway.service" "$ROOTFS_DIR/etc/runix/system/sway.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/niri.service" "$ROOTFS_DIR/etc/runix/system/niri.service"
@@ -241,11 +244,11 @@ if [ "$WM_COMPOSITOR" = "xfce" ]; then
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
 elif [ "$WM_COMPOSITOR" = "interactive" ]; then
-    for unit in user-runtime-dir.service dbus-broker.service elogind.service modules-load.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service; do
+    for unit in user-runtime-dir.service dbus-broker.service elogind.service sysctl.service udev.service udev-trigger.service network.service getty-tty1.service; do
         ln -sfn "/etc/runix/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
     done
-    # Use unmodified upstream containerd and socket-activated docker units.
-    for unit in containerd.service docker.service docker.socket; do
+    # Use unmodified upstream systemd-modules-load, containerd, and docker units.
+    for unit in systemd-modules-load.service containerd.service docker.service docker.socket; do
         if [ -f "$ROOTFS_DIR/usr/lib/systemd/system/$unit" ]; then
             ln -sfn "/usr/lib/systemd/system/$unit" "$ROOTFS_DIR/etc/runix/enabled/$unit"
         fi
