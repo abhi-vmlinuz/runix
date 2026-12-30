@@ -224,6 +224,14 @@ overrides this value (last occurrence wins), for example
 .B runix.log_level=warn
 in a bootloader entry.
 At
+.BR debug ,
+lines include monotonic
+.B [+S.MMMs]
+timestamps and extra diagnostics (condition checks, exec argv, sandbox flags,
+and
+.B Wants=
+auto-queuing).
+At
 .BR warn
 and above, runix's per-unit lifecycle lines and captured service output are not written to the console, which keeps the getty login prompt visible.
 Service logs can also be discarded per unit with
@@ -241,9 +249,14 @@ overrides this value (set to
 .BR none ,
 .BR off ,
 or empty to disable).
+On open, a
+.B === boot ... ===
+separator line is written to delimit reboots.
 All messages at
 .B info
-and above (including service output) are appended even when console output is
+and above (plus
+.B debug
+when enabled), including service output, are appended even when console output is
 restricted to
 .BR warn .
 When the file exceeds 4 MiB it rotates to

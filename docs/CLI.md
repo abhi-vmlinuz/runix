@@ -107,10 +107,10 @@ demand).
 
 | Name | Source | Description |
 |---|---|---|
-| `RUNIX_LOG_LEVEL` | environment | Console log level: `debug` (`0`), `info` (`1`, default), `warn` (`2`), `error` (`3`) or `quiet` (`4`). At `warn` and above, lifecycle info lines and forwarded service output are suppressed on the console; warnings/errors remain. |
-| `RUNIX_LOG_FILE` | environment | Persistent log file path (default `/run/runix/runix.log` in PID 1; disabled in subreaper unless set). Captures `info` and above regardless of console level, rotating to `<path>.1` at 4 MiB. Set to `none`/`off`/empty to disable. |
+| `RUNIX_LOG_LEVEL` | environment | Console log level: `debug` (`0`), `info` (`1`, default), `warn` (`2`), `error` (`3`) or `quiet` (`4`). At `debug`, lines include monotonic `[+S.MMMs]` timestamps and extra diagnostics (conditions, exec argv, sandbox flags, `Wants=` auto-queuing). At `warn` and above, lifecycle info lines and forwarded service output are suppressed on the console; warnings/errors remain. |
+| `RUNIX_LOG_FILE` | environment | Persistent log file path (default `/run/runix/runix.log` in PID 1; disabled in subreaper unless set). Writes a `=== boot ... ===` separator on open and captures `info` and above (plus `debug` when `runix.log_level=debug`) regardless of console level, rotating to `<path>.1` at 4 MiB. Set to `none`/`off`/empty to disable. |
 | `RUNIX_LOG_TICKS` | environment | When set, logs one `timer tick N` line per timer tick (debug/test only; off by default). |
-| `runix.log_level=<level>` | kernel command line | Overrides `RUNIX_LOG_LEVEL`; last occurrence wins. Generated Arch boot entries use `runix.log_level=warn`. |
+| `runix.log_level=<level>` | kernel command line | Overrides `RUNIX_LOG_LEVEL`; last occurrence wins. Use `runix.log_level=debug runix.log_file=/var/log/runix.log` for full persistent debugging across reboots; remove both flags to return to defaults (`warn` / `tmpfs`). |
 | `runix.log_file=<path>` | kernel command line | Overrides `RUNIX_LOG_FILE`. Use `runix.log_file=/var/log/runix.log` to persist logs across crashes and reboots instead of `tmpfs` `/run/runix/runix.log`. |
 | `runix.on_fatal=<policy>` | kernel command line | Unrecoverable PID 1 failure/panic policy: `emergency` (default: print bypassing `quiet`, best-effort `plymouth quit`, spawn `/sbin/sulogin` or `/bin/sh`, reap zombies), `park`, `reboot`, or `poweroff`. |
 | `runix.boot_test=1` | kernel command line | When `/etc/runix/boot-test.sh` exists, spawns it as an unmanaged test child. |
