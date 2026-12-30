@@ -1,13 +1,13 @@
 # Progress
 
 ## Last known state
-On branch `feat/debian-vm-expand` from `main` at `44c5c19` (PR #39 merged). Expanded Debian 13 VM test to verify live `uuidd.socket` activation (`uuidgen -t`), `systemd-tmpfiles-clean.timer`, `dbus.service` `ExecReload=`, D-Bus activation of `polkitd` via classic socket-activated `dbus-daemon` (dropping `--systemd-activation` via drop-in, zero shell wrapper), and multi-boot persistent debug logs (`boot_count=1 -> 2`). Caught and fixed `I-129` (`DEFAULT_SOCKET_MODE = 0o666` per `systemd.socket(5)` when `SocketMode=` is omitted).
+On branch `chore/arch-socket-activated-dbus` from `main` at `4b1a83d` (PR #40 merged). Replaced `scripts/arch/runix-dbus-broker.sh` with upstream `dbus.socket` + `scripts/arch/dbus.socket.d/10-runix-service.conf` (`Service=dbus-broker.service`) and socket-activated classic `dbus-daemon --system --address=systemd: --nofork --nopidfile`. Verified live in a throwaway Arch KVM overlay (`PolicyKit1` and `Accounts` activated cleanly, `INTERACTIVE_TEST: PASSED`).
 
 ## Current task
-- Goal: verify `./scripts/virsh-debian-test.sh` + `./scripts/ci.sh` and merge PR #40.
-- Status: fixes applied; running verification next.
-- In scope: `crates/runix/src/sockets.rs`, `scripts/debian-boot-test.sh`, `scripts/virsh-debian-test.sh`, `docs/README.md`, `.continuity/`.
-- Out of scope: bare-metal `p4` (Void) and `p6` (Arch), `Overview.md`, `units/mod.rs`, `protocol.rs`, `state.rs`.
+- Goal: merge PR #41 (`chore/arch-socket-activated-dbus`), then address `I-127` (`on_notify` exiting-helper race) carefully without weakening `I-105`.
+- Status: edits ready; running syntax checks and merging PR #41.
+- In scope: `scripts/arch/`, `scripts/{build-arch-desktop,install-runix-on-arch,patch-runix-on-existing-arch,ci}.sh`, `packaging/arch/`, `docs/README.md`, `.continuity/`.
+- Out of scope: bare-metal `p4` (Void), installing Debian on `p6`, `Overview.md`, `units/mod.rs`, `protocol.rs`, `state.rs`.
 
 ## Last session
 - Done (2026-12-30):

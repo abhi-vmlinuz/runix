@@ -29,7 +29,7 @@ As the default PID 1 (no `init=/sbin/runix` needed in GRUB, `systemd-boot`, or `
 sudo pacman -U runix-*.pkg.tar.zst runix-init-*.pkg.tar.zst
 ```
 
-Before rebooting with `runix-init`, make sure `/etc/runix/enabled/` has the units needed to boot (at minimum `getty-tty1.service`, `dbus-broker.service`, `elogind.service`, `udev.service`, `udev-trigger.service`, `systemd-modules-load.service`, and networking) and that your initramfs uses the `udev` hook instead of `systemd`.
+Before rebooting with `runix-init`, make sure `/etc/runix/enabled/` has the units needed to boot (at minimum `getty-tty1.service`, `dbus.socket`, `dbus-broker.service`, `elogind.service`, `udev.service`, `udev-trigger.service`, `systemd-modules-load.service`, and networking) and that your initramfs uses the `udev` hook instead of `systemd`.
 
 ## Rescue fallback
 

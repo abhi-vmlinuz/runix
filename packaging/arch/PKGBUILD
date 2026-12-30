@@ -64,8 +64,10 @@ package_runix() {
     install -Dm0644 \
         scripts/arch/bluetooth.service.d/10-runix-no-condition.conf \
         "$pkgdir/usr/share/runix/arch/bluetooth.service.d/10-runix-no-condition.conf"
+    install -Dm0644 \
+        scripts/arch/dbus.socket.d/10-runix-service.conf \
+        "$pkgdir/usr/share/runix/arch/dbus.socket.d/10-runix-service.conf"
     install -m0755 \
-        scripts/arch/runix-dbus-broker.sh \
         scripts/arch/runix-network.sh \
         "$pkgdir/usr/share/runix/arch/"
 }
