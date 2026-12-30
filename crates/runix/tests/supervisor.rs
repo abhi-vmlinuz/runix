@@ -1559,3 +1559,61 @@ fn no_new_privileges_is_enforced_in_child() {
         "expected NoNewPrivs: 1 in child /proc/self/status:\n{stderr}"
     );
 }
+
+#[test]
+fn exec_stop_post_runs_after_stop_and_crash() {
+    let units = TempUnits::new("stop-post");
+    let stop_marker = units.dir.join("stop-post-ran");
+    let crash_marker = units.dir.join("crash-post-ran");
+
+    units.write(
+        "clean.service",
+        &format!(
+            "[Service]\nType=simple\nExecStart=/bin/sleep 30\nExecStopPost=/bin/sh -c 'echo clean >> {}'\nExecStopPost=/bin/sh -c 'echo second >> {}'\n",
+            stop_marker.display(),
+            stop_marker.display()
+        ),
+    );
+    units.write(
+        "crash.service",
+        &format!(
+            "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'exit 7'\nExecStopPost=/bin/sh -c 'echo crash > {}'\n",
+            crash_marker.display()
+        ),
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(["--tick-ms", "50", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(&units.dir)
+        .arg("clean.service")
+        .arg("crash.service")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix");
+
+    sleep(Duration::from_millis(500));
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&stop_marker).unwrap_or_default(),
+        "clean\nsecond\n",
+        "expected both ExecStopPost lines to run on stop:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&crash_marker).unwrap_or_default(),
+        "crash\n",
+        "expected ExecStopPost to run after non-zero exit:\n{stderr}"
+    );
+}

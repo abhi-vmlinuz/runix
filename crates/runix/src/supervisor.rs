@@ -107,6 +107,8 @@ enum StopPhase {
     Terminate { deadline: Instant },
     /// `cgroup.kill`/SIGKILL was sent; waiting until `deadline` for reaping.
     Kill { deadline: Instant },
+    /// Waiting for the current `ExecStopPost=` hook to exit.
+    ExecStopPost { deadline: Instant },
 }
 
 struct StagedUnitReload {
@@ -137,6 +139,8 @@ pub struct Service {
     // Stop progress
     stop_exec_index: usize,
     stop_exec_pid: Option<u32>,
+    stop_post_index: usize,
+    stop_post_pid: Option<u32>,
     stop_phase: Option<StopPhase>,
     restart_after_stop: bool,
     pending_reload: Option<StagedUnitReload>,
@@ -191,6 +195,8 @@ impl Service {
             identity: Identity::default(),
             stop_exec_index: 0,
             stop_exec_pid: None,
+            stop_post_index: 0,
+            stop_post_pid: None,
             stop_phase: None,
             restart_after_stop: false,
             pending_reload: None,
@@ -915,7 +921,8 @@ impl Supervisor {
             let stop_deadline = match &service.stop_phase {
                 Some(StopPhase::ExecStop { deadline })
                 | Some(StopPhase::Terminate { deadline })
-                | Some(StopPhase::Kill { deadline }) => Some(*deadline),
+                | Some(StopPhase::Kill { deadline })
+                | Some(StopPhase::ExecStopPost { deadline }) => Some(*deadline),
                 None => None,
             };
             for candidate in [
@@ -1228,7 +1235,7 @@ impl Supervisor {
                     log::warn(format_args!(
                         "{name}: shutdown hard deadline reached; forcing stop"
                     ));
-                    self.finalize_stop(&name, rt, now);
+                    self.finalize_stop(&name, rt, now, false);
                 }
                 let elapsed = stop_start.elapsed();
                 if elapsed >= Duration::from_millis(200) {
@@ -1944,6 +1951,7 @@ impl Supervisor {
             Main,
             PreHook,
             StopHook,
+            StopPostHook,
             ReloadHook,
         }
         let mut matched: Option<(String, Role)> = None;
@@ -1954,6 +1962,10 @@ impl Supervisor {
             }
             if service.stop_exec_pid == Some(pid) {
                 matched = Some((name.clone(), Role::StopHook));
+                break;
+            }
+            if service.stop_post_pid == Some(pid) {
+                matched = Some((name.clone(), Role::StopPostHook));
                 break;
             }
             if service.reload_pid == Some(pid) {
@@ -2091,6 +2103,26 @@ impl Supervisor {
                 }
                 // No more ExecStop hooks: send SIGTERM to the remaining processes.
                 self.enter_terminate_phase(&name, rt, rt.stop_grace, now);
+            }
+            Role::StopPostHook => {
+                {
+                    let service = self.services.get_mut(&name).unwrap();
+                    service.stop_post_pid = None;
+                    service.stop_post_index += 1;
+                }
+                match exit {
+                    Some(status) => log::info(format_args!(
+                        "{name}: ExecStopPost exited {}",
+                        status.describe()
+                    )),
+                    None => log::warn(format_args!(
+                        "{name}: ExecStopPost ended without exit status"
+                    )),
+                }
+                if self.spawn_next_stop_post(&name, rt, now) {
+                    return;
+                }
+                self.finish_stop(&name, rt, now);
             }
             Role::ReloadHook => {
                 let (unit, index) = {
@@ -2359,6 +2391,14 @@ impl Supervisor {
                         service.process_group = None;
                     }
                 }
+                if self.services.get(&name).is_some_and(|s| {
+                    !s.unit.service.exec_stop_post.is_empty()
+                        && s.stop_phase.is_none()
+                        && s.stop_post_pid.is_none()
+                }) {
+                    self.services.get_mut(&name).unwrap().stop_post_index = 0;
+                    let _ = self.spawn_next_stop_post(&name, rt, now);
+                }
             }
         }
     }
@@ -2608,6 +2648,8 @@ impl Supervisor {
         service.pre_pid = None;
         service.stop_exec_index = 0;
         service.stop_exec_pid = None;
+        service.stop_post_index = 0;
+        service.stop_post_pid = None;
         service.stop_phase = None;
         service.restart_after_stop = false;
         service.pidfile_wait = None;
@@ -2848,7 +2890,7 @@ impl Supervisor {
             ) {
                 set_state(service, ServiceState::Stopping);
             }
-            let _ = self.finalize_stop(name, rt, now);
+            let _ = self.finalize_stop(name, rt, now, true);
             return;
         }
 
@@ -2861,13 +2903,16 @@ impl Supervisor {
             ) {
                 set_state(service, ServiceState::Stopping);
             }
-            let _ = self.finalize_stop(name, rt, now);
+            let _ = self.finalize_stop(name, rt, now, true);
             return;
         }
 
-        // A repeated stop must not discard an ExecStop hook or kill deadline
-        // that is already in progress.
-        if service.stop_phase.is_some() || service.stop_exec_pid.is_some() {
+        // A repeated stop must not discard an ExecStop/ExecStopPost hook or kill
+        // deadline that is already in progress.
+        if service.stop_phase.is_some()
+            || service.stop_exec_pid.is_some()
+            || service.stop_post_pid.is_some()
+        {
             return;
         }
 
@@ -2903,11 +2948,13 @@ impl Supervisor {
             set_state(service, ServiceState::Stopping);
         }
         if !has_processes {
-            let _ = self.finalize_stop(name, rt, now);
+            let _ = self.finalize_stop(name, rt, now, true);
             return;
         }
         service.stop_exec_index = 0;
         service.stop_exec_pid = None;
+        service.stop_post_index = 0;
+        service.stop_post_pid = None;
         service.stop_phase = None;
 
         let unit = service.unit.clone();
@@ -3083,6 +3130,22 @@ impl Supervisor {
             }
             return;
         }
+        if let Some(post_pid) = service.stop_post_pid {
+            if let Some(StopPhase::ExecStopPost { deadline }) = service.stop_phase
+                && now >= deadline
+            {
+                log::warn(format_args!(
+                    "{name}: ExecStopPost timed out; killing pid {post_pid}"
+                ));
+                unsafe {
+                    libc::kill(post_pid as i32, libc::SIGKILL);
+                }
+                let service = self.services.get_mut(name).unwrap();
+                service.stop_post_pid = None;
+                self.finish_stop(name, rt, now);
+            }
+            return;
+        }
         let phase = match service.stop_phase {
             Some(phase) => phase,
             None => return,
@@ -3094,9 +3157,12 @@ impl Supervisor {
             StopPhase::ExecStop { .. } => {
                 self.enter_terminate_phase(name, rt, grace, now);
             }
+            StopPhase::ExecStopPost { .. } => {
+                self.finish_stop(name, rt, now);
+            }
             StopPhase::Terminate { deadline } => {
                 if processes_gone && main_gone {
-                    let _ = self.finalize_stop(name, rt, now);
+                    let _ = self.finalize_stop(name, rt, now, true);
                     return;
                 }
                 if now >= deadline {
@@ -3135,14 +3201,14 @@ impl Supervisor {
             }
             StopPhase::Kill { deadline } => {
                 if processes_gone && main_gone {
-                    let _ = self.finalize_stop(name, rt, now);
+                    let _ = self.finalize_stop(name, rt, now, true);
                     return;
                 }
                 if now >= deadline {
                     log::warn(format_args!(
                         "{name}: stop timeout reached with processes still alive"
                     ));
-                    if self.finalize_stop(name, rt, now) {
+                    if self.finalize_stop(name, rt, now, true) {
                         return;
                     }
                     if let Some(service) = self.services.get_mut(name) {
@@ -3155,7 +3221,52 @@ impl Supervisor {
         }
     }
 
-    fn finalize_stop(&mut self, name: &str, rt: &mut Runtime, now: Instant) -> bool {
+    fn spawn_next_stop_post(&mut self, name: &str, rt: &mut Runtime, now: Instant) -> bool {
+        loop {
+            let (unit, index, env, identity, timeout) = {
+                let Some(service) = self.services.get(name) else {
+                    return false;
+                };
+                (
+                    service.unit.clone(),
+                    service.stop_post_index,
+                    service.unit.service.environment.clone(),
+                    service.identity.clone(),
+                    service.stop_timeout(rt.stop_grace),
+                )
+            };
+            let Some(cmd) = unit.service.exec_stop_post.get(index) else {
+                return false;
+            };
+            let label = format!("{name} (ExecStopPost)");
+            match spawn_captured(name, &label, cmd, &unit, None, &env, &identity, None, rt) {
+                Ok(pid) => {
+                    let service = self.services.get_mut(name).unwrap();
+                    service.stop_post_pid = Some(pid);
+                    service.stop_phase = Some(StopPhase::ExecStopPost {
+                        deadline: now
+                            .checked_add(timeout)
+                            .or_else(|| now.checked_add(Duration::from_secs(60)))
+                            .unwrap_or(now),
+                    });
+                    log::info(format_args!("{name}: started ExecStopPost (pid {pid})"));
+                    return true;
+                }
+                Err(err) => {
+                    log::warn(format_args!("{name}: ExecStopPost failed to spawn: {err}"));
+                    self.services.get_mut(name).unwrap().stop_post_index = index + 1;
+                }
+            }
+        }
+    }
+
+    fn finalize_stop(
+        &mut self,
+        name: &str,
+        rt: &mut Runtime,
+        now: Instant,
+        allow_post: bool,
+    ) -> bool {
         let cgroups = self.cgroups.clone();
         if !self.kill_cgroup_processes(name) {
             if let Some(service) = self.services.get_mut(name) {
@@ -3192,22 +3303,41 @@ impl Supervisor {
         }
         let _ = rt.notify.unregister(&rt.epoll, name);
         rt.sockets.rearm_for_service(&rt.epoll, name);
+        if cgroup_removed && let Some(service) = self.services.get_mut(name) {
+            service.cgroup_dir = None;
+        }
+        if let Some(service) = self.services.get_mut(name) {
+            service.process_group = None;
+        }
+        if allow_post
+            && self.services.get(name).is_some_and(|s| {
+                !s.unit.service.exec_stop_post.is_empty()
+                    && s.stop_post_pid.is_none()
+                    && s.stop_post_index == 0
+            })
+            && self.spawn_next_stop_post(name, rt, now)
+        {
+            return false;
+        }
+        self.finish_stop(name, rt, now);
+        true
+    }
+
+    fn finish_stop(&mut self, name: &str, rt: &mut Runtime, now: Instant) {
         let (restart, pending_reload) = {
             let service = self.services.get_mut(name).unwrap();
-            if cgroup_removed {
-                service.cgroup_dir = None;
-            }
-            service.process_group = None;
             service.stop_phase = None;
             service.stop_exec_pid = None;
             service.stop_exec_index = 0;
+            service.stop_post_pid = None;
+            service.stop_post_index = 0;
             service.reload_pid = None;
             service.reload_index = 0;
             service.pre_pid = None;
             service.start_deadline = None;
             service.pidfile_wait = None;
             service.pending_exec.clear();
-            if service.state != ServiceState::Stopped {
+            if service.state != ServiceState::Stopped && service.state != ServiceState::Failed {
                 set_state(service, ServiceState::Stopped);
             }
             let restart = service.restart_after_stop && !self.shutting_down;
@@ -3233,7 +3363,6 @@ impl Supervisor {
             }
             self.advance_starts(rt, now);
         }
-        true
     }
 
     /// Fire active `.timer` units whose monotonic deadline has passed (I-003).

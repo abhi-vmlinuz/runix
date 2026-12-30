@@ -1,17 +1,18 @@
 # Auto state (machine-written; do not edit)
 - host: fedora
-- time: 2026-12-30T10:40:01Z
-- branch: fix/notify-demo-helper-race
-- head: 55d7c7a fix(test): keep notify-demo socat alive for SO_PASSCRED check (I-127)
+- time: 2026-12-30T11:02:46Z
+- branch: feat/exec-stop-post
+- head: 7e2b13c feat(service): support ExecStopPost= post-exit cleanup hook (D-078)
 ## Changed files (staged or unstaged)
-M  .continuity/ISSUES.md
 M  .continuity/PROGRESS.md
+M  docs/README.md
+M  man/runix.service.5
 ## Recent commits
+7e2b13c feat(service): support ExecStopPost= post-exit cleanup hook (D-078)
+6a40735 Merge pull request #42 from abhi-vmlinuz/fix/notify-demo-helper-race
+d440924 docs(continuity): close I-127 and record PR #41/#42 verification
 55d7c7a fix(test): keep notify-demo socat alive for SO_PASSCRED check (I-127)
 66a0759 Merge pull request #41 from abhi-vmlinuz/chore/arch-socket-activated-dbus
 55df17e docs(arch): package dbus.socket drop-in and update docs
 d64a434 chore(arch): replace runix-dbus-broker.sh with socket-activated dbus-daemon
 4b1a83d Merge pull request #40 from abhi-vmlinuz/feat/debian-vm-expand
-6db2ef2 docs(sockets): document expanded Debian 13 checks and close I-129
-bcc2786 fix(sockets): default omitted SocketMode to 0666 and expand Debian VM test (I-129)
-44c5c19 Merge pull request #39 from abhi-vmlinuz/feat/debian-vm-test

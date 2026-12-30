@@ -553,3 +553,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Implementing a seccomp/BPF compiler inside PID 1.
 - Because: Namespace mounts reuse existing D-069 code with tiny surface area, while `runit`/`s6`/`dinit` leave all of these to external wrappers.
 - Verification: `./scripts/ci.sh` PASSED (`runix` 69, `control` 13, `subreaper` 4, `supervisor` 31, `runix-core` 93, `real_units` 10, `runixctl` 20, static musl build, man pages, completions). Real PID 1 KVM boot tests on `target/rootfs.qcow2` overlays PASSED: `ProtectHome=read-only` (`HOME_RO=OK`), `ProtectHome=yes` (`HOME_HIDDEN=OK`), and `PrivateDevices=yes` (`DEV_BASIC=OK`, `DEV_DISK_HIDDEN=OK`, `DEV_LIST=fd full null ptmx pts random shm stderr stdin stdout tty urandom zero`).
+
+## D-078: Support `ExecStopPost=` post-exit cleanup hook
+- Date: 2026-12-30
+- Chose: Add `exec_stop_post: Vec<ExecCommand>` to `ServiceSection` in `crates/runix-core/src/units/mod.rs` (stable), reusing `apply_exec` and `compile_exec`. Execute hooks asynchronously via `StopPhase::ExecStopPost` in `crates/runix/src/supervisor.rs` after process termination and cgroup cleanup on both explicit stop/restart and unexpected main exit (skipping hooks only on shutdown hard-deadline forced stop), using the service's start-time identity (`I-106`) and `stop_timeout` deadline.
+- Over: Running `ExecStopPost=` synchronously or adding NVIDIA-specific cleanup logic.
+- Because: `ExecStopPost=` is the standard `.service` equivalent of `runit`'s `finish` script and lets upstream units like `nvidia-persistenced.service` clean up runtime state unchanged while keeping the event loop non-blocking.
+- Verification: unit test `exec_stop_post_parses_and_resets` in `runix-core`, subreaper integration test in `crates/runix/tests/supervisor.rs`, and `./scripts/ci.sh`.
