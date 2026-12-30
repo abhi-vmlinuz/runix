@@ -192,7 +192,6 @@ mkdir -p "$ROOTFS_DIR/usr/local/bin" "$ROOTFS_DIR/etc/niri" "$ROOTFS_DIR/etc/run
 install -m 0755 "$RUNIX_BIN" "$ROOTFS_DIR/sbin/runix"
 install -m 0755 "$RUNIXCTL_BIN" "$ROOTFS_DIR/usr/bin/runixctl"
 "$ROOT_DIR/scripts/install-docs.sh" "$ROOTFS_DIR"
-install -m 0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$ROOTFS_DIR/usr/local/bin/runix-dbus-broker"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$ROOTFS_DIR/usr/local/bin/runix-network"
 install -m 0755 "$ROOT_DIR/scripts/arch/runix-sync-boot.sh" "$ROOTFS_DIR/usr/local/bin/runix-sync-boot"
 if [ "$WM_COMPOSITOR" != "interactive" ]; then
@@ -216,6 +215,7 @@ install -m 0644 "$ROOT_DIR/scripts/arch/getty-tty1.service" "$ROOTFS_DIR/etc/run
 install -m 0644 "$ROOT_DIR/scripts/arch/network.service" "$ROOTFS_DIR/etc/runix/system/network.service"
 install -Dm 0644 "$ROOT_DIR/scripts/arch/systemd-modules-load.service.d/runix-order.conf" "$ROOTFS_DIR/etc/runix/system/systemd-modules-load.service.d/runix-order.conf"
 install -Dm 0644 "$ROOT_DIR/scripts/arch/bluetooth.service.d/10-runix-no-condition.conf" "$ROOTFS_DIR/etc/runix/system/bluetooth.service.d/10-runix-no-condition.conf"
+install -Dm 0644 "$ROOT_DIR/scripts/arch/dbus.socket.d/10-runix-service.conf" "$ROOTFS_DIR/etc/runix/system/dbus.socket.d/10-runix-service.conf"
 install -m 0644 "$ROOT_DIR/scripts/arch/sysctl.service" "$ROOTFS_DIR/etc/runix/system/sysctl.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev.service" "$ROOTFS_DIR/etc/runix/system/udev.service"
 install -m 0644 "$ROOT_DIR/scripts/arch/udev-trigger.service" "$ROOTFS_DIR/etc/runix/system/udev-trigger.service"
@@ -261,6 +261,9 @@ else
     if [ "$WM_COMPOSITOR" = "niri" ]; then
         ln -sfn "/etc/runix/system/niri-capture.service" "$ROOTFS_DIR/etc/runix/enabled/niri-capture.service"
     fi
+fi
+if [ -f "$ROOTFS_DIR/usr/lib/systemd/system/dbus.socket" ]; then
+    ln -sfn "/usr/lib/systemd/system/dbus.socket" "$ROOTFS_DIR/etc/runix/enabled/dbus.socket"
 fi
 ln -sfn "/usr/lib/systemd/system/sshdgenkeys.service" "$ROOTFS_DIR/etc/runix/enabled/sshdgenkeys.service"
 ln -sfn "/usr/lib/systemd/system/sshd.service" "$ROOTFS_DIR/etc/runix/enabled/sshd.service"
