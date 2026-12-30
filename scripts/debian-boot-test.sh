@@ -89,14 +89,74 @@ else
     status=1
 fi
 
-# Trigger socket-activated uuidd via its Unix socket if uuidgen/python3 exists.
+# Trigger socket-activated uuidd via its Unix socket using uuidgen -t.
 if [ -S /run/uuidd/request ]; then
     echo "DEBIAN_TEST: uuidd socket ok"
+    uuid_out=$(/usr/bin/uuidgen -t 2>&1 || true)
+    echo "DEBIAN_TEST: uuidgen -t: $uuid_out"
+    if [ -n "$uuid_out" ] && wait_running uuidd.service; then
+        echo "DEBIAN_TEST: uuidd activation ok"
+    else
+        echo "DEBIAN_TEST: uuidd activation FAILED"
+        /usr/bin/runixctl status uuidd.service 2>&1 | sed 's/^/DEBIAN_TEST: uuidd: /'
+        /usr/bin/runixctl why uuidd.service 2>&1 | sed 's/^/DEBIAN_TEST: uuidd-why: /'
+        status=1
+    fi
 else
     echo "DEBIAN_TEST: uuidd socket MISSING"
     /usr/bin/runixctl status uuidd.socket 2>&1 | sed 's/^/DEBIAN_TEST: uuidd.socket: /'
     status=1
 fi
+
+# Verify unmodified Debian monotonic timer unit loaded cleanly.
+if /usr/bin/runixctl status systemd-tmpfiles-clean.timer 2>/dev/null | grep -q 'systemd-tmpfiles-clean.timer'; then
+    echo "DEBIAN_TEST: timer ok (systemd-tmpfiles-clean.timer)"
+else
+    echo "DEBIAN_TEST: timer FAILED"
+    /usr/bin/runixctl status systemd-tmpfiles-clean.timer 2>&1 | sed 's/^/DEBIAN_TEST: timer: /'
+    status=1
+fi
+
+# Verify dbus.service ExecReload= (dbus-send ReloadConfig) and check the log
+# because runixctl reload is asynchronous.
+reload_ok_before=$(grep -c 'dbus.service: ExecReload exited with code 0' /var/log/runix.log 2>/dev/null || true)
+reload_fails_before=$(grep -c 'dbus.service: ExecReload failed' /var/log/runix.log 2>/dev/null || true)
+if /usr/bin/runixctl reload dbus.service >/tmp/dbus-reload.out 2>&1 \
+    && sleep 0.5 \
+    && wait_running dbus.service; then
+    reload_ok_after=$(grep -c 'dbus.service: ExecReload exited with code 0' /var/log/runix.log 2>/dev/null || true)
+    reload_fails_after=$(grep -c 'dbus.service: ExecReload failed' /var/log/runix.log 2>/dev/null || true)
+    if [ "$reload_fails_after" -eq "$reload_fails_before" ] \
+        && [ "$reload_ok_after" -gt "$reload_ok_before" ]; then
+        echo "DEBIAN_TEST: dbus reload ok"
+    else
+        echo "DEBIAN_TEST: dbus reload FAILED (ExecReload did not exit 0)"
+        grep 'ExecReload' /var/log/runix.log | tail -n 10 | sed 's/^/DEBIAN_TEST: reload-log: /'
+        status=1
+    fi
+else
+    echo "DEBIAN_TEST: dbus reload FAILED"
+    cat /tmp/dbus-reload.out 2>&1 | sed 's/^/DEBIAN_TEST: dbus-reload: /'
+    /usr/bin/runixctl status dbus.service 2>&1 | sed 's/^/DEBIAN_TEST: dbus: /'
+    status=1
+fi
+
+# Probe D-Bus system activation of org.freedesktop.PolicyKit1.
+polkit_out=$(/usr/bin/dbus-send --system --print-reply \
+    --dest=org.freedesktop.PolicyKit1 \
+    /org/freedesktop/PolicyKit1/Authority \
+    org.freedesktop.DBus.Peer.Ping 2>&1)
+polkit_rc=$?
+if [ "$polkit_rc" -eq 0 ]; then
+    echo "DEBIAN_TEST: dbus activation ok (polkitd)"
+else
+    echo "DEBIAN_TEST: dbus activation FAILED (rc=$polkit_rc): $polkit_out"
+    /usr/lib/dbus-1.0/dbus-daemon-launch-helper org.freedesktop.PolicyKit1 2>&1 | sed 's/^/DEBIAN_TEST: helper: /' || true
+    status=1
+fi
+
+boot_count=$(grep -c '=== boot ' /var/log/runix.log 2>/dev/null || echo 0)
+echo "DEBIAN_TEST: boot_count=$boot_count"
 
 echo "DEBIAN_TEST: final status:"
 /usr/bin/runixctl status 2>&1 | sed 's/^/DEBIAN_TEST: final status: /'
