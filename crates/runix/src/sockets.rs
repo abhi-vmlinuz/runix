@@ -24,6 +24,8 @@ use crate::log;
 use crate::epoll_tokens::{Registry, TokenAllocator};
 const DEFAULT_BACKLOG: i32 = 128;
 const DEFAULT_DIR_MODE: u32 = 0o755;
+/// Matches systemd.socket(5): when SocketMode= is omitted, Unix sockets default to 0666.
+const DEFAULT_SOCKET_MODE: u32 = 0o666;
 
 struct BoundPath {
     _parent: Option<File>,
@@ -369,9 +371,10 @@ fn bind_socket(
                 // chown before chmod so ownership changes do not clear mode bits.
                 chown_path(&anchored, identity.uid, identity.gid)?;
             }
-            if let Some(mode) = section.socket_mode {
-                set_mode(&anchored, mode)?;
-            }
+            set_mode(
+                &anchored,
+                section.socket_mode.unwrap_or(DEFAULT_SOCKET_MODE),
+            )?;
             Ok(())
         })();
         if let Err(err) = finish {
@@ -672,6 +675,38 @@ mod tests {
         client.send_to(b"hi", &dgram_path).unwrap();
         let (fds, _) = reg.fds_for_service(&epoll, "d.service");
         assert_eq!(fds.len(), 2);
+        reg.cleanup(&epoll);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unix_socket_defaults_to_0666_when_mode_omitted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "runix-sock-mode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sock_path = dir.join("default.sock");
+        let unit = parse_unit(
+            "default.socket",
+            &format!("[Socket]\nListenStream={}\n", sock_path.display()),
+        )
+        .unwrap();
+        let epoll = epoll::create(epoll::CreateFlags::CLOEXEC).unwrap();
+        let mut reg = SocketRegistry::new();
+        reg.activate(&epoll, &unit).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&sock_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o666
+        );
         reg.cleanup(&epoll);
         let _ = std::fs::remove_dir_all(&dir);
     }

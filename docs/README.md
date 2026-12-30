@@ -135,7 +135,7 @@ On Arch Linux, `runix` runs upstream package units directly wherever possible:
 
 ## Debian 13 (`trixie`) VM testbed
 
-[../scripts/virsh-debian-test.sh](../scripts/virsh-debian-test.sh) boots the official Debian 13 `nocloud` qcow2 image with `runix` as PID 1 (`runix.log_level=debug runix.log_file=/var/log/runix.log`), verifying `dash` as `/bin/sh`, unmodified upstream socket-activated `dbus.service` + `dbus.socket` (`User=messagebus`), `uuidd.socket`, `systemd-modules-load.service`, `systemd-sysctl.service`, `runixctl check | head`, `runixctl why`, persistent debug timestamps and boot header, and clean poweroff.
+[../scripts/virsh-debian-test.sh](../scripts/virsh-debian-test.sh) boots the official Debian 13 `nocloud` qcow2 image twice with `runix` as PID 1 (`runix.log_level=debug runix.log_file=/var/log/runix.log`), verifying `dash` as `/bin/sh`, unmodified upstream socket-activated `dbus.service` + `dbus.socket` (`User=messagebus`, `ExecReload=`, and D-Bus activation of `polkitd` via a drop-in removing `--systemd-activation`), live `uuidd.socket` activation via `uuidgen -t` (`ProtectSystem=strict`, `ProtectHome=yes`, `PrivateDevices=yes`), `systemd-tmpfiles-clean.timer`, `systemd-modules-load.service`, `systemd-sysctl.service`, `runixctl check | head`, `runixctl why`, multi-boot persistent debug logs (`boot_count=1 -> 2`), and clean poweroff.
 
 ## Arch packaging (`runix` + `runix-init`)
 
