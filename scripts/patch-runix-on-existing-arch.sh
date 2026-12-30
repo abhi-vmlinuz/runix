@@ -63,6 +63,11 @@ install -Dm0644 "$ROOT_DIR/scripts/arch/systemd-modules-load.service.d/runix-ord
     "$SYSTEM_DIR/systemd-modules-load.service.d/runix-order.conf"
 install -Dm0644 "$ROOT_DIR/scripts/arch/bluetooth.service.d/10-runix-no-condition.conf" \
     "$SYSTEM_DIR/bluetooth.service.d/10-runix-no-condition.conf"
+install -Dm0644 "$ROOT_DIR/scripts/arch/dbus.socket.d/10-runix-service.conf" \
+    "$SYSTEM_DIR/dbus.socket.d/10-runix-service.conf"
+if [ -L "$TARGET/etc/runix/enabled/dbus-broker.service" ] && [ -f "$TARGET/usr/lib/systemd/system/dbus.socket" ]; then
+    ln -sfn "/usr/lib/systemd/system/dbus.socket" "$TARGET/etc/runix/enabled/dbus.socket"
+fi
 # Switch previously enabled custom units to unmodified upstream systemd units.
 for unit in containerd.service docker.service bluetooth.service; do
     rm -f "$SYSTEM_DIR/$unit"
@@ -79,6 +84,7 @@ if [ -e "$TARGET/etc/runix/enabled/modules-load.service" ] || [ -L "$TARGET/etc/
 fi
 rm -f "$SYSTEM_DIR/modules-load.service" \
     "$TARGET/usr/local/bin/runix-modules-load" \
+    "$TARGET/usr/local/bin/runix-dbus-broker" \
     "$TARGET/usr/local/bin/runix-niri-session"
 if [ -L "$TARGET/etc/runix/enabled/docker.service" ] && [ -f "$TARGET/usr/lib/systemd/system/docker.socket" ]; then
     ln -sfn "/usr/lib/systemd/system/docker.socket" "$TARGET/etc/runix/enabled/docker.socket"
@@ -91,7 +97,6 @@ rm -f "$TARGET/etc/runix/enabled/journald.service" "$SYSTEM_DIR/journald.service
     "$TARGET/etc/runix/enabled/control-socket-perms.service" "$SYSTEM_DIR/control-socket-perms.service"
 install -m0644 "$ROOT_DIR/scripts/arch/NetworkManager.service" "$SYSTEM_DIR/NetworkManager.service"
 install -m0644 "$ROOT_DIR/units/seatd.service" "$SYSTEM_DIR/seatd.service"
-install -m0755 "$ROOT_DIR/scripts/arch/runix-dbus-broker.sh" "$TARGET/usr/local/bin/runix-dbus-broker"
 if [ -L "$TARGET/etc/runix/enabled/network.service" ]; then
     install -m0755 "$ROOT_DIR/scripts/arch/runix-network.sh" "$TARGET/usr/local/bin/runix-network"
 else

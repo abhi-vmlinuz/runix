@@ -1,8 +1,11 @@
 [Unit]
-Description=D-Bus system bus (classic dbus-daemon)
+Description=D-Bus system bus (classic dbus-daemon, socket-activated)
+After=dbus.socket
+Requires=dbus.socket
 
 [Service]
 Type=notify
 Restart=always
 RestartSec=200ms
-ExecStart=/usr/local/bin/runix-dbus-broker
+ExecStart=/usr/bin/dbus-daemon --system --address=systemd: --nofork --nopidfile
+ExecReload=/usr/bin/dbus-send --print-reply --system --type=method_call --dest=org.freedesktop.DBus / org.freedesktop.DBus.ReloadConfig
