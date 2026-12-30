@@ -1,12 +1,12 @@
 # Progress
 
 ## Last known state
-On branch `chore/native-arch-session` from `main` at `a1b53f7` (PR #35 `ProtectHome=`/`PrivateDevices=` merged). Replaced the custom `modules-load.service` / `runix-modules-load.sh` wrapper with upstream `systemd-modules-load.service` + `scripts/arch/systemd-modules-load.service.d/runix-order.conf` (verified in throwaway Arch KVM overlay), removed `runix-niri-session` / `runix-wm-demo` / `runix-niri-capture` from desktop installers, made `runix-network` conditional on `network.service`, removed `OnlyShowIn=XFCE;` from `scripts/arch/polkit-agent.desktop`, and logged `I-124`, `I-125`, and `I-126` from the live Arch `p6` brief/logs. On live `p6`, switched `~/.config/fish/config.fish` to `exec dbus-run-session -- niri --session` and added native `spawn-at-startup` lines to `~/.config/niri/config.kdl`.
+On branch `fix/bluetooth-condition-dropin` from `main` at `495c748` (PR #36 merged). Confirmed upstream `systemd-modules-load.service` ran cleanly on bare-metal Arch `p6` (12 probe threads, loaded `uinput`, `acer_keyboard`, `acer_acpi`, Docker modules). Wired `scripts/arch/bluetooth.service.d/10-runix-no-condition.conf` into all Arch installers and `packaging/arch/PKGBUILD` (closing `I-124`), and updated `I-126` with the proven `libpolkit-gobject-1.so.0` -> `libsystemd.so.0` / `elogind` `0::/1` cgroup mismatch.
 
 ## Current task
-- Goal: verify and merge `chore/native-arch-session`, then let the user clean root-owned stale scripts/polkit rule and daily-drive `p6`.
-- Status: edits done; `bash -n` / `sh -n` / `./scripts/ci.sh` next.
-- In scope: `scripts/`, `.continuity/`.
+- Goal: merge `fix/bluetooth-condition-dropin`, then compare session/polkit behavior on Void Linux (`polkit` linked against `libelogind`).
+- Status: edits ready; syntax checks and PR next.
+- In scope: `scripts/`, `packaging/arch/PKGBUILD`, `docs/README.md`, `.continuity/`.
 - Out of scope: PID 1 core changes, D-Bus/logind shims, `Overview.md`, `units/mod.rs`, `protocol.rs`, `state.rs`.
 
 ## Last session

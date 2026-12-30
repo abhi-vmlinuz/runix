@@ -129,7 +129,7 @@ Each init system optimizes for a different set of constraints. The table compare
 
 On Arch Linux, `runix` runs upstream package units directly wherever possible:
 
-- **Running directly from `/usr/lib/systemd/system/`:** `systemd-modules-load.service` (with ordering drop-in under `/etc/runix/system/systemd-modules-load.service.d/`), `power-profiles-daemon.service`, `sshd.service`, `sshdgenkeys.service`, `keyd.service`, `containerd.service`, `docker.service`, `docker.socket`, and `bluetooth.service`.
+- **Running directly from `/usr/lib/systemd/system/`:** `systemd-modules-load.service` (with ordering drop-in under `/etc/runix/system/systemd-modules-load.service.d/`), `bluetooth.service` (with `ConditionPathIsDirectory=` reset drop-in under `/etc/runix/system/bluetooth.service.d/`), `power-profiles-daemon.service`, `sshd.service`, `sshdgenkeys.service`, `keyd.service`, `containerd.service`, `docker.service`, and `docker.socket`.
 - **D-Bus activated on demand (no unit enabled in `runix`):** `polkitd`, `accounts-daemon`, `upowerd`, `nm-dispatcher`.
 - **Minimal distro glue in `scripts/arch/`:** `dbus-broker.service` (classic `dbus-daemon`), `elogind.service`, `udev.service`, `udev-trigger.service`, `sysctl.service`, `user-runtime-dir.service`, `getty-tty1.service`, `NetworkManager.service`, `wpa_supplicant.service`, and fallback `network.service` (when NetworkManager is not used).
 

@@ -61,6 +61,9 @@ package_runix() {
     install -Dm0644 \
         scripts/arch/systemd-modules-load.service.d/runix-order.conf \
         "$pkgdir/usr/share/runix/arch/systemd-modules-load.service.d/runix-order.conf"
+    install -Dm0644 \
+        scripts/arch/bluetooth.service.d/10-runix-no-condition.conf \
+        "$pkgdir/usr/share/runix/arch/bluetooth.service.d/10-runix-no-condition.conf"
     install -m0755 \
         scripts/arch/runix-dbus-broker.sh \
         scripts/arch/runix-network.sh \
