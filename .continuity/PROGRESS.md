@@ -1,13 +1,13 @@
 # Progress
 
 ## Last known state
-On branch `feat/debian-vm-test` from `main` at `7228ed9` (PR #38 merged). Added `scripts/virsh-debian-test.sh` and `scripts/debian-boot-test.sh` using the official Debian 13 (`trixie`) `nocloud` qcow2 image (`392M`, SHA512 verified). Confirmed unmodified upstream socket-activated `dbus.service` + `dbus.socket` (`User=messagebus`), `dash` `/bin/sh`, `uuidd.socket`, `systemd-modules-load.service`, and `systemd-sysctl.service` all work on first boot, and fixed `I-128` (`log::init()` called after `mounts::mount_early()` so `runix.log_level=` works on initramfs-less PID 1 boots).
+On branch `feat/debian-vm-expand` from `main` at `44c5c19` (PR #39 merged). Expanded Debian 13 VM test to verify live `uuidd.socket` activation (`uuidgen -t`), `systemd-tmpfiles-clean.timer`, `dbus.service` `ExecReload=`, D-Bus activation of `polkitd` via classic socket-activated `dbus-daemon` (dropping `--systemd-activation` via drop-in, zero shell wrapper), and multi-boot persistent debug logs (`boot_count=1 -> 2`). Caught and fixed `I-129` (`DEFAULT_SOCKET_MODE = 0o666` per `systemd.socket(5)` when `SocketMode=` is omitted).
 
 ## Current task
-- Goal: verify Debian 13 VM test + `./scripts/ci.sh` and merge `feat/debian-vm-test`.
-- Status: rebuilding static musl and re-running `./scripts/virsh-debian-test.sh`.
-- In scope: `crates/runix/src/main.rs`, `scripts/virsh-debian-test.sh`, `scripts/debian-boot-test.sh`, `docs/README.md`, `.continuity/`.
-- Out of scope: bare-metal Void `nvme0n1p4`, `Overview.md`, `units/mod.rs`, `protocol.rs`, `state.rs`.
+- Goal: verify `./scripts/virsh-debian-test.sh` + `./scripts/ci.sh` and merge PR #40.
+- Status: fixes applied; running verification next.
+- In scope: `crates/runix/src/sockets.rs`, `scripts/debian-boot-test.sh`, `scripts/virsh-debian-test.sh`, `docs/README.md`, `.continuity/`.
+- Out of scope: bare-metal `p4` (Void) and `p6` (Arch), `Overview.md`, `units/mod.rs`, `protocol.rs`, `state.rs`.
 
 ## Last session
 - Done (2026-12-30):
