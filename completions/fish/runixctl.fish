@@ -38,7 +38,7 @@ complete -c runixctl -f -n '__fish_use_subcommand' -a shutdown -d 'Immediate shu
 complete -c runixctl -f -n '__fish_use_subcommand' -a notify -d 'Send sd_notify datagram to NOTIFY_SOCKET'
 complete -c runixctl -f -n '__fish_seen_subcommand_from enable' -l now -d 'Start the unit after enabling'
 complete -c runixctl -f -n '__fish_seen_subcommand_from why' -l failed -d 'Filter to failed, blocked, or skipped units'
-complete -c runixctl -f -n '__fish_seen_subcommand_from why watch check' -l json -d 'Emit JSON output'
+complete -c runixctl -f -n '__fish_seen_subcommand_from why check' -l json -d 'Emit JSON output'
 complete -c runixctl -f -n '__fish_seen_subcommand_from check' -l root -r -a '(__fish_complete_directories)' -d 'Resolve paths under root'
 complete -c runixctl -f -n '__fish_seen_subcommand_from check graph' -l unit-dir -r -a '(__fish_complete_directories)' -d 'Unit search directory'
 complete -c runixctl -f -n '__fish_seen_subcommand_from check graph' -l enabled-dir -r -a '(__fish_complete_directories)' -d 'Enabled unit directory'
