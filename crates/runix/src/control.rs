@@ -186,6 +186,7 @@ struct ControlConnection {
     out_pos: usize,
     request_done: bool,
     streaming: bool,
+    epoll_out: bool,
     accepted_at: Instant,
 }
 
@@ -283,6 +284,7 @@ impl ControlConnections {
                     out_pos: 0,
                     request_done: false,
                     streaming: false,
+                    epoll_out: false,
                     accepted_at: now,
                 },
             );
@@ -608,12 +610,23 @@ fn write_pending(
         }
     }
     if conn.out_pos < conn.out_buf.len() {
+        if !conn.epoll_out {
+            epoll::modify(
+                epoll_fd,
+                &conn.stream,
+                EventData::new_u64(token),
+                EventFlags::IN | EventFlags::OUT,
+            )?;
+            conn.epoll_out = true;
+        }
+    } else if conn.epoll_out {
         epoll::modify(
             epoll_fd,
             &conn.stream,
             EventData::new_u64(token),
-            EventFlags::OUT,
+            EventFlags::IN,
         )?;
+        conn.epoll_out = false;
     }
     Ok(())
 }
@@ -867,6 +880,45 @@ mod tests {
         conns.cleanup(&epoll_fd);
         server.cleanup();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_pending_restores_in_interest_after_partial_write() {
+        let (server_end, client_end) = UnixStream::pair().unwrap();
+        server_end.set_nonblocking(true).unwrap();
+        client_end.set_nonblocking(true).unwrap();
+        let epoll_fd = epoll::create(epoll::CreateFlags::CLOEXEC).unwrap();
+        let token = 42u64;
+        epoll::add(
+            &epoll_fd,
+            &server_end,
+            EventData::new_u64(token),
+            EventFlags::IN,
+        )
+        .unwrap();
+        let mut conn = ControlConnection {
+            uid: 0,
+            admin: true,
+            stream: server_end,
+            in_buf: Vec::new(),
+            out_buf: vec![b'x'; 20 * 1024],
+            out_pos: 0,
+            request_done: true,
+            streaming: true,
+            epoll_out: false,
+            accepted_at: Instant::now(),
+        };
+        write_pending(&mut conn, &epoll_fd, token).unwrap();
+        assert!(conn.out_pos < conn.out_buf.len());
+        assert!(conn.epoll_out);
+
+        let mut reader = client_end;
+        let mut buf = [0u8; 32 * 1024];
+        while conn.out_pos < conn.out_buf.len() {
+            let _ = reader.read(&mut buf);
+            write_pending(&mut conn, &epoll_fd, token).unwrap();
+        }
+        assert!(!conn.epoll_out);
     }
 
     #[test]

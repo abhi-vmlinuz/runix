@@ -567,3 +567,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Propagating `stop` to reverse `Requires=` dependents to mirror `systemd`.
 - Because: Matches `runit` and `s6` semantics (stopping one service never triggers surprise cascading teardown of shared daemons) and keeps PID 1 stop logic simple and predictable.
 - Verification: Docs-only change; `./scripts/ci.sh` not needed beyond `man`/doc checks.
+
+## D-080: Support `RemainAfterExit=` on `Type=oneshot` units (`I-137`)
+- Date: 2026-12-31
+- Chose: Add `remain_after_exit: bool` to `ServiceSection` in `crates/runix-core/src/units/mod.rs` (stable), parsed via `parse_bool`. On a clean non-stop exit of a `Type=oneshot` unit with `RemainAfterExit=yes`, keep `service.state` as `ServiceState::Running` (with no PID) and defer `ExecStopPost=` until stop. In `begin_stop`, allow `ExecStop=` to spawn when `was_running && remain_after_exit` even without live PIDs.
+- Over: Leaving `RemainAfterExit=` ignored (which broke teardown hooks on setup/oneshot units).
+- Because: Standard `.service` units rely on `RemainAfterExit=yes` with `ExecStop=` to undo setup on stop and shutdown; reusing the existing `StopPhase::ExecStop`/`ExecStopPost` machinery keeps the diff minimal.
+- Verification: `remain_after_exit_parses_and_resets` (`runix-core`), `oneshot_remain_after_exit_runs_exec_stop_on_stop` (`crates/runix/tests/supervisor.rs`), and `./scripts/ci.sh`.
