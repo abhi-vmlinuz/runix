@@ -48,7 +48,6 @@ package_runix() {
         scripts/arch/elogind.service \
         scripts/arch/udev.service \
         scripts/arch/udev-trigger.service \
-        scripts/arch/modules-load.service \
         scripts/arch/sysctl.service \
         scripts/arch/user-runtime-dir.service \
         scripts/arch/getty-tty1.service \
@@ -59,9 +58,11 @@ package_runix() {
         scripts/arch/sysctl-dev.conf \
         scripts/arch/49-runix-wheel-network.rules \
         "$pkgdir/usr/share/runix/arch/"
+    install -Dm0644 \
+        scripts/arch/systemd-modules-load.service.d/runix-order.conf \
+        "$pkgdir/usr/share/runix/arch/systemd-modules-load.service.d/runix-order.conf"
     install -m0755 \
         scripts/arch/runix-dbus-broker.sh \
-        scripts/arch/runix-modules-load.sh \
         scripts/arch/runix-network.sh \
         "$pkgdir/usr/share/runix/arch/"
 }
