@@ -1,13 +1,13 @@
 # Progress
 
 ## Last known state
-On branch `feat/exec-stop-post` from `main` at `6a40735` (PR #42 merged). Added `ExecStopPost=` parsing (`runix-core`, `D-078`) and async execution (`StopPhase::ExecStopPost`) after stop/crash teardown in `supervisor.rs`, unit test `exec_stop_post_parses_and_resets`, subreaper test `exec_stop_post_runs_after_stop_and_crash`, and docs (`man/runix.service.5`, `docs/README.md`).
+Fixed **I-130** through **I-137** on branch `fix/supervisor-lifecycle-bugs` from `main` at `fd86ce6` (following PR #44 dropping `watch --json` and PR #45 documenting non-cascading `stop` + `Requires=` as `D-079`). Added `RemainAfterExit=` (`D-080`), epoll `IN`/`OUT` restoration in `control.rs`, and regression tests for all 8 bugs.
 
 ## Current task
-- Goal: run `./scripts/ci.sh`, merge PR #43, and hand off cleanly for the next session.
-- Status: edits done; running `./scripts/ci.sh`.
-- In scope: `crates/runix-core/src/units/mod.rs`, `crates/runix/src/supervisor.rs`, `crates/runix/tests/supervisor.rs`, `man/runix.service.5`, `docs/README.md`, `.continuity/`.
-- Out of scope: NVIDIA bare-metal install/test (deferred to user), `p4` (Void), installing Debian on `p6`.
+- Goal: run `./scripts/ci.sh`, open and merge PR for `I-130`–`I-137`, and hand off cleanly.
+- Status: edits and targeted tests done; running `./scripts/ci.sh`.
+- In scope: `crates/runix/src/control.rs`, `crates/runix-core/src/units/mod.rs`, `crates/runix/src/supervisor.rs`, `crates/runix/tests/supervisor.rs`, `man/runix.service.5`, `docs/README.md`, `.continuity/`.
+- Out of scope: `p4` (Void), `p6` bare-metal patch (deferred until user asks).
 
 ## Last session
 - Done (2026-12-30):
