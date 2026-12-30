@@ -325,6 +325,7 @@ pub struct ServiceSection {
     pub exec_start: Vec<ExecCommand>,
     pub exec_start_pre: Vec<ExecCommand>,
     pub exec_stop: Vec<ExecCommand>,
+    pub exec_stop_post: Vec<ExecCommand>,
     pub exec_reload: Vec<ExecCommand>,
     pub restart: RestartPolicy,
     pub restart_sec: Duration,
@@ -382,6 +383,7 @@ impl Default for ServiceSection {
             exec_start: Vec::new(),
             exec_start_pre: Vec::new(),
             exec_stop: Vec::new(),
+            exec_stop_post: Vec::new(),
             exec_reload: Vec::new(),
             restart: RestartPolicy::No,
             restart_sec: DEFAULT_RESTART_SEC,
@@ -718,6 +720,7 @@ struct RawUnit {
     raw_exec_start: Vec<(usize, String)>,
     raw_exec_start_pre: Vec<(usize, String)>,
     raw_exec_stop: Vec<(usize, String)>,
+    raw_exec_stop_post: Vec<(usize, String)>,
     raw_exec_reload: Vec<(usize, String)>,
     restart: RestartPolicy,
     restart_sec: Duration,
@@ -776,6 +779,7 @@ impl RawUnit {
             raw_exec_start: Vec::new(),
             raw_exec_start_pre: Vec::new(),
             raw_exec_stop: Vec::new(),
+            raw_exec_stop_post: Vec::new(),
             raw_exec_reload: Vec::new(),
             restart: RestartPolicy::No,
             restart_sec: DEFAULT_RESTART_SEC,
@@ -929,6 +933,7 @@ impl RawUnit {
             "ExecStart" => apply_exec(&mut self.raw_exec_start, value, line),
             "ExecStartPre" => apply_exec(&mut self.raw_exec_start_pre, value, line),
             "ExecStop" => apply_exec(&mut self.raw_exec_stop, value, line),
+            "ExecStopPost" => apply_exec(&mut self.raw_exec_stop_post, value, line),
             "ExecReload" => apply_exec(&mut self.raw_exec_reload, value, line),
             "Restart" => {
                 self.restart = match value {
@@ -1316,6 +1321,7 @@ impl RawUnit {
         let exec_start = compile_exec(&self.raw_exec_start)?;
         let exec_start_pre = compile_exec(&self.raw_exec_start_pre)?;
         let exec_stop = compile_exec(&self.raw_exec_stop)?;
+        let exec_stop_post = compile_exec(&self.raw_exec_stop_post)?;
         let exec_reload = compile_exec(&self.raw_exec_reload)?;
 
         // 4. Expand specifiers / normalise names in the remaining fields.
@@ -1394,6 +1400,7 @@ impl RawUnit {
                 exec_start,
                 exec_start_pre,
                 exec_stop,
+                exec_stop_post,
                 exec_reload,
                 restart: self.restart,
                 restart_sec: self.restart_sec,
@@ -2424,5 +2431,32 @@ Accept=yes
         .unwrap();
         assert_eq!(u3.service.protect_home, ProtectHome::Off);
         assert!(u3.warnings.iter().any(|w| w.contains("ProtectHome")));
+    }
+
+    #[test]
+    fn exec_stop_post_parses_and_resets() {
+        let u = parse_unit(
+            "persist.service",
+            "[Service]\nExecStart=/usr/bin/app\nExecStopPost=/bin/rm -rf /run/app\nExecStopPost=-/bin/true\n",
+        )
+        .unwrap();
+        assert_eq!(u.service.exec_stop_post.len(), 2);
+        assert_eq!(
+            u.service.exec_stop_post[0].argv,
+            vec!["/bin/rm", "-rf", "/run/app"]
+        );
+        assert!(!u.service.exec_stop_post[0].flags.ignore_failure);
+        assert!(u.service.exec_stop_post[1].flags.ignore_failure);
+
+        let reset = parse_unit(
+            "reset.service",
+            "[Service]\nExecStart=/usr/bin/app\nExecStopPost=/bin/rm -rf /run/app\nExecStopPost=\nExecStopPost=/bin/echo done\n",
+        )
+        .unwrap();
+        assert_eq!(reset.service.exec_stop_post.len(), 1);
+        assert_eq!(
+            reset.service.exec_stop_post[0].argv,
+            vec!["/bin/echo", "done"]
+        );
     }
 }
