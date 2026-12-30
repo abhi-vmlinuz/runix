@@ -374,7 +374,9 @@ runixctl stop <UNIT>
 Required argument: one unit name. Runs `ExecStop=`, sends `SIGTERM` to every
 process in the unit cgroup, waits the stop grace period (or `TimeoutStopSec=`),
 then uses `cgroup.kill`. Response: `<unit>: stop requested` (or
-`<unit>: stopped` when already stopped).
+`<unit>: stopped` when already stopped). Stopping a unit does not cascade to
+stop reverse `Requires=` dependents (matching `runit`/`s6` semantics); stop
+dependent units explicitly if desired.
 
 ### `runixctl restart <UNIT>`
 

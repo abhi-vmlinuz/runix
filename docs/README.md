@@ -77,6 +77,8 @@ sudo runixctl start sshd.service
 
 There is no `daemon-reload` command. On explicit `runixctl start` (when stopped/failed) and `runixctl restart`, `runix` re-reads the unit and any newly added `Requires=`/`Wants=` dependencies from disk and validates the combined dependency graph before mutating supervisor state. On `restart`, it runs `ExecStop=` with the old definition, swaps only `service.unit` (preserving PID, cgroup, logs, and start limiter), and starts the new definition. Automatic `Restart=` on crash keeps the cached definition so a half-edited file never goes live unexpectedly.
 
+`runixctl stop` only stops the named unit and does not cascade to stop reverse `Requires=` dependents (matching `runit`/`s6` semantics). Stop dependent units explicitly when you want them down too.
+
 ### D-Bus activation race lesson (`I-097`)
 
 When classic `dbus-daemon` runs without systemd integration, it launches any service in `/usr/share/dbus-1/system-services/` that has a direct `Exec=` line whenever a client queries that bus name. If `runix` also enables a boot unit for the same daemon and a client requests it first, `dbus-daemon` claims the bus name and the supervised copy exits 1 in a restart loop.

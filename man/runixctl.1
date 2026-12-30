@@ -142,7 +142,14 @@ The response is
 if nothing was running); poll
 .B status
 until it reaches
-.B state=stopped
+.BR state=stopped .
+Stopping a unit does
+.I not
+cascade to stop reverse
+.B Requires=
+dependents (matching
+.BR runit / s6
+semantics); stop dependent units explicitly if desired.
 .
 .TP
 .B restart " UNIT"

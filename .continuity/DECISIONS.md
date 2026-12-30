@@ -560,3 +560,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Running `ExecStopPost=` synchronously or adding NVIDIA-specific cleanup logic.
 - Because: `ExecStopPost=` is the standard `.service` equivalent of `runit`'s `finish` script and lets upstream units like `nvidia-persistenced.service` clean up runtime state unchanged while keeping the event loop non-blocking.
 - Verification: unit test `exec_stop_post_parses_and_resets` in `runix-core`, subreaper integration test in `crates/runix/tests/supervisor.rs`, and `./scripts/ci.sh`.
+
+## D-079: Do not cascade `runixctl stop` to reverse `Requires=` dependents
+- Date: 2026-12-31
+- Chose: Keep `Request::Stop` scoped strictly to the named unit and document the behavior explicitly in `man/runix.service.5`, `man/runixctl.1`, `docs/CLI.md`, and `docs/README.md`.
+- Over: Propagating `stop` to reverse `Requires=` dependents to mirror `systemd`.
+- Because: Matches `runit` and `s6` semantics (stopping one service never triggers surprise cascading teardown of shared daemons) and keeps PID 1 stop logic simple and predictable.
+- Verification: Docs-only change; `./scripts/ci.sh` not needed beyond `man`/doc checks.
