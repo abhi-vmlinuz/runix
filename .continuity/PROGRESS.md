@@ -1,29 +1,29 @@
 # Progress
 
 ## Last known state
-On branch `feat/protect-home-private-devices` from `main` at `56987d5` (PR #34 `runixctl watch --json` merged). Added `ProtectHome=` (`no`/`yes`/`read-only`/`tmpfs`) and `PrivateDevices=` enforcement (`D-077`) reusing the `D-069` private mount namespace, updated `README.md` / `docs/README.md` / `ISSUES.md` (`I-009`). Next: `./scripts/ci.sh`, real Arch PID 1 KVM boot test, PR #35, and daily-drive checklist for `p6`.
+On branch `chore/native-arch-session` from `main` at `a1b53f7` (PR #35 `ProtectHome=`/`PrivateDevices=` merged). Replaced the custom `modules-load.service` / `runix-modules-load.sh` wrapper with upstream `systemd-modules-load.service` + `scripts/arch/systemd-modules-load.service.d/runix-order.conf` (verified in throwaway Arch KVM overlay), removed `runix-niri-session` / `runix-wm-demo` / `runix-niri-capture` from desktop installers, made `runix-network` conditional on `network.service`, removed `OnlyShowIn=XFCE;` from `scripts/arch/polkit-agent.desktop`, and logged `I-124`, `I-125`, and `I-126` from the live Arch `p6` brief/logs. On live `p6`, switched `~/.config/fish/config.fish` to `exec dbus-run-session -- niri --session` and added native `spawn-at-startup` lines to `~/.config/niri/config.kdl`.
 
 ## Current task
-- Goal: merge PR #29 (`runixctl check` and `runixctl graph`), then build `runixctl why` and `runixctl diff`/`plan`.
-- Status: PR #29 open and CI-verified; ready to merge with `--merge`.
-- In scope: `crates/runixctl/src/{offline,main}.rs`, `.continuity/`.
-- Out of scope: whole-repo code audit (low priority, deferred), `runixctl watch --json`, `generations`/`rollback`, `runixctl run`, DMS session helpers (`I-081`), GRUB boot testing (`I-060`), 50GB partition validation (`I-061`).
+- Goal: verify and merge `chore/native-arch-session`, then let the user clean root-owned stale scripts/polkit rule and daily-drive `p6`.
+- Status: edits done; `bash -n` / `sh -n` / `./scripts/ci.sh` next.
+- In scope: `scripts/`, `.continuity/`.
+- Out of scope: PID 1 core changes, D-Bus/logind shims, `Overview.md`, `units/mod.rs`, `protocol.rs`, `state.rs`.
 
 ## Last session
-- Done (2026-12-29):
-  - Diagnosed `p6` bare-metal bootloop (`v0.1.3-beta` exact signed binary): caused by bare `splash` kernel arg parsed as `splash.service` + `runix.log_level=quiet` hiding `log::error`.
-  - **PR #26 (`7710ec8`, `I-120`, `I-121`, `D-071`)**: added `Config::parse_pid1` (ignores unknown bare args/flags), `log::emergency` (bypasses `quiet`, writes console + `/dev/kmsg` + log file via `try_lock`), `crates/runix/src/emergency.rs` (maintenance shell `/sbin/sulogin` -> `/bin/sh` + zombie reaping; `runix.on_fatal=` opt-in), routed `panic_guard.rs` to emergency mode, fixed `OnceLock<Console>` `/dev/console` fallback before `/proc` mounts (`I-121`), and added the resilience motto to `Overview.md` (`ALLOW_FROZEN=1`). Verified in 4 real PID 1 KVM fault-injection boots.
-  - **PR #27 (`dccc69d`, `I-122`, `D-072`)**: explicit `start` (when inactive) and `restart` re-read edited units + new `Requires=`/`Wants=` deps via `stage_unit_reload`/`apply_unit_reload`, keeping the old definition during `ExecStop=` and leaving automatic `Restart=` on the cached definition. Added `start_and_restart_pick_up_edited_unit_and_reject_broken_edit` (`1111 -> broken rejected -> 2222 -> stop/3333/start`).
-  - **PR #28 (`44fc729`, `D-073`)**: `supervisor::load_units` skips missing/malformed enabled units with loud errors (degraded boot), still returns `Err` when zero enabled units load, and keeps cycle detection strict. Audited `StartLimiter` + `MAX_RESTART_DELAY` (60s cap; already bounded). Verified in 2 real PID 1 KVM fault-injection boots.
-  - **PR #29 (`feat/runixctl-check-graph`, `D-074`)**: added offline `runixctl check` and `runixctl graph` (0 bytes added to PID 1) and logged the three positioning principles (*minimal by architecture*, *observable by design*, *recoverable by default*).
-- Verification: `./scripts/ci.sh` passed on all 4 PRs (latest on PR #29: `runix` 67, `control` 12, `subreaper` 4, `supervisor` 31, `runix-core` 90, `real_units` 10, `runixctl` 17, static musl build, man pages, completions).
-- Half-finished: none; `man/runix.8`, `man/runixctl.1`, and `docs/CLI.md` are now updated through PR #29.
+- Done (2026-12-30):
+  - **PR #35 (`a1b53f7`, `I-009`, `D-077`)**: enforced `ProtectHome=` (`no`/`yes`/`read-only`/`tmpfs`) and `PrivateDevices=` in the existing mount namespace; confirmed working on bare-metal Arch `p6` (`power-profiles-daemon.service` started and stayed running; `splash` ignored cleanly).
+  - Read Arch agent handoff (`/mnt/archroot/home/arch/runix-native-session-brief.md`) and `/mnt/archroot/var/log/runix.log`. Caught that `niri --session` does NOT execute `~/.config/autostart/*.desktop` (only `dbus-update-activation-environment`).
+  - Updated live Arch `p6` user configs (`~/.config/fish/config.fish` -> `exec dbus-run-session -- niri --session`, `~/.config/niri/config.kdl` -> `spawn-at-startup` for `pipewire`, `pipewire-pulse`, `wireplumber`, `oo7-daemon`, `polkit-gnome-authentication-agent-1`).
+  - Verified upstream `systemd-modules-load.service` + `runix-order.conf` drop-in in a throwaway Arch KVM overlay (inserted `crypto_user`, `uinput`, `overlay`, `nf_tables`, `veth`, `bridge`, `br_netfilter`, `ip_tables`, `nf_conntrack`, `iptable_nat`; `/dev/uinput ok`, `docker run ok`, `INTERACTIVE_TEST: PASSED`).
+  - Logged `I-124` (`bluetooth.service` skipped before `udev-trigger`), `I-125` (`elogind.service` SIGKILL at shutdown), and `I-126` (polkit 128 / elogind `allow_active=yes`).
+- Verification: Arch KVM overlay test passed for `systemd-modules-load.service`.
+- Half-finished: `./scripts/ci.sh` + PR merge for `chore/native-arch-session`.
 
 ## Next up
-1. Merge **PR #29** (`--merge`).
-2. Implement **`runixctl why [unit]` / `--failed` / `--json`** (tiny `last_reason` tracking in PID 1 + formatting in `runixctl`).
-3. Implement **`runixctl diff` / `plan`** (read-only comparison of disk vs. loaded unit definitions, pairing with `I-122`).
-4. Cut `v0.1.4-beta` when ready to patch bare-metal `p6` (so `splash` + Plymouth works cleanly on Arch) and continue daily-driving.
+1. Finish CI check and merge `chore/native-arch-session`.
+2. User deletes stale root-owned `/usr/local/bin/runix-*` copies on `p6` (or re-runs `sudo ./scripts/patch-runix-on-existing-arch.sh /mnt/archroot`), narrows `/etc/polkit-1/rules.d/49-runix-wheel-powerprofiles.rules`, and tests the native niri login + `systemd-modules-load.service`.
+3. Investigate `I-124` (`bluetooth.service` ordering drop-in), `I-125` (`elogind.service` shutdown SIGKILL), and `I-126` (polkit/elogind session properties).
+4. Cut `v0.1.5-beta` when ready after daily-drive verification.
 5. Whole-repo code audit (low priority, deferred).
 
 ## Open questions / blockers

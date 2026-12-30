@@ -32,12 +32,12 @@ Keeping these outside PID 1 keeps the runtime small, testable without root, and 
 |---|---|---|
 | D-Bus message bus | `dbus-daemon` (classic) | Works with zero systemd dependency and activates `polkitd`, `accounts-daemon`, `upowerd`, and `wpa_supplicant` on demand from `/usr/share/dbus-1/system-services/` |
 | Device events and nodes | `systemd-udevd` (Arch) or `eudev` (Void) | Hardware hotplug and rule evaluation do not belong in PID 1 |
-| Kernel modules and sysctl | `runix-modules-load` (POSIX shell) and `sysctl --system` | Tiny external helpers keep distro-specific config handling out of PID 1 |
+| Kernel modules and sysctl | Upstream `systemd-modules-load.service` (with ordering drop-in) and `sysctl --system` | Keeps distro-specific config handling out of PID 1 without custom wrappers |
 | Seats, sessions, power | `elogind` or `seatd` | Session management varies by desktop and distro |
 | Networking | `NetworkManager` or `dhcpcd` | Network policy changes often and fails independently of PID 1 |
 | Authorization | `polkitd` (D-Bus activated) | On-demand activation avoids duplicate-daemon races with `dbus-daemon` |
 | Binary journal | None (text log `/run/runix/runix.log`) | Plain text rotates cleanly at 4 MiB and needs no custom reader |
-| User-level session bus / units | Compositor session helper (e.g. `runix-niri-session`) | `runix` does not implement `systemd --user` |
+| User-level session bus / units | `dbus-run-session -- niri --session` + compositor `spawn-at-startup` | `runix` does not implement `systemd --user` |
 | Full `OnCalendar=` timers | Not implemented (`cron` or external schedulers) | Monotonic `.timer` units cover boot delays and periodic intervals without a calendar parser |
 
 ## Process handling
@@ -129,9 +129,9 @@ Each init system optimizes for a different set of constraints. The table compare
 
 On Arch Linux, `runix` runs upstream package units directly wherever possible:
 
-- **Running directly from `/usr/lib/systemd/system/`:** `power-profiles-daemon.service`, `sshd.service`, `sshdgenkeys.service`, `keyd.service`, `containerd.service`, `docker.service`, `docker.socket`, and `bluetooth.service`.
+- **Running directly from `/usr/lib/systemd/system/`:** `systemd-modules-load.service` (with ordering drop-in under `/etc/runix/system/systemd-modules-load.service.d/`), `power-profiles-daemon.service`, `sshd.service`, `sshdgenkeys.service`, `keyd.service`, `containerd.service`, `docker.service`, `docker.socket`, and `bluetooth.service`.
 - **D-Bus activated on demand (no unit enabled in `runix`):** `polkitd`, `accounts-daemon`, `upowerd`, `nm-dispatcher`.
-- **Minimal distro glue in `scripts/arch/`:** `dbus-broker.service` (classic `dbus-daemon`), `elogind.service`, `udev.service`, `udev-trigger.service`, `modules-load.service` (`runix-modules-load.sh`), `sysctl.service`, `user-runtime-dir.service`, `getty-tty1.service`, `NetworkManager.service`, `wpa_supplicant.service`, and fallback `network.service` (when NetworkManager is not used).
+- **Minimal distro glue in `scripts/arch/`:** `dbus-broker.service` (classic `dbus-daemon`), `elogind.service`, `udev.service`, `udev-trigger.service`, `sysctl.service`, `user-runtime-dir.service`, `getty-tty1.service`, `NetworkManager.service`, `wpa_supplicant.service`, and fallback `network.service` (when NetworkManager is not used).
 
 ## Arch packaging (`runix` + `runix-init`)
 

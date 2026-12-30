@@ -349,19 +349,13 @@ else
     status=1
 fi
 
-# Verify systemd-free guest shims: no systemd-journald, no systemd-modules-load,
-# and persistent log file is populated in /run/runix/runix.log.
+# Verify systemd-journald is not running (logs go to /run/runix/runix.log);
+# systemd-modules-load.service is now used directly as an unmodified upstream unit.
 if pgrep -x systemd-journald >/dev/null 2>&1; then
     echo "INTERACTIVE_TEST: no journald FAILED (systemd-journald is running)"
     status=1
 else
     echo "INTERACTIVE_TEST: no journald ok"
-fi
-if pgrep -x systemd-modules-load >/dev/null 2>&1; then
-    echo "INTERACTIVE_TEST: modules-load shim FAILED (systemd-modules-load is running)"
-    status=1
-else
-    echo "INTERACTIVE_TEST: modules-load shim ok"
 fi
 if [ -s /run/runix/runix.log ] \
     && grep -q 'loaded ' /run/runix/runix.log \

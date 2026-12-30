@@ -1,6 +1,6 @@
 [Unit]
 Description=udev device manager (systemd-udevd)
-After=modules-load.service dbus-broker.service
+After=systemd-modules-load.service dbus-broker.service
 
 [Service]
 Type=notify
