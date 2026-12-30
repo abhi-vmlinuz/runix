@@ -113,7 +113,7 @@ enum StopPhase {
 
 struct StagedUnitReload {
     primary: Unit,
-    new_deps: Vec<Unit>,
+    deps: Vec<Unit>,
 }
 
 /// Runtime state of one supervised unit.
@@ -385,15 +385,18 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Read `name` and any not-yet-loaded `Requires=`/`Wants=` dependencies
-    /// from disk and verify the resulting graph is cycle-free without mutating
-    /// `self`.
+    /// Read `name` and any not-yet-loaded or inactive `Requires=`/`Wants=`
+    /// dependencies from disk and verify the resulting graph is cycle-free
+    /// without mutating `self`.
     fn stage_unit_reload(&self, name: &str) -> Result<StagedUnitReload, String> {
         if !runix_core::units::valid_unit_name(name) {
             return Err(format!("invalid unit name: {name}"));
         }
         let primary = self.loader.load(name).map_err(|err| err.to_string())?;
-        let mut new_deps: Vec<Unit> = Vec::new();
+        if primary.name.ends_with(".service") && primary.service.exec_start.is_empty() {
+            return Err(format!("{}: no ExecStart= defined", primary.name));
+        }
+        let mut deps: Vec<Unit> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         seen.insert(primary.name.clone());
         let mut queue: VecDeque<String> = primary
@@ -407,7 +410,21 @@ impl Supervisor {
             if !runix_core::units::valid_unit_name(&dep) {
                 return Err(format!("invalid unit name: {dep}"));
             }
-            if !seen.insert(dep.clone()) || self.services.contains_key(&dep) {
+            if !seen.insert(dep.clone()) {
+                continue;
+            }
+            let is_inactive = match self.services.get(&dep) {
+                None => true,
+                Some(existing) => {
+                    matches!(existing.state, ServiceState::Stopped | ServiceState::Failed)
+                        && existing.pid.is_none()
+                        && existing.pre_pid.is_none()
+                        && existing.stop_phase.is_none()
+                        && existing.stop_exec_pid.is_none()
+                        && existing.stop_post_pid.is_none()
+                }
+            };
+            if !is_inactive {
                 continue;
             }
             if self.loader.find_unit_file(&dep).is_none() {
@@ -424,25 +441,28 @@ impl Supervisor {
                     queue.push_back(next.clone());
                 }
             }
-            new_deps.push(dep_unit);
+            deps.push(dep_unit);
         }
 
         // Validate the combined graph before returning so a cycle or broken
         // edit leaves the running supervisor untouched.
+        let reloaded_names: BTreeSet<&str> = std::iter::once(primary.name.as_str())
+            .chain(deps.iter().map(|d| d.name.as_str()))
+            .collect();
         let mut units: Vec<Unit> = self
             .services
             .values()
-            .filter(|s| s.unit.name != primary.name)
+            .filter(|s| !reloaded_names.contains(s.unit.name.as_str()))
             .map(|s| s.unit.clone())
             .collect();
         units.push(primary.clone());
-        for dep in &new_deps {
+        for dep in &deps {
             if !units.iter().any(|u| u.name == dep.name) {
                 units.push(dep.clone());
             }
         }
         build_graph_state(units)?;
-        Ok(StagedUnitReload { primary, new_deps })
+        Ok(StagedUnitReload { primary, deps })
     }
 
     /// Apply a previously staged reload against the current `services` map,
@@ -450,16 +470,19 @@ impl Supervisor {
     /// (PID, cgroup, logs, exit status, start limiter) is preserved.
     fn apply_unit_reload(&mut self, staged: StagedUnitReload) -> Result<(), String> {
         let primary_name = staged.primary.name.clone();
-        let dep_names: Vec<String> = staged.new_deps.iter().map(|d| d.name.clone()).collect();
+        let dep_names: Vec<String> = staged.deps.iter().map(|d| d.name.clone()).collect();
+        let reloaded_names: BTreeSet<&str> = std::iter::once(primary_name.as_str())
+            .chain(staged.deps.iter().map(|d| d.name.as_str()))
+            .collect();
         let mut units: Vec<Unit> = self
             .services
             .values()
-            .filter(|s| s.unit.name != primary_name)
+            .filter(|s| !reloaded_names.contains(s.unit.name.as_str()))
             .map(|s| s.unit.clone())
             .collect();
         units.push(staged.primary.clone());
-        for dep in &staged.new_deps {
-            if !self.services.contains_key(&dep.name) {
+        for dep in &staged.deps {
+            if !units.iter().any(|u| u.name == dep.name) {
                 units.push(dep.clone());
             }
         }
@@ -472,10 +495,8 @@ impl Supervisor {
             log::warn(format_args!("{unit_name} {verb} missing unit {dep}"));
         }
         log_unit_warnings(&staged.primary.name, &staged.primary.warnings);
-        for dep in &staged.new_deps {
-            if !self.services.contains_key(&dep.name) {
-                log_unit_warnings(&dep.name, &dep.warnings);
-            }
+        for dep in &staged.deps {
+            log_unit_warnings(&dep.name, &dep.warnings);
         }
         let loaded_primary = graph
             .units()
@@ -489,10 +510,12 @@ impl Supervisor {
                 .insert(primary_name, Service::new(loaded_primary));
         }
         for dep_name in dep_names {
-            if !self.services.contains_key(&dep_name)
-                && let Some(loaded_dep) = graph.units().get(&dep_name).cloned()
-            {
-                self.services.insert(dep_name, Service::new(loaded_dep));
+            if let Some(loaded_dep) = graph.units().get(&dep_name).cloned() {
+                if let Some(service) = self.services.get_mut(&dep_name) {
+                    service.unit = loaded_dep;
+                } else {
+                    self.services.insert(dep_name, Service::new(loaded_dep));
+                }
             }
         }
         self.order = order;
@@ -1200,7 +1223,7 @@ impl Supervisor {
                 if self
                     .services
                     .get(&name)
-                    .is_some_and(|s| s.state == ServiceState::Stopped)
+                    .is_some_and(is_service_stopped_for_shutdown)
                 {
                     started.remove(&name);
                     remaining.remove(&name);
@@ -1219,7 +1242,7 @@ impl Supervisor {
                     let is_stopped = self
                         .services
                         .get(name)
-                        .is_none_or(|s| s.state == ServiceState::Stopped);
+                        .is_none_or(is_service_stopped_for_shutdown);
                     if is_stopped {
                         Some((name.clone(), *stop_start, false))
                     } else if now >= *hard_deadline {
@@ -1611,20 +1634,31 @@ impl Supervisor {
                     return Response::Err("shutting down".to_string());
                 }
                 if let Some(service) = self.services.get(&name) {
+                    if service.state == ServiceState::Stopping {
+                        let staged = match self.stage_unit_reload(&name) {
+                            Ok(staged) => staged,
+                            Err(err) => return Response::Err(err),
+                        };
+                        if let Some(service) = self.services.get_mut(&name) {
+                            service.pending_reload = Some(staged);
+                            service.restart_after_stop = true;
+                            service.last_reason =
+                                Some("start requested while stopping".to_string());
+                        }
+                        return Response::Ok(vec![format!("{name}: start queued after stop")]);
+                    }
                     if service.pid.is_some() || service.state == ServiceState::Running {
                         return Response::Ok(vec![format!(
                             "{name}: already active (state={})",
                             service.state
                         )]);
                     }
-                    let staged = match self.stage_unit_reload(&name) {
-                        Ok(staged) => staged,
-                        Err(err) => return Response::Err(err),
-                    };
-                    if let Err(err) = self.apply_unit_reload(staged) {
-                        return Response::Err(err);
-                    }
-                } else if let Err(err) = self.ensure_unit_loaded(&name) {
+                }
+                let staged = match self.stage_unit_reload(&name) {
+                    Ok(staged) => staged,
+                    Err(err) => return Response::Err(err),
+                };
+                if let Err(err) = self.apply_unit_reload(staged) {
                     return Response::Err(err);
                 }
                 let Some(service) = self.services.get(&name) else {
@@ -1644,11 +1678,36 @@ impl Supervisor {
                         missing.join(", ")
                     ));
                 }
+                if let Some(service) = self.services.get_mut(&name)
+                    && !service.start_limiter.can_start(now)
+                {
+                    let count = service.start_limiter.recent_count(now);
+                    let interval = service.start_limiter.interval();
+                    let msg = format!(
+                        "start limit reached ({count} starts in {})",
+                        format_interval(interval)
+                    );
+                    log::error(format_args!(
+                        "start limit reached for {name}: {count} starts within {}; giving up",
+                        format_interval(interval)
+                    ));
+                    service.last_reason = Some(msg.clone());
+                    set_state(service, ServiceState::Failed);
+                    service.restart_deadline = None;
+                    return Response::Err(format!("{name}: {msg}"));
+                }
                 let closure = self.collect_start_closure(&name);
                 for dep in closure {
                     if let Some(service) = self.services.get_mut(&dep) {
                         service.stop_requested = false;
                         service.restart_deadline = None;
+                        if service.state == ServiceState::Failed
+                            && service.pid.is_none()
+                            && service.pre_pid.is_none()
+                            && service.stop_phase.is_none()
+                        {
+                            set_state(service, ServiceState::Stopped);
+                        }
                         service.last_reason = Some("started by control request".to_string());
                     }
                     self.pending_starts.insert(dep);
@@ -2393,6 +2452,7 @@ impl Supervisor {
                 }
                 if self.services.get(&name).is_some_and(|s| {
                     !s.unit.service.exec_stop_post.is_empty()
+                        && s.state != ServiceState::Running
                         && s.stop_phase.is_none()
                         && s.stop_post_pid.is_none()
                 }) {
@@ -2941,13 +3001,18 @@ impl Supervisor {
             || cgroup_pids > 0
             || had_pre_pid;
 
+        let was_running = service.state == ServiceState::Running;
+        let run_exec_stop_without_pid = !service.unit.service.exec_stop.is_empty()
+            && service.pid.is_none()
+            && was_running
+            && service.unit.service.remain_after_exit;
         if matches!(
             service.state,
             ServiceState::Running | ServiceState::Starting
         ) {
             set_state(service, ServiceState::Stopping);
         }
-        if !has_processes {
+        if !has_processes && !run_exec_stop_without_pid {
             let _ = self.finalize_stop(name, rt, now, true);
             return;
         }
@@ -2958,7 +3023,9 @@ impl Supervisor {
         service.stop_phase = None;
 
         let unit = service.unit.clone();
-        if !unit.service.exec_stop.is_empty() && service.pid.is_some() {
+        if !unit.service.exec_stop.is_empty()
+            && (service.pid.is_some() || run_exec_stop_without_pid)
+        {
             let mut cmd = unit.service.exec_stop[0].clone();
             if let Some(pid) = service.pid {
                 cmd.with_main_pid(pid);
@@ -3358,6 +3425,13 @@ impl Supervisor {
                 if let Some(service) = self.services.get_mut(&dep) {
                     service.stop_requested = false;
                     service.restart_deadline = None;
+                    if service.state == ServiceState::Failed
+                        && service.pid.is_none()
+                        && service.pre_pid.is_none()
+                        && service.stop_phase.is_none()
+                    {
+                        set_state(service, ServiceState::Stopped);
+                    }
                 }
                 self.pending_starts.insert(dep);
             }
@@ -3861,6 +3935,15 @@ fn handle_service_exit(service: &mut Service, now: Instant, successful: bool) {
                 .unwrap_or_else(|| now + Duration::from_secs(1)),
         );
     } else if successful {
+        if !service.stop_requested
+            && service.unit.service.service_type == ServiceType::Oneshot
+            && service.unit.service.remain_after_exit
+        {
+            set_state(service, ServiceState::Running);
+            service.last_reason = Some("oneshot completed (RemainAfterExit)".to_string());
+            log::info(format_args!("{name}: exited cleanly (RemainAfterExit)"));
+            return;
+        }
         if service.state == ServiceState::Running {
             set_state(service, ServiceState::Stopping);
         }
@@ -3882,6 +3965,13 @@ fn handle_service_exit(service: &mut Service, now: Instant, successful: bool) {
         set_state(service, ServiceState::Failed);
         log::error(format_args!("{name}: failed"));
     }
+}
+
+fn is_service_stopped_for_shutdown(service: &Service) -> bool {
+    matches!(service.state, ServiceState::Stopped | ServiceState::Failed)
+        && service.stop_phase.is_none()
+        && service.stop_exec_pid.is_none()
+        && service.stop_post_pid.is_none()
 }
 
 fn request_unit_name(unit: &str) -> Result<String, String> {

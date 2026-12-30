@@ -149,6 +149,23 @@ If exceeded while activating, the unit is failed and restarted according to
 Overrides the CLI stop grace period for this unit before
 .BR cgroup.kill .
 .TP
+.B RemainAfterExit=
+Boolean (default
+.BR no ).
+When set to
+.B yes
+on a
+.B Type=oneshot
+unit, a clean exit leaves the unit in
+.B running
+state until explicitly stopped or shut down, so
+.B ExecStop=
+and
+.B ExecStopPost=
+run on stop rather than immediately after
+.B ExecStart=
+exits.
+.TP
 .B User=, Group=
 Run the unit as the given user/group (resolved in the parent; supplementary
 groups are applied with setgroups). The identifier can be a name or numeric

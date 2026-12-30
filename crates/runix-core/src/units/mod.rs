@@ -320,6 +320,8 @@ pub struct ReadWritePath {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceSection {
     pub service_type: ServiceType,
+    /// `RemainAfterExit=` keeps a cleanly exited `Type=oneshot` unit active.
+    pub remain_after_exit: bool,
     /// True when the unit file specified `Type=dbus` (mapped to `Simple`).
     pub is_dbus: bool,
     pub exec_start: Vec<ExecCommand>,
@@ -379,6 +381,7 @@ impl Default for ServiceSection {
     fn default() -> Self {
         Self {
             service_type: ServiceType::Simple,
+            remain_after_exit: false,
             is_dbus: false,
             exec_start: Vec::new(),
             exec_start_pre: Vec::new(),
@@ -716,6 +719,7 @@ struct RawUnit {
     start_limit_burst: Option<usize>,
     start_limit_interval: Option<Duration>,
     service_type: ServiceType,
+    remain_after_exit: bool,
     is_dbus: bool,
     raw_exec_start: Vec<(usize, String)>,
     raw_exec_start_pre: Vec<(usize, String)>,
@@ -775,6 +779,7 @@ impl RawUnit {
             start_limit_burst: None,
             start_limit_interval: None,
             service_type: ServiceType::Simple,
+            remain_after_exit: false,
             is_dbus: false,
             raw_exec_start: Vec::new(),
             raw_exec_start_pre: Vec::new(),
@@ -935,6 +940,14 @@ impl RawUnit {
             "ExecStop" => apply_exec(&mut self.raw_exec_stop, value, line),
             "ExecStopPost" => apply_exec(&mut self.raw_exec_stop_post, value, line),
             "ExecReload" => apply_exec(&mut self.raw_exec_reload, value, line),
+            "RemainAfterExit" => {
+                if let Some(b) = parse_bool(value) {
+                    self.remain_after_exit = b;
+                } else {
+                    self.warnings
+                        .push(format!("invalid RemainAfterExit={value} ignored"));
+                }
+            }
             "Restart" => {
                 self.restart = match value {
                     "" | "no" => RestartPolicy::No,
@@ -1396,6 +1409,7 @@ impl RawUnit {
             },
             service: ServiceSection {
                 service_type: self.service_type,
+                remain_after_exit: self.remain_after_exit,
                 is_dbus: self.is_dbus,
                 exec_start,
                 exec_start_pre,
@@ -2458,5 +2472,22 @@ Accept=yes
             reset.service.exec_stop_post[0].argv,
             vec!["/bin/echo", "done"]
         );
+    }
+
+    #[test]
+    fn remain_after_exit_parses_and_resets() {
+        let on = parse_unit(
+            "setup.service",
+            "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        assert!(on.service.remain_after_exit);
+
+        let off = parse_unit(
+            "setup.service",
+            "[Service]\nType=oneshot\nRemainAfterExit=yes\nRemainAfterExit=no\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        assert!(!off.service.remain_after_exit);
     }
 }

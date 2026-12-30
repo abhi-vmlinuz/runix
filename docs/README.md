@@ -75,9 +75,11 @@ sudo runixctl start sshd.service
 
 `runixctl enable` creates a symlink `/etc/runix/enabled/sshd.service -> /usr/lib/systemd/system/sshd.service` (creating `/etc/runix/enabled/` if missing), accepts instantiated `@` templates such as `getty@tty2.service` (rejecting bare `getty@.service`), and recursively enables units listed in `[Install] Also=` (with specifier expansion and cycle protection).
 
-There is no `daemon-reload` command. On explicit `runixctl start` (when stopped/failed) and `runixctl restart`, `runix` re-reads the unit and any newly added `Requires=`/`Wants=` dependencies from disk and validates the combined dependency graph before mutating supervisor state. On `restart`, it runs `ExecStop=` with the old definition, swaps only `service.unit` (preserving PID, cgroup, logs, and start limiter), and starts the new definition. Automatic `Restart=` on crash keeps the cached definition so a half-edited file never goes live unexpectedly.
+There is no `daemon-reload` command. On explicit `runixctl start` (when stopped/failed) and `runixctl restart`, `runix` re-reads the unit and any new or inactive `Requires=`/`Wants=` dependencies from disk, checks that `.service` units define `ExecStart=`, and validates the combined dependency graph before mutating supervisor state. On `restart`, it runs `ExecStop=` with the old definition, swaps only `service.unit` (preserving PID, cgroup, logs, and start limiter), and starts the new definition. A `start` issued while a unit is stopping queues a start after the stop completes, retrying a failed `Requires=` unit clears stale `failed` state across the queued closure, and start-limit refusals return an explicit error to the caller. Automatic `Restart=` on crash keeps the cached definition so a half-edited file never goes live unexpectedly.
 
-`runixctl stop` only stops the named unit and does not cascade to stop reverse `Requires=` dependents (matching `runit`/`s6` semantics). Stop dependent units explicitly when you want them down too.
+`Type=oneshot` units with `RemainAfterExit=yes` stay `running` after a clean exit so `ExecStop=` and `ExecStopPost=` run on stop or shutdown instead of immediately.
+
+`runixctl stop` only stops the named unit and does not cascade to reverse `Requires=` dependents (matching `runit`/`s6` semantics). Stop dependent units explicitly when you want them down too.
 
 ### D-Bus activation race lesson (`I-097`)
 

@@ -1617,3 +1617,376 @@ fn exec_stop_post_runs_after_stop_and_crash() {
         "expected ExecStopPost to run after non-zero exit:\n{stderr}"
     );
 }
+
+fn send_control(socket: &Path, request: &str) -> String {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket).expect("connect control socket");
+    stream
+        .write_all(format!("{request}\n").as_bytes())
+        .expect("write control request");
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .expect("read control response");
+    resp
+}
+
+fn wait_for_socket(socket: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !socket.exists() && std::time::Instant::now() < deadline {
+        sleep(Duration::from_millis(20));
+    }
+    assert!(socket.exists(), "control socket did not appear: {socket:?}");
+}
+
+fn wait_for_status(socket: &Path, unit: &str, needle: &str, timeout: Duration) -> String {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last = String::new();
+    while std::time::Instant::now() < deadline {
+        last = send_control(socket, &format!("STATUS {unit}"));
+        if last.contains(needle) {
+            return last;
+        }
+        sleep(Duration::from_millis(30));
+    }
+    last
+}
+
+fn spawn_with_socket(dir: &Path, sock: &Path, units: &[&str]) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(["--tick-ms", "25", "--stop-grace-ms", "200", "--unit-dir"])
+        .arg(dir)
+        .arg("--control-socket")
+        .arg(sock)
+        .args(units)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runix")
+}
+
+fn stop_child(mut child: std::process::Child) -> (std::process::ExitStatus, String, Duration) {
+    let start = std::time::Instant::now();
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().expect("wait runix");
+    let elapsed = start.elapsed();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    (status, stderr, elapsed)
+}
+
+fn extract_pid(status: &str) -> String {
+    let marker = "(PID\\s";
+    let start = status.find(marker).expect(status) + marker.len();
+    status[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect()
+}
+
+#[test]
+fn failed_unit_does_not_stall_shutdown() {
+    let units = TempUnits::new("i131");
+    let sock = units.dir.join("ctl/control.sock");
+    units.write(
+        "ok.service",
+        "[Service]\nType=simple\nExecStart=/bin/sleep 30\n",
+    );
+    units.write(
+        "fail.service",
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/false\n",
+    );
+    let child = spawn_with_socket(&units.dir, &sock, &["ok.service", "fail.service"]);
+    wait_for_socket(&sock);
+    let status_out = wait_for_status(
+        &sock,
+        "fail.service",
+        "state failed",
+        Duration::from_secs(3),
+    );
+    assert!(status_out.contains("state failed"), "{status_out}");
+
+    let (status, stderr, elapsed) = stop_child(child);
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "failed unit stalled shutdown for {elapsed:?}:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("shutdown hard deadline reached"),
+        "unexpected hard deadline:\n{stderr}"
+    );
+}
+
+#[test]
+fn restart_rejects_removed_exec_start_and_keeps_service_running() {
+    let units = TempUnits::new("i132");
+    let sock = units.dir.join("ctl/control.sock");
+    units.write(
+        "svc.service",
+        "[Service]\nType=simple\nExecStart=/bin/sleep 30\n",
+    );
+    let child = spawn_with_socket(&units.dir, &sock, &["svc.service"]);
+    wait_for_socket(&sock);
+    let before = wait_for_status(
+        &sock,
+        "svc.service",
+        "state running",
+        Duration::from_secs(3),
+    );
+    let before_pid = extract_pid(&before);
+
+    units.write("svc.service", "[Service]\nType=simple\n");
+    let resp = send_control(&sock, "RESTART svc.service");
+    assert!(resp.starts_with("ERR "), "expected ERR, got: {resp}");
+    assert!(resp.contains("no ExecStart="), "got: {resp}");
+
+    let after = send_control(&sock, "STATUS svc.service");
+    assert!(after.contains("state running"), "got: {after}");
+    assert_eq!(
+        extract_pid(&after),
+        before_pid,
+        "expected pid={before_pid} preserved, got:\n{after}"
+    );
+    let (status, stderr, _) = stop_child(child);
+    assert!(status.success(), "stderr:\n{stderr}");
+}
+
+#[test]
+fn start_refreshes_stopped_dependency_definition() {
+    let units = TempUnits::new("i133");
+    let sock = units.dir.join("ctl/control.sock");
+    let marker = units.dir.join("dep.txt");
+    units.write(
+        "dep.service",
+        &format!(
+            "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'echo old > {}; exec sleep 30'\n",
+            marker.display()
+        ),
+    );
+    units.write(
+        "parent.service",
+        "[Unit]\nRequires=dep.service\nAfter=dep.service\n[Service]\nType=oneshot\nExecStart=/bin/true\n",
+    );
+    let child = spawn_with_socket(&units.dir, &sock, &["dep.service"]);
+    wait_for_socket(&sock);
+    wait_for_status(
+        &sock,
+        "dep.service",
+        "state running",
+        Duration::from_secs(3),
+    );
+    let stop_resp = send_control(&sock, "STOP dep.service");
+    assert!(stop_resp.starts_with("OK\n"), "got: {stop_resp}");
+    wait_for_status(
+        &sock,
+        "dep.service",
+        "state stopped",
+        Duration::from_secs(3),
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap_or_default(), "old\n");
+
+    units.write(
+        "dep.service",
+        &format!(
+            "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sh -c 'echo new > {}; exec sleep 30'\n",
+            marker.display()
+        ),
+    );
+    let resp = send_control(&sock, "START parent.service");
+    assert!(resp.starts_with("OK\n"), "got: {resp}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while fs::read_to_string(&marker).unwrap_or_default() != "new\n"
+        && std::time::Instant::now() < deadline
+    {
+        sleep(Duration::from_millis(25));
+    }
+    let got = fs::read_to_string(&marker).unwrap_or_default();
+    let dep_st = send_control(&sock, "STATUS dep.service");
+    let parent_st = send_control(&sock, "STATUS parent.service");
+    let (status, stderr, _) = stop_child(child);
+    assert_eq!(
+        got, "new\n",
+        "dep:\n{dep_st}\nparent:\n{parent_st}\nstderr:\n{stderr}"
+    );
+    assert!(status.success(), "stderr:\n{stderr}");
+}
+
+#[test]
+fn start_during_stopping_queues_restart() {
+    let units = TempUnits::new("i134");
+    let sock = units.dir.join("ctl/control.sock");
+    units.write(
+        "slow.service",
+        "[Service]\nType=simple\nExecStart=/bin/sleep 30\nExecStop=/bin/sleep 0.3\n",
+    );
+    let child = spawn_with_socket(&units.dir, &sock, &["slow.service"]);
+    wait_for_socket(&sock);
+    let before = wait_for_status(
+        &sock,
+        "slow.service",
+        "state running",
+        Duration::from_secs(3),
+    );
+    let before_pid = extract_pid(&before);
+
+    let stop_resp = send_control(&sock, "STOP slow.service");
+    assert!(stop_resp.starts_with("OK\n"), "stop resp: {stop_resp}");
+    let start_resp = send_control(&sock, "START slow.service");
+    assert!(start_resp.starts_with("OK\n"), "start resp: {start_resp}");
+    assert!(
+        start_resp.contains("queued after stop"),
+        "expected queued-after-stop reply, got: {start_resp}"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut after = String::new();
+    while std::time::Instant::now() < deadline {
+        after = send_control(&sock, "STATUS slow.service");
+        if after.contains("state running")
+            && after.contains("(PID\\s")
+            && extract_pid(&after) != before_pid
+        {
+            break;
+        }
+        sleep(Duration::from_millis(30));
+    }
+    assert!(after.contains("state running"), "got:\n{after}");
+    assert_ne!(
+        extract_pid(&after),
+        before_pid,
+        "expected new PID after stop+start, got:\n{after}"
+    );
+    let (status, stderr, _) = stop_child(child);
+    assert!(status.success(), "stderr:\n{stderr}");
+}
+
+#[test]
+fn retry_failed_requires_without_after_succeeds() {
+    let units = TempUnits::new("i135");
+    let sock = units.dir.join("ctl/control.sock");
+    units.write(
+        "zdep.service",
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/false\n",
+    );
+    units.write(
+        "aparent.service",
+        "[Unit]\nRequires=zdep.service\n[Service]\nType=simple\nRestart=no\nExecStart=/bin/sleep 30\n",
+    );
+    let child = spawn_with_socket(&units.dir, &sock, &["zdep.service"]);
+    wait_for_socket(&sock);
+    let zfail = wait_for_status(
+        &sock,
+        "zdep.service",
+        "state failed",
+        Duration::from_secs(3),
+    );
+    assert!(zfail.contains("state failed"), "{zfail}");
+
+    units.write(
+        "zdep.service",
+        "[Service]\nType=simple\nRestart=no\nExecStart=/bin/sleep 30\n",
+    );
+    let resp = send_control(&sock, "START aparent.service");
+    assert!(resp.starts_with("OK\n"), "got: {resp}");
+    let aok = wait_for_status(
+        &sock,
+        "aparent.service",
+        "state running",
+        Duration::from_secs(3),
+    );
+    assert!(aok.contains("state running"), "got:\n{aok}");
+    let zok = wait_for_status(
+        &sock,
+        "zdep.service",
+        "state running",
+        Duration::from_secs(3),
+    );
+    assert!(zok.contains("state running"), "got:\n{zok}");
+    let (status, stderr, _) = stop_child(child);
+    assert!(status.success(), "stderr:\n{stderr}");
+}
+
+#[test]
+fn manual_start_returns_error_on_start_limit() {
+    let units = TempUnits::new("i136");
+    let sock = units.dir.join("ctl/control.sock");
+    units.write(
+        "limited.service",
+        "[Unit]\nStartLimitBurst=1\nStartLimitIntervalSec=10s\n[Service]\nType=simple\nRestart=no\nExecStart=/bin/false\n",
+    );
+    let child = spawn_with_socket(&units.dir, &sock, &["limited.service"]);
+    wait_for_socket(&sock);
+    let failed = wait_for_status(
+        &sock,
+        "limited.service",
+        "state failed",
+        Duration::from_secs(3),
+    );
+    assert!(failed.contains("state failed"), "{failed}");
+
+    let resp = send_control(&sock, "START limited.service");
+    assert!(resp.starts_with("ERR "), "expected ERR, got: {resp}");
+    assert!(resp.contains("start limit reached"), "got: {resp}");
+    let (status, stderr, _) = stop_child(child);
+    assert!(status.success(), "stderr:\n{stderr}");
+}
+
+#[test]
+fn oneshot_remain_after_exit_runs_exec_stop_on_stop() {
+    let units = TempUnits::new("i137");
+    let sock = units.dir.join("ctl/control.sock");
+    let stop_marker = units.dir.join("stop.txt");
+    let post_marker = units.dir.join("post.txt");
+    units.write(
+        "setup.service",
+        &format!(
+            "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\nExecStop=/bin/sh -c 'echo stop > {}'\nExecStopPost=/bin/sh -c 'echo post > {}'\n",
+            stop_marker.display(),
+            post_marker.display()
+        ),
+    );
+    let child = spawn_with_socket(&units.dir, &sock, &["setup.service"]);
+    wait_for_socket(&sock);
+    let running = wait_for_status(
+        &sock,
+        "setup.service",
+        "state running",
+        Duration::from_secs(3),
+    );
+    assert!(running.contains("state running"), "got:\n{running}");
+    assert!(!stop_marker.exists(), "ExecStop must not run before stop");
+    assert!(
+        !post_marker.exists(),
+        "ExecStopPost must not run before stop for RemainAfterExit=yes"
+    );
+
+    let stop_resp = send_control(&sock, "STOP setup.service");
+    assert!(stop_resp.starts_with("OK\n"), "got: {stop_resp}");
+    let stopped = wait_for_status(
+        &sock,
+        "setup.service",
+        "state stopped",
+        Duration::from_secs(3),
+    );
+    assert!(stopped.contains("state stopped"), "got:\n{stopped}");
+    assert_eq!(
+        fs::read_to_string(&stop_marker).unwrap_or_default(),
+        "stop\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&post_marker).unwrap_or_default(),
+        "post\n"
+    );
+    let (status, stderr, _) = stop_child(child);
+    assert!(status.success(), "stderr:\n{stderr}");
+}
