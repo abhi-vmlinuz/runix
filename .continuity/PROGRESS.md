@@ -1,12 +1,12 @@
 # Progress
 
 ## Last known state
-On branch `feat/debug-logging` from `main` at `57db06e` (PR #37 merged). Added `log::debug`, monotonic `[+S.MMMs]` timestamps under `runix.log_level=debug`, `=== boot ... ===` separator header on persistent log open, and high-signal debug diagnostics in `supervisor.rs`. Logged `I-127` (`on_notify` `SO_PASSCRED` race with exiting notify helpers caught in the Void VM overlay). Next: `./scripts/ci.sh`, merge PR #38, then build a lean Debian minimal VM testbed (`scripts/build-debian.sh` + `scripts/virsh-debian-test.sh`).
+On branch `feat/debian-vm-test` from `main` at `7228ed9` (PR #38 merged). Added `scripts/virsh-debian-test.sh` and `scripts/debian-boot-test.sh` using the official Debian 13 (`trixie`) `nocloud` qcow2 image (`392M`, SHA512 verified). Confirmed unmodified upstream socket-activated `dbus.service` + `dbus.socket` (`User=messagebus`), `dash` `/bin/sh`, `uuidd.socket`, `systemd-modules-load.service`, and `systemd-sysctl.service` all work on first boot, and fixed `I-128` (`log::init()` called after `mounts::mount_early()` so `runix.log_level=` works on initramfs-less PID 1 boots).
 
 ## Current task
-- Goal: merge `feat/debug-logging`, then add a lean Debian minimal VM testbed.
-- Status: edits ready; running `./scripts/ci.sh`.
-- In scope: `crates/runix/src/{log,supervisor}.rs`, `docs/CLI.md`, `man/runix.8`, `.continuity/`.
+- Goal: verify Debian 13 VM test + `./scripts/ci.sh` and merge `feat/debian-vm-test`.
+- Status: rebuilding static musl and re-running `./scripts/virsh-debian-test.sh`.
+- In scope: `crates/runix/src/main.rs`, `scripts/virsh-debian-test.sh`, `scripts/debian-boot-test.sh`, `docs/README.md`, `.continuity/`.
 - Out of scope: bare-metal Void `nvme0n1p4`, `Overview.md`, `units/mod.rs`, `protocol.rs`, `state.rs`.
 
 ## Last session

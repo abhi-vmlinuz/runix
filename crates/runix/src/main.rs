@@ -72,7 +72,9 @@ fn main() -> ExitCode {
                     emergency::enter(&format!("early mount failed: {err}"));
                 }
             }
-            // /run is now mounted (tmpfs); open the persistent log sink.
+            // /proc and /run are now mounted; re-read /proc/cmdline log level
+            // (needed on initramfs-less boots) and open the persistent log sink.
+            log::init();
             log::init_file(mode);
             if cfg.help || cfg.version {
                 log::warn(format_args!(

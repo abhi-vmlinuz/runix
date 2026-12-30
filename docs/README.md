@@ -133,6 +133,10 @@ On Arch Linux, `runix` runs upstream package units directly wherever possible:
 - **D-Bus activated on demand (no unit enabled in `runix`):** `polkitd`, `accounts-daemon`, `upowerd`, `nm-dispatcher`.
 - **Minimal distro glue in `scripts/arch/`:** `dbus-broker.service` (classic `dbus-daemon`), `elogind.service`, `udev.service`, `udev-trigger.service`, `sysctl.service`, `user-runtime-dir.service`, `getty-tty1.service`, `NetworkManager.service`, `wpa_supplicant.service`, and fallback `network.service` (when NetworkManager is not used).
 
+## Debian 13 (`trixie`) VM testbed
+
+[../scripts/virsh-debian-test.sh](../scripts/virsh-debian-test.sh) boots the official Debian 13 `nocloud` qcow2 image with `runix` as PID 1 (`runix.log_level=debug runix.log_file=/var/log/runix.log`), verifying `dash` as `/bin/sh`, unmodified upstream socket-activated `dbus.service` + `dbus.socket` (`User=messagebus`), `uuidd.socket`, `systemd-modules-load.service`, `systemd-sysctl.service`, `runixctl check | head`, `runixctl why`, persistent debug timestamps and boot header, and clean poweroff.
+
 ## Arch packaging (`runix` + `runix-init`)
 
 [../packaging/arch/PKGBUILD](../packaging/arch/PKGBUILD) builds two split packages for Arch Linux:
