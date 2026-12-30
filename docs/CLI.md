@@ -315,16 +315,13 @@ state only.
 ### `runixctl watch`
 
 ```
-runixctl watch [--json]
+runixctl watch
 ```
 
 Streams live unit state transitions over the control socket after an initial
-`OK` handshake. With `--json`, emits versioned NDJSON records
-(`v`, `seq`, `ts_ms`, `unit`, `from`, `to`, and optional `reason`), or
-`{"v":1,"event":"dropped","count":N}` when the bounded queue drops oldest
-events. At most 8 concurrent watchers are accepted; any watcher whose backlog
-exceeds 32 KiB is evicted immediately so slow consumers cannot block PID 1.
-Allowed for non-root callers.
+`OK` handshake. At most 8 concurrent watchers are accepted; any watcher whose
+backlog exceeds 32 KiB is evicted immediately so slow consumers cannot block
+PID 1. Allowed for non-root callers.
 
 ### `runixctl check`
 

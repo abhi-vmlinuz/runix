@@ -92,15 +92,8 @@ dependency, or stopped/restarted by control request).
 Readable by non-root callers from in-memory supervisor state only (never loads
 units from disk).
 .TP
-.B watch " [--json]"
+.B watch
 Stream live unit state transitions over the control socket.
-With
-.BR \-\-json ,
-emits versioned newline-delimited JSON records
-.RB ( v ", " seq ", " ts_ms ", " unit ", " from ", " to ", optional " reason )
-suitable for
-.BR jq (1)
-or desktop status widgets.
 Subscribers are capped and evicted if their send buffer exceeds 32 KiB so slow
 clients cannot block PID 1.
 Allowed for non-root callers.
