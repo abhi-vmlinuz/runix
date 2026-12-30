@@ -13,9 +13,12 @@
 //! Persistent log sink: in PID 1 mode (after `/run` is mounted), all lines at
 //! `info` and above (including service output) are also appended to
 //! `/run/runix/runix.log` regardless of the console log level, rotating to
-//! `<path>.1` at [`MAX_LOG_FILE_BYTES`]. Override with `RUNIX_LOG_FILE` or
-//! `runix.log_file=` (set to `none`/`off`/empty to disable). In subreaper mode
-//! the file sink is disabled unless `RUNIX_LOG_FILE` is explicitly set.
+//! `<path>.1` at [`MAX_LOG_FILE_BYTES`]. When `runix.log_level=debug` is set,
+//! lines also include monotonic `[+S.MMMs]` timestamps and `log::debug` lines
+//! are emitted to both console and file. Override the file path with
+//! `RUNIX_LOG_FILE` or `runix.log_file=` (set to `none`/`off`/empty to
+//! disable). In subreaper mode the file sink is disabled unless
+//! `RUNIX_LOG_FILE` is explicitly set.
 
 use runix_core::RunMode;
 use std::fmt::Arguments;
@@ -148,6 +151,50 @@ pub fn init() {
     LOG_LEVEL.store(level, Ordering::Relaxed);
 }
 
+fn level_name(level: u8) -> &'static str {
+    match level {
+        LEVEL_DEBUG => "debug",
+        LEVEL_INFO => "info",
+        LEVEL_WARN => "warn",
+        LEVEL_ERROR => "error",
+        LEVEL_QUIET => "quiet",
+        _ => "unknown",
+    }
+}
+
+fn format_monotonic(secs: u64, nsec: u64) -> String {
+    format!("[+{secs}.{:03}s] ", nsec / 1_000_000)
+}
+
+fn monotonic_prefix() -> Option<String> {
+    if !is_debug() {
+        return None;
+    }
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 || ts.tv_sec < 0 {
+        return None;
+    }
+    Some(format_monotonic(ts.tv_sec as u64, ts.tv_nsec as u64))
+}
+
+fn boot_header(mode: RunMode, level: u8, path: &Path) -> String {
+    format!(
+        "runix: === boot {} (mode={mode:?}, log_level={}, log_file={}) ===\n",
+        env!("CARGO_PKG_VERSION"),
+        level_name(level),
+        path.display()
+    )
+}
+
+/// True when debug logging (`runix.log_level=debug` / `RUNIX_LOG_LEVEL=debug`)
+/// is active.
+pub fn is_debug() -> bool {
+    LOG_LEVEL.load(Ordering::Relaxed) == LEVEL_DEBUG
+}
+
 /// Open the persistent log file (call after `/run` is mounted in PID 1 mode).
 /// Errors are ignored so logging can never prevent boot.
 pub fn init_file(mode: RunMode) {
@@ -165,7 +212,12 @@ pub fn init_file(mode: RunMode) {
             }
         }
     }
-    let sink = target.and_then(|path| LogSink::open(path, MAX_LOG_FILE_BYTES).ok());
+    let sink = target.and_then(|path| {
+        let mut sink = LogSink::open(path.clone(), MAX_LOG_FILE_BYTES).ok()?;
+        let header = boot_header(mode, LOG_LEVEL.load(Ordering::Relaxed), &path);
+        sink.write_line(&header);
+        Some(sink)
+    });
     if let Ok(mut guard) = LOG_FILE.lock() {
         *guard = sink;
     }
@@ -178,6 +230,13 @@ fn enabled(level: u8) -> bool {
 
 fn has_file_sink() -> bool {
     LOG_FILE.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
+/// Write one debug line: `runix: debug: <message>` (only when `log_level=debug`).
+pub fn debug(args: Arguments<'_>) {
+    if is_debug() {
+        write_line("debug: ", args, true);
+    }
 }
 
 /// Write one line: `runix: <message>`.
@@ -278,7 +337,10 @@ pub fn service(unit: &str, message: &str) {
     if !to_console && !has_file_sink() {
         return;
     }
-    let mut line = String::with_capacity(unit.len() + message.len() + 16);
+    let mut line = String::with_capacity(unit.len() + message.len() + 28);
+    if let Some(ts) = monotonic_prefix() {
+        line.push_str(&ts);
+    }
     line.push_str("runix: ");
     line.push_str(unit);
     line.push_str(": ");
@@ -288,7 +350,10 @@ pub fn service(unit: &str, message: &str) {
 }
 
 fn write_line(prefix: &str, args: Arguments<'_>, to_console: bool) {
-    let mut line = String::with_capacity(128);
+    let mut line = String::with_capacity(144);
+    if let Some(ts) = monotonic_prefix() {
+        line.push_str(&ts);
+    }
     line.push_str("runix: ");
     line.push_str(prefix);
     let _ = std::fmt::write(&mut line, args);
@@ -480,5 +545,22 @@ mod tests {
             0o644
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_helpers_format_timestamps_and_boot_header() {
+        assert_eq!(level_name(LEVEL_DEBUG), "debug");
+        assert_eq!(level_name(LEVEL_INFO), "info");
+        assert_eq!(level_name(LEVEL_WARN), "warn");
+        assert_eq!(level_name(LEVEL_ERROR), "error");
+        assert_eq!(level_name(LEVEL_QUIET), "quiet");
+        assert_eq!(format_monotonic(0, 42_000_000), "[+0.042s] ");
+        assert_eq!(format_monotonic(12, 345_999_999), "[+12.345s] ");
+        let header = boot_header(RunMode::Pid1, LEVEL_DEBUG, Path::new("/var/log/runix.log"));
+        assert!(header.starts_with("runix: === boot "));
+        assert!(header.contains("mode=Pid1"));
+        assert!(header.contains("log_level=debug"));
+        assert!(header.contains("log_file=/var/log/runix.log"));
+        assert!(header.ends_with(" ===\n"));
     }
 }

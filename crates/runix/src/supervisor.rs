@@ -1038,6 +1038,7 @@ impl Supervisor {
                             && dep_svc.restart_deadline.is_none()
                             && !self.pending_starts.contains(&dep)
                         {
+                            log::debug(format_args!("{name}: auto-queuing Wants= {dep}"));
                             self.pending_starts.insert(dep);
                             auto_queued_want = true;
                             continue;
@@ -2541,6 +2542,11 @@ impl Supervisor {
             service.restart_deadline = None;
             return;
         }
+        if !service.unit.unit.condition_path_exists.is_empty()
+            || !service.unit.unit.condition_path_is_directory.is_empty()
+        {
+            log::debug(format_args!("{name}: path conditions satisfied"));
+        }
         service.condition_skipped = false;
 
         if !service.start_limiter.can_start(now) {
@@ -2752,6 +2758,22 @@ impl Supervisor {
                 log::info(format_args!(
                     "started {name} (pid {pid}, cgroup={cgroup_label})"
                 ));
+                if log::is_debug() {
+                    let argv = unit
+                        .service
+                        .exec_start
+                        .first()
+                        .map(|e| e.argv.join(" "))
+                        .unwrap_or_default();
+                    log::debug(format_args!(
+                        "{name}: exec=\"{argv}\" type={:?} protect_system={:?} protect_home={:?} private_tmp={} private_devices={}",
+                        unit.service.service_type,
+                        unit.service.protect_system,
+                        unit.service.protect_home,
+                        unit.service.private_tmp,
+                        unit.service.private_devices
+                    ));
+                }
                 let _ = cgroups; // cgroups drop is cheap
                 match unit.service.service_type {
                     ServiceType::Notify => {
