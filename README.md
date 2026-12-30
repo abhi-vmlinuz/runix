@@ -25,7 +25,7 @@ Networking, seats, sessions, D-Bus, and authorization are delegated to standalon
 
 - **Arch Linux:** daily-driven on bare metal (`p6`) with unmodified upstream units for `power-profiles-daemon`, `sshd`, `sshdgenkeys`, `keyd`, `containerd`, `docker`, `docker.socket`, and `bluetooth`. VM-verified booting directly via `/usr/bin/init -> runix` with no `init=` kernel parameter.
 - **Void Linux:** previously booted `nginx`, `sshd`, `chronyd`, `niri`, and `sway` in KVM.
-- **Latest release:** [`v0.1.4-beta`](https://github.com/abhi-vmlinuz/runix/releases/tag/v0.1.4-beta) (signed static-musl binaries, `checksums.txt`, `checksums.txt.minisig`).
+- **Latest release:** [`v0.1.5-beta`](https://github.com/abhi-vmlinuz/runix/releases/tag/v0.1.5-beta) (signed static-musl binaries, `checksums.txt`, `checksums.txt.minisig`).
 - **Bare-metal PID 1 vs `systemd`** (same Arch partition, 60s idle; full data in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)): `820 KiB` vs `6,741 KiB` PSS, `176 KiB` vs `4,536 KiB` `Private_Dirty`, `32` vs `185` open fds, `10.0 ms` vs `50.0 ms` idle CPU, `3.22 ms` vs `9.57 ms` status CLI median.
 - **Known limitations:** full `OnCalendar=` timer grammar is not implemented yet, remaining systemd hardening directives (`SystemCallFilter=`, `RestrictAddressFamilies=`, `MemoryDenyWriteExecute=`, etc.) are logged as warnings rather than enforced, and GRUB VM boot testing (`I-060`) is still open. See [.continuity/ISSUES.md](.continuity/ISSUES.md).
 

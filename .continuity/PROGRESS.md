@@ -1,13 +1,13 @@
 # Progress
 
 ## Last known state
-Fixed **I-130** through **I-137** on branch `fix/supervisor-lifecycle-bugs` from `main` at `fd86ce6` (following PR #44 dropping `watch --json` and PR #45 documenting non-cascading `stop` + `Requires=` as `D-079`). Added `RemainAfterExit=` (`D-080`), epoll `IN`/`OUT` restoration in `control.rs`, and regression tests for all 8 bugs.
+On branch `release/prepare-v0.1.5-beta` from `main` at `60cfdc5` (PR #46 merged; **I-130**–**I-137** fixed). Bumped workspace crates, `Cargo.lock`, `packaging/arch/PKGBUILD`, and `README.md` to `0.1.5-beta`.
 
 ## Current task
-- Goal: run `./scripts/ci.sh`, open and merge PR for `I-130`–`I-137`, and hand off cleanly.
-- Status: edits and targeted tests done; running `./scripts/ci.sh`.
-- In scope: `crates/runix/src/control.rs`, `crates/runix-core/src/units/mod.rs`, `crates/runix/src/supervisor.rs`, `crates/runix/tests/supervisor.rs`, `man/runix.service.5`, `docs/README.md`, `.continuity/`.
-- Out of scope: `p4` (Void), `p6` bare-metal patch (deferred until user asks).
+- Goal: merge `v0.1.5-beta` version bump PR (and cut signed `v0.1.5-beta` release if confirmed).
+- Status: bumping version files and running verification.
+- In scope: `crates/*/Cargo.toml`, `Cargo.lock`, `packaging/arch/PKGBUILD`, `README.md`, `.continuity/PROGRESS.md`.
+- Out of scope: `p4` (Void), `p6` bare-metal edits (already patched at `60cfdc5`).
 
 ## Last session
 - Done (2026-12-30):

@@ -32,7 +32,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "runix"
-version = "0.1.4-beta"
+version = "0.1.5-beta"
 dependencies = [
  "libc",
  "runix-core",
@@ -41,11 +41,11 @@ dependencies = [
 
 [[package]]
 name = "runix-core"
-version = "0.1.4-beta"
+version = "0.1.5-beta"
 
 [[package]]
 name = "runixctl"
-version = "0.1.4-beta"
+version = "0.1.5-beta"
 dependencies = [
  "runix-core",
 ]
