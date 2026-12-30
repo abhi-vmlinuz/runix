@@ -1,13 +1,13 @@
 # Progress
 
 ## Last known state
-On branch `fix/bluetooth-condition-dropin` from `main` at `495c748` (PR #36 merged). Confirmed upstream `systemd-modules-load.service` ran cleanly on bare-metal Arch `p6` (12 probe threads, loaded `uinput`, `acer_keyboard`, `acer_acpi`, Docker modules). Wired `scripts/arch/bluetooth.service.d/10-runix-no-condition.conf` into all Arch installers and `packaging/arch/PKGBUILD` (closing `I-124`), and updated `I-126` with the proven `libpolkit-gobject-1.so.0` -> `libsystemd.so.0` / `elogind` `0::/1` cgroup mismatch.
+On branch `feat/debug-logging` from `main` at `57db06e` (PR #37 merged). Added `log::debug`, monotonic `[+S.MMMs]` timestamps under `runix.log_level=debug`, `=== boot ... ===` separator header on persistent log open, and high-signal debug diagnostics in `supervisor.rs`. Logged `I-127` (`on_notify` `SO_PASSCRED` race with exiting notify helpers caught in the Void VM overlay). Next: `./scripts/ci.sh`, merge PR #38, then build a lean Debian minimal VM testbed (`scripts/build-debian.sh` + `scripts/virsh-debian-test.sh`).
 
 ## Current task
-- Goal: merge `fix/bluetooth-condition-dropin`, then compare session/polkit behavior on Void Linux (`polkit` linked against `libelogind`).
-- Status: edits ready; syntax checks and PR next.
-- In scope: `scripts/`, `packaging/arch/PKGBUILD`, `docs/README.md`, `.continuity/`.
-- Out of scope: PID 1 core changes, D-Bus/logind shims, `Overview.md`, `units/mod.rs`, `protocol.rs`, `state.rs`.
+- Goal: merge `feat/debug-logging`, then add a lean Debian minimal VM testbed.
+- Status: edits ready; running `./scripts/ci.sh`.
+- In scope: `crates/runix/src/{log,supervisor}.rs`, `docs/CLI.md`, `man/runix.8`, `.continuity/`.
+- Out of scope: bare-metal Void `nvme0n1p4`, `Overview.md`, `units/mod.rs`, `protocol.rs`, `state.rs`.
 
 ## Last session
 - Done (2026-12-30):
