@@ -1,9 +1,9 @@
 [Unit]
 Description=Getty on tty1 (interactive console login)
-# Start immediately: the login prompt must not wait for elogind, D-Bus,
-# networking or container daemons. These ordering edges only make those
-# units start after getty has been dispatched.
-Before=elogind.service docker.service containerd.service sshd.service
+# Start immediately with zero After=/Requires= edges so the login prompt
+# never waits for elogind, D-Bus, networking, or container daemons. Do not
+# add Before=elogind.service either: reverse-DAG shutdown inverts Before=
+# and would stop elogind before the active tty1 session receives SIGTERM.
 
 [Service]
 Type=simple
