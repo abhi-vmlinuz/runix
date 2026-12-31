@@ -1,13 +1,13 @@
 # Progress
 
 ## Last known state
-On branch `release/prepare-v0.1.5-beta` from `main` at `60cfdc5` (PR #46 merged; **I-130**–**I-137** fixed). Bumped workspace crates, `Cargo.lock`, `packaging/arch/PKGBUILD`, and `README.md` to `0.1.5-beta`.
+On branch `fix/getty-shutdown-order` from `main` at `0f5909c` (tagged and published as signed **`v0.1.5-beta`**). Removed `Before=elogind.service docker.service containerd.service sshd.service` from `scripts/arch/getty-tty1.service` (`I-125`) so reverse-DAG shutdown stops `getty-tty1.service` (`niri`) in parallel with `elogind.service` instead of stopping `elogind` first.
 
 ## Current task
-- Goal: merge `v0.1.5-beta` version bump PR (and cut signed `v0.1.5-beta` release if confirmed).
-- Status: bumping version files and running verification.
-- In scope: `crates/*/Cargo.toml`, `Cargo.lock`, `packaging/arch/PKGBUILD`, `README.md`, `.continuity/PROGRESS.md`.
-- Out of scope: `p4` (Void), `p6` bare-metal edits (already patched at `60cfdc5`).
+- Goal: verify updated `getty-tty1.service` shutdown order in Arch VM overlay, open PR, and merge.
+- Status: edits done; running Arch VM overlay verification.
+- In scope: `scripts/arch/getty-tty1.service`, `docs/README.md`, `.continuity/ISSUES.md`, `.continuity/PROGRESS.md`.
+- Out of scope: `p4` (Void), `p6` bare-metal edits (already patched at `60cfdc5`), NVIDIA testing.
 
 ## Last session
 - Done (2026-12-30):
@@ -21,14 +21,12 @@ On branch `release/prepare-v0.1.5-beta` from `main` at `60cfdc5` (PR #46 merged;
   - Live Arch `p6` user configs updated: `~/.config/fish/config.fish` (`exec dbus-run-session -- niri --session`) and `~/.config/niri/config.kdl` (`spawn-at-startup` for `pipewire`, `pipewire-pulse`, `wireplumber`, `oo7-daemon`, `polkit-gnome-authentication-agent-1`).
 
 ## Next up
-1. Patch Arch `p6` with latest `main` (`sudo ./scripts/patch-runix-on-existing-arch.sh /mnt/archroot`) and optionally enable `runix.log_level=debug runix.log_file=/var/log/runix.log`.
-2. Daily-drive Arch `p6` (including optional `nvidia-open` + `nvidia-utils` test for `nvidia-persistenced.service` / `nvidia-powerd.service` / `elogind` sleep hooks).
-3. Cut signed `v0.1.5-beta` when ready.
-4. Open follow-ups: `I-125` (`elogind.service` shutdown SIGKILL), `I-126` (`polkit`/`libsystemd` vs `elogind` on Arch), `I-060` (GRUB VM test), low-priority whole-repo code audit.
+1. Patch Arch `p6` with latest `main` (`sudo ./scripts/patch-runix-on-existing-arch.sh /mnt/archroot`) to pick up the `I-125` `getty-tty1.service` fix and confirm no `elogind` shutdown `SIGKILL` on next reboot.
+2. Daily-drive `v0.1.5-beta` on Arch `p6`.
+3. Open follow-ups: `I-126` (`polkit`/`libsystemd` vs `elogind` on Arch), `I-002`, `I-038`, `I-060` (GRUB VM test), low-priority whole-repo code audit.
 
 ## Open questions / blockers
-- Bare-metal `p6` still runs `v0.1.3-beta` (`d29ab6fff38b...`); it has not been patched with PRs #26-#29 yet.
-- Historical `docs/milestone9.tex`, `docs/milestone10.tex`, and `docs/milestone14.tex` retain old `control-socket-perms.service` descriptions as historical snapshots.
+- Historical `docs/milestone9.tex`, `docs/milestone10.tex`, `docs/milestone14.tex`, and `docs/milestone15.tex` retain old unit definitions as historical snapshots.
 
 ## Noticed, not touched
 - GRUB boot path not boot-tested (I-060).

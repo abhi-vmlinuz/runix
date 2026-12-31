@@ -46,7 +46,7 @@ Keeping these outside PID 1 keeps the runtime small, testable without root, and 
 
 `runix` builds its dependency graph before entering the event loop. Ordering is event-driven on `epoll` rather than sleep-based polling:
 
-1. Units with no pending predecessors launch in parallel immediately (on Arch, `getty-tty1.service` is dispatched first with zero daemon `After=` dependencies so the login prompt appears right away).
+1. Units with no pending predecessors launch in parallel immediately (on Arch, `getty-tty1.service` has zero daemon `After=` or `Before=` dependencies so the login prompt appears right away and shuts down in parallel with `elogind.service`).
 2. `Type=notify` units stay in `Starting` until `READY=1` arrives on their per-unit `NOTIFY_SOCKET` (or `TimeoutStartSec=` expires).
 3. `Type=dbus` units are automatically ordered `After=` the loaded system D-Bus bus unit when one exists (unless an explicit `Before=`/`After=` would create a cycle). Because `dbus-broker.service` on Arch runs as `Type=notify`, waiting D-Bus clients launch in parallel the moment `dbus-daemon` binds `/run/dbus/system_bus_socket`.
 4. `Type=oneshot` units remain blocking to dependents until their final `ExecStart=` line exits with code 0.
