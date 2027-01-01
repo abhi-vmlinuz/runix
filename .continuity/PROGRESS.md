@@ -1,13 +1,13 @@
 # Progress
 
 ## Last known state
-On branch `fix/dropin-error-lines-and-barrier` from `main` at `0cb66aa` (PR #48 merged, **`v0.1.5-beta`** tagged at `0f5909c`). Fixed **I-002** (accurate file and line numbers on drop-in parse errors via line-span remapping in `loader.rs`) and **I-035** (`BARRIER=` logged at `debug` in `on_notify`).
+On branch `refactor/remove-unwraps-and-buffer-cli` from `main` at `27cde84` (PR #49 merged). Eliminated all 56 non-test `.unwrap()`/`.expect()` sites across `runix` and `runix-core` (logging `log::warn` on impossible missing-service branches instead of panicking PID 1, `let _ = write!(...)` in `cgroups.rs`) and buffered `runixctl` `write_lines` into a single write/flush. Static-musl sizes unchanged (`runix` `991,984` B / `969K`, `runixctl` `635,376` B / `621K`).
 
 ## Current task
-- Goal: run `./scripts/ci.sh`, open and merge PR for `I-002` + `I-035`, then wait for the user's code-inspection skill.
-- Status: edits done; running verification.
-- In scope: `crates/runix-core/src/units/loader.rs`, `crates/runix/src/supervisor.rs`, `.continuity/ISSUES.md`, `.continuity/PROGRESS.md`.
-- Out of scope: `p4` (Void), `p6` bare-metal edits, `I-038`, NVIDIA testing.
+- Goal: merge PR 1 + PR 3 (`refactor/remove-unwraps-and-buffer-cli`); defer PR 2 (`supervisor.rs` split) until requested.
+- Status: `./scripts/ci.sh` and `virsh` bogus-cmdline boot test passed (54ms shutdown); opening PR.
+- In scope: `crates/runix/src/{supervisor,cgroups,log}.rs`, `crates/runix-core/src/{protocol,units/graph}.rs`, `crates/runixctl/src/main.rs`, `.continuity/PROGRESS.md`.
+- Out of scope: `supervisor.rs` split (PR 2 deferred), `units/mod.rs` (`stable`), `p6` bare-metal edits.
 
 ## Last session
 - Done (2026-12-30):

@@ -228,12 +228,9 @@ impl UnitGraph {
             .collect();
         let path = self
             .find_cycle_path(&remaining, &adjacency)
-            .unwrap_or_else(|| {
-                let start = *remaining
-                    .iter()
-                    .next()
-                    .expect("cycle implies remaining nodes");
-                vec![start.to_string(), start.to_string()]
+            .unwrap_or_else(|| match remaining.iter().next() {
+                Some(start) => vec![(*start).to_string(), (*start).to_string()],
+                None => Vec::new(),
             });
         Err(GraphError::Cycle { path })
     }

@@ -687,10 +687,16 @@ impl Supervisor {
             }
             let distinct_users: BTreeSet<&str> =
                 user_rows.iter().filter_map(|r| r.user.as_deref()).collect();
-            let user_heading = if distinct_users.len() == 1 {
-                format!("USER ({})", distinct_users.into_iter().next().unwrap())
-            } else {
-                "USER".to_string()
+            let user_heading = match distinct_users.into_iter().next() {
+                Some(user)
+                    if user_rows
+                        .iter()
+                        .filter_map(|r| r.user.as_deref())
+                        .all(|u| u == user) =>
+                {
+                    format!("USER ({user})")
+                }
+                _ => "USER".to_string(),
             };
             lines.push(user_heading);
             for r in &user_rows {
@@ -1013,9 +1019,14 @@ impl Supervisor {
                         missing.join(", ")
                     ));
                     self.pending_starts.remove(&name);
-                    let service = self.services.get_mut(&name).unwrap();
-                    service.last_reason = Some(msg);
-                    set_state(service, ServiceState::Failed);
+                    if let Some(service) = self.services.get_mut(&name) {
+                        service.last_reason = Some(msg);
+                        set_state(service, ServiceState::Failed);
+                    } else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor while failing missing requirements"
+                        ));
+                    }
                     progressed = true;
                     continue;
                 }
@@ -1038,11 +1049,16 @@ impl Supervisor {
                         "cannot start {name}: required unit {dep_name} failed"
                     ));
                     self.pending_starts.remove(&name);
-                    let service = self.services.get_mut(&name).unwrap();
-                    service.last_reason = Some(format!(
-                        "blocked by failed required unit {dep_name} ({dep_detail})"
-                    ));
-                    set_state(service, ServiceState::Failed);
+                    if let Some(service) = self.services.get_mut(&name) {
+                        service.last_reason = Some(format!(
+                            "blocked by failed required unit {dep_name} ({dep_detail})"
+                        ));
+                        set_state(service, ServiceState::Failed);
+                    } else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor while failing blocked requirement"
+                        ));
+                    }
                     progressed = true;
                     continue;
                 }
@@ -1816,9 +1832,14 @@ impl Supervisor {
                     rt,
                 ) {
                     Ok(pid) => {
-                        let service = self.services.get_mut(&name).unwrap();
-                        service.reload_index = 0;
-                        service.reload_pid = Some(pid);
+                        if let Some(service) = self.services.get_mut(&name) {
+                            service.reload_index = 0;
+                            service.reload_pid = Some(pid);
+                        } else {
+                            log::warn(format_args!(
+                                "{name}: missing from supervisor after spawning ExecReload (pid {pid})"
+                            ));
+                        }
                         log::info(format_args!("{name}: started ExecReload (pid {pid})"));
                         Response::Ok(vec![format!("{name}: reload requested")])
                     }
@@ -2046,13 +2067,21 @@ impl Supervisor {
 
         match role {
             Role::PreHook => {
-                let unit = {
-                    let service = self.services.get_mut(&name).unwrap();
+                let (unit, index) = {
+                    let Some(service) = self.services.get_mut(&name) else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor on PreHook exit"
+                        ));
+                        return;
+                    };
                     service.pre_pid = None;
-                    service.unit.clone()
+                    (service.unit.clone(), service.pre_index)
                 };
-                let index = self.services.get(&name).unwrap().pre_index;
-                let ignore_failure = unit.service.exec_start_pre[index].flags.ignore_failure;
+                let ignore_failure = unit
+                    .service
+                    .exec_start_pre
+                    .get(index)
+                    .is_some_and(|c| c.flags.ignore_failure);
                 if !successful && !ignore_failure {
                     log::error(format_args!("{name}: ExecStartPre failed"));
                     self.fail_start(&name, rt, now, exit);
@@ -2066,11 +2095,22 @@ impl Supervisor {
                     ));
                 }
                 let next_index = index + 1;
-                self.services.get_mut(&name).unwrap().pre_index = next_index;
+                let Some(service) = self.services.get_mut(&name) else {
+                    log::warn(format_args!(
+                        "{name}: missing from supervisor advancing PreHook"
+                    ));
+                    return;
+                };
+                service.pre_index = next_index;
                 if next_index < unit.service.exec_start_pre.len() {
                     let cmd = &unit.service.exec_start_pre[next_index];
                     let (procs, env, identity) = {
-                        let service = self.services.get(&name).unwrap();
+                        let Some(service) = self.services.get(&name) else {
+                            log::warn(format_args!(
+                                "{name}: missing from supervisor before next PreHook"
+                            ));
+                            return;
+                        };
                         (
                             service.cgroup_dir.as_ref().map(|d| d.join("cgroup.procs")),
                             service.env.clone(),
@@ -2099,7 +2139,13 @@ impl Supervisor {
                         rt,
                     ) {
                         Ok(pid) => {
-                            self.services.get_mut(&name).unwrap().pre_pid = Some(pid);
+                            if let Some(service) = self.services.get_mut(&name) {
+                                service.pre_pid = Some(pid);
+                            } else {
+                                log::warn(format_args!(
+                                    "{name}: missing from supervisor after spawning ExecStartPre (pid {pid})"
+                                ));
+                            }
                             log::info(format_args!("{name}: started ExecStartPre (pid {pid})"));
                         }
                         Err(err) => {
@@ -2112,10 +2158,15 @@ impl Supervisor {
                 }
             }
             Role::StopHook => {
-                let unit = {
-                    let service = self.services.get_mut(&name).unwrap();
+                let (unit, index) = {
+                    let Some(service) = self.services.get_mut(&name) else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor on StopHook exit"
+                        ));
+                        return;
+                    };
                     service.stop_exec_pid = None;
-                    service.unit.clone()
+                    (service.unit.clone(), service.stop_exec_index)
                 };
                 match exit {
                     Some(status) => log::info(format_args!(
@@ -2124,13 +2175,23 @@ impl Supervisor {
                     )),
                     None => log::warn(format_args!("{name}: ExecStop ended without exit status")),
                 }
-                let index = self.services.get(&name).unwrap().stop_exec_index;
                 let next_index = index + 1;
-                self.services.get_mut(&name).unwrap().stop_exec_index = next_index;
+                let Some(service) = self.services.get_mut(&name) else {
+                    log::warn(format_args!(
+                        "{name}: missing from supervisor advancing StopHook"
+                    ));
+                    return;
+                };
+                service.stop_exec_index = next_index;
                 if next_index < unit.service.exec_stop.len() {
                     let cmd = &unit.service.exec_stop[next_index];
                     let (procs, env, identity) = {
-                        let service = self.services.get(&name).unwrap();
+                        let Some(service) = self.services.get(&name) else {
+                            log::warn(format_args!(
+                                "{name}: missing from supervisor before next StopHook"
+                            ));
+                            return;
+                        };
                         (
                             service.cgroup_dir.as_ref().map(|d| d.join("cgroup.procs")),
                             service.unit.service.environment.clone(),
@@ -2154,7 +2215,13 @@ impl Supervisor {
                         rt,
                     ) {
                         Ok(pid) => {
-                            self.services.get_mut(&name).unwrap().stop_exec_pid = Some(pid);
+                            if let Some(service) = self.services.get_mut(&name) {
+                                service.stop_exec_pid = Some(pid);
+                            } else {
+                                log::warn(format_args!(
+                                    "{name}: missing from supervisor after spawning ExecStop (pid {pid})"
+                                ));
+                            }
                             log::info(format_args!("{name}: started ExecStop (pid {pid})"));
                             return;
                         }
@@ -2168,7 +2235,12 @@ impl Supervisor {
             }
             Role::StopPostHook => {
                 {
-                    let service = self.services.get_mut(&name).unwrap();
+                    let Some(service) = self.services.get_mut(&name) else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor on StopPostHook exit"
+                        ));
+                        return;
+                    };
                     service.stop_post_pid = None;
                     service.stop_post_index += 1;
                 }
@@ -2188,7 +2260,12 @@ impl Supervisor {
             }
             Role::ReloadHook => {
                 let (unit, index) = {
-                    let service = self.services.get_mut(&name).unwrap();
+                    let Some(service) = self.services.get_mut(&name) else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor on ReloadHook exit"
+                        ));
+                        return;
+                    };
                     service.reload_pid = None;
                     (service.unit.clone(), service.reload_index)
                 };
@@ -2199,7 +2276,11 @@ impl Supervisor {
                     None => log::warn(format_args!("{name}: ExecReload ended without exit status")),
                 }
                 if !successful {
-                    let ignore_failure = unit.service.exec_reload[index].flags.ignore_failure;
+                    let ignore_failure = unit
+                        .service
+                        .exec_reload
+                        .get(index)
+                        .is_some_and(|c| c.flags.ignore_failure);
                     if !ignore_failure {
                         log::error(format_args!("{name}: ExecReload failed"));
                         return;
@@ -2209,7 +2290,12 @@ impl Supervisor {
                 if next_index < unit.service.exec_reload.len() {
                     let mut cmd = unit.service.exec_reload[next_index].clone();
                     let (procs_path, env, identity, main_pid) = {
-                        let service = self.services.get(&name).unwrap();
+                        let Some(service) = self.services.get(&name) else {
+                            log::warn(format_args!(
+                                "{name}: missing from supervisor before next ReloadHook"
+                            ));
+                            return;
+                        };
                         (
                             service.cgroup_dir.as_ref().map(|d| d.join("cgroup.procs")),
                             service.env.clone(),
@@ -2233,9 +2319,14 @@ impl Supervisor {
                         rt,
                     ) {
                         Ok(pid) => {
-                            let service = self.services.get_mut(&name).unwrap();
-                            service.reload_index = next_index;
-                            service.reload_pid = Some(pid);
+                            if let Some(service) = self.services.get_mut(&name) {
+                                service.reload_index = next_index;
+                                service.reload_pid = Some(pid);
+                            } else {
+                                log::warn(format_args!(
+                                    "{name}: missing from supervisor after spawning ExecReload (pid {pid})"
+                                ));
+                            }
                             log::info(format_args!("{name}: started ExecReload (pid {pid})"));
                         }
                         Err(err) => {
@@ -2246,25 +2337,26 @@ impl Supervisor {
             }
             Role::Main => {
                 let cgroups = self.cgroups.clone();
-                {
-                    let service = self.services.get_mut(&name).unwrap();
+                let (stop_requested, service_type) = {
+                    let Some(service) = self.services.get_mut(&name) else {
+                        log::warn(format_args!("{name}: missing from supervisor on Main exit"));
+                        return;
+                    };
                     service.pid = None;
                     service.pidfile_wait = None;
                     service.last_exit = exit;
                     service.last_exit_at = Some(now);
-                }
+                    (service.stop_requested, service.unit.service.service_type)
+                };
 
-                if self.services.get(&name).unwrap().stop_requested {
+                if stop_requested {
                     // Stop machinery owns the rest of the lifecycle.
                     self.advance_stop(&name, rt, now, rt.stop_grace);
                     return;
                 }
 
                 // Type=forking: the parent exited 0, look up the daemon pid.
-                if self.services.get(&name).unwrap().unit.service.service_type
-                    == ServiceType::Forking
-                    && successful
-                {
+                if service_type == ServiceType::Forking && successful {
                     let pid_file = self
                         .services
                         .get(&name)
@@ -2283,8 +2375,13 @@ impl Supervisor {
                         log::info(format_args!(
                             "{name}: forking parent exited 0 and cgroup is empty; stopped"
                         ));
-                        let service = self.services.get_mut(&name).unwrap();
-                        handle_service_exit(service, now, true);
+                        if let Some(service) = self.services.get_mut(&name) {
+                            handle_service_exit(service, now, true);
+                        } else {
+                            log::warn(format_args!(
+                                "{name}: missing from supervisor on empty forking cgroup"
+                            ));
+                        }
                         let _ = rt.notify.unregister(&rt.epoll, &name);
                         rt.sockets.rearm_for_service(&rt.epoll, &name);
                         if let Some(cg) = &cgroups {
@@ -2300,34 +2397,38 @@ impl Supervisor {
                             "{name}: forking parent exited 0; service stays running (cgroup managed, no PIDFile)"
                         ));
                     }
-                    let service = self.services.get_mut(&name).unwrap();
-                    service.started_at = Some(now);
-                    record_activation_done(service, now);
+                    if let Some(service) = self.services.get_mut(&name) {
+                        service.started_at = Some(now);
+                        record_activation_done(service, now);
+                    } else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor marking forking active"
+                        ));
+                    }
                     return;
                 }
 
                 // Type=oneshot: run the next ExecStart line, if any.
-                if self.services.get(&name).unwrap().unit.service.service_type
-                    == ServiceType::Oneshot
-                {
+                if service_type == ServiceType::Oneshot {
                     if successful {
-                        if let Some(next_cmd) = self
-                            .services
-                            .get_mut(&name)
-                            .unwrap()
-                            .pending_exec
-                            .pop_front()
-                        {
-                            let unit = self.services.get(&name).unwrap().unit.clone();
-                            let procs_path = self
-                                .services
-                                .get(&name)
-                                .unwrap()
-                                .cgroup_dir
-                                .as_ref()
-                                .map(|d| d.join("cgroup.procs"));
-                            let env = self.services.get(&name).unwrap().env.clone();
-                            let identity = self.services.get(&name).unwrap().identity.clone();
+                        let next = {
+                            let Some(service) = self.services.get_mut(&name) else {
+                                log::warn(format_args!(
+                                    "{name}: missing from supervisor advancing oneshot"
+                                ));
+                                return;
+                            };
+                            service.pending_exec.pop_front().map(|next_cmd| {
+                                (
+                                    next_cmd,
+                                    service.unit.clone(),
+                                    service.cgroup_dir.as_ref().map(|d| d.join("cgroup.procs")),
+                                    service.env.clone(),
+                                    service.identity.clone(),
+                                )
+                            })
+                        };
+                        if let Some((next_cmd, unit, procs_path, env, identity)) = next {
                             let sandbox = match sandbox_for_unit(&unit, &self.dir_roots, self.mode)
                             {
                                 Ok(s) => s,
@@ -2351,35 +2452,45 @@ impl Supervisor {
                                 rt,
                             ) {
                                 Ok(pid) => {
-                                    let service = self.services.get_mut(&name).unwrap();
-                                    service.pid = Some(pid);
-                                    service.process_group = Some(pid);
-                                    let cgroup_label = service
-                                        .cgroup_dir
-                                        .as_ref()
-                                        .map(|p| p.display().to_string())
-                                        .unwrap_or_else(|| "none".to_string());
-                                    log::info(format_args!(
-                                        "started {name} (pid {pid}, cgroup={cgroup_label})"
-                                    ));
+                                    if let Some(service) = self.services.get_mut(&name) {
+                                        service.pid = Some(pid);
+                                        service.process_group = Some(pid);
+                                        let cgroup_label = service
+                                            .cgroup_dir
+                                            .as_ref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| "none".to_string());
+                                        log::info(format_args!(
+                                            "started {name} (pid {pid}, cgroup={cgroup_label})"
+                                        ));
+                                    } else {
+                                        log::warn(format_args!(
+                                            "{name}: missing from supervisor after spawning oneshot (pid {pid})"
+                                        ));
+                                    }
                                 }
                                 Err(err) => {
                                     log::error(format_args!(
                                         "{name}: failed to spawn next ExecStart: {err}"
                                     ));
-                                    let service = self.services.get_mut(&name).unwrap();
-                                    service.pending_exec.clear();
-                                    handle_service_exit(service, now, false);
+                                    if let Some(service) = self.services.get_mut(&name) {
+                                        service.pending_exec.clear();
+                                        handle_service_exit(service, now, false);
+                                    } else {
+                                        log::warn(format_args!(
+                                            "{name}: missing from supervisor on oneshot spawn failure"
+                                        ));
+                                    }
                                 }
                             }
                             return;
                         }
-                    } else {
-                        self.services.get_mut(&name).unwrap().pending_exec.clear();
+                    } else if let Some(service) = self.services.get_mut(&name) {
+                        service.pending_exec.clear();
                     }
                 }
 
-                if !successful && !self.services.get(&name).unwrap().stop_requested {
+                if !successful && !stop_requested {
                     // Drain pending output first so the retained lines include
                     // whatever the process wrote just before exiting.
                     let _ = rt.logs.drain_all(&rt.epoll);
@@ -2391,8 +2502,7 @@ impl Supervisor {
                         log::error(format_args!("{name}: last output: {line}"));
                     }
                 }
-                {
-                    let service = self.services.get_mut(&name).unwrap();
+                if let Some(service) = self.services.get_mut(&name) {
                     if successful
                         && !service.stop_requested
                         && service.unit.service.service_type == ServiceType::Oneshot
@@ -2400,6 +2510,10 @@ impl Supervisor {
                         record_activation_done(service, now);
                     }
                     handle_service_exit(service, now, successful);
+                } else {
+                    log::warn(format_args!(
+                        "{name}: missing from supervisor handling main exit"
+                    ));
                 }
                 let _ = rt.notify.unregister(&rt.epoll, &name);
                 rt.sockets.rearm_for_service(&rt.epoll, &name);
@@ -2453,13 +2567,13 @@ impl Supervisor {
                         service.process_group = None;
                     }
                 }
-                if self.services.get(&name).is_some_and(|s| {
-                    !s.unit.service.exec_stop_post.is_empty()
-                        && s.state != ServiceState::Running
-                        && s.stop_phase.is_none()
-                        && s.stop_post_pid.is_none()
-                }) {
-                    self.services.get_mut(&name).unwrap().stop_post_index = 0;
+                if let Some(service) = self.services.get_mut(&name)
+                    && !service.unit.service.exec_stop_post.is_empty()
+                    && service.state != ServiceState::Running
+                    && service.stop_phase.is_none()
+                    && service.stop_post_pid.is_none()
+                {
+                    service.stop_post_index = 0;
                     let _ = self.spawn_next_stop_post(&name, rt, now);
                 }
             }
@@ -2483,7 +2597,12 @@ impl Supervisor {
                 let alive = pid_alive(daemon_pid);
                 let belongs = self.pid_belongs_to_unit(name, daemon_pid, &cgroups);
                 if alive && belongs {
-                    let service = self.services.get_mut(name).unwrap();
+                    let Some(service) = self.services.get_mut(name) else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor adopting PIDFile pid {daemon_pid}"
+                        ));
+                        return;
+                    };
                     service.pid = Some(daemon_pid);
                     service.started_at = Some(now);
                     record_activation_done(service, now);
@@ -2533,8 +2652,13 @@ impl Supervisor {
             log::error(format_args!(
                 "{name}: forking parent exited 0 but PIDFile {pid_file} missing/dead and cgroup is empty"
             ));
-            let service = self.services.get_mut(name).unwrap();
-            handle_service_exit(service, now, false);
+            if let Some(service) = self.services.get_mut(name) {
+                handle_service_exit(service, now, false);
+            } else {
+                log::warn(format_args!(
+                    "{name}: missing from supervisor on PIDFile failure"
+                ));
+            }
             let _ = rt.notify.unregister(&rt.epoll, name);
             rt.sockets.rearm_for_service(&rt.epoll, name);
             if let Some(cg) = &cgroups {
@@ -2792,7 +2916,20 @@ impl Supervisor {
 
     /// Spawn the first main `ExecStart=` line for a unit whose hooks are done.
     fn spawn_main_service(&mut self, name: &str, rt: &mut Runtime, now: Instant) {
-        let unit = self.services.get(name).unwrap().unit.clone();
+        let (unit, procs_path, env, identity) = {
+            let Some(service) = self.services.get(name) else {
+                log::warn(format_args!(
+                    "{name}: missing from supervisor in spawn_main_service"
+                ));
+                return;
+            };
+            (
+                service.unit.clone(),
+                service.cgroup_dir.as_ref().map(|d| d.join("cgroup.procs")),
+                service.env.clone(),
+                service.identity.clone(),
+            )
+        };
         if unit.service.exec_start.is_empty() {
             log::error(format_args!("{name}: no ExecStart= defined"));
             let _ = rt.notify.unregister(&rt.epoll, name);
@@ -2806,12 +2943,6 @@ impl Supervisor {
             ));
         }
         let main_cmd = unit.service.exec_start[0].clone();
-        let procs_path = self
-            .services
-            .get(name)
-            .and_then(|s| s.cgroup_dir.as_ref().map(|d| d.join("cgroup.procs")));
-        let env = self.services.get(name).unwrap().env.clone();
-        let identity = self.services.get(name).unwrap().identity.clone();
         let (listen_fds, listen_fd_names) = rt.sockets.fds_for_service(&rt.epoll, name);
         let fd_names_opt = if listen_fd_names.is_empty() {
             None
@@ -2843,7 +2974,12 @@ impl Supervisor {
         ) {
             Ok(pid) => {
                 let cgroups = self.cgroups.clone();
-                let service = self.services.get_mut(name).unwrap();
+                let Some(service) = self.services.get_mut(name) else {
+                    log::warn(format_args!(
+                        "{name}: missing from supervisor after spawning main (pid {pid})"
+                    ));
+                    return;
+                };
                 service.pid = Some(pid);
                 service.process_group = Some(pid);
                 service.started_at = Some(now);
@@ -2917,7 +3053,12 @@ impl Supervisor {
         if let Some(cg) = &cgroups {
             let _ = cg.remove_unit(name);
         }
-        let service = self.services.get_mut(name).unwrap();
+        let Some(service) = self.services.get_mut(name) else {
+            log::warn(format_args!(
+                "{name}: missing from supervisor in fail_start"
+            ));
+            return;
+        };
         service.cgroup_dir = None;
         service.process_group = None;
         service.pending_exec.clear();
@@ -3051,15 +3192,20 @@ impl Supervisor {
                 rt,
             ) {
                 Ok(pid) => {
-                    let service = self.services.get_mut(name).unwrap();
-                    service.stop_exec_pid = Some(pid);
-                    let timeout = service.stop_timeout(grace);
-                    service.stop_phase = Some(StopPhase::ExecStop {
-                        deadline: now
-                            .checked_add(timeout)
-                            .or_else(|| now.checked_add(Duration::from_secs(60)))
-                            .unwrap_or(now),
-                    });
+                    if let Some(service) = self.services.get_mut(name) {
+                        service.stop_exec_pid = Some(pid);
+                        let timeout = service.stop_timeout(grace);
+                        service.stop_phase = Some(StopPhase::ExecStop {
+                            deadline: now
+                                .checked_add(timeout)
+                                .or_else(|| now.checked_add(Duration::from_secs(60)))
+                                .unwrap_or(now),
+                        });
+                    } else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor after spawning ExecStop (pid {pid})"
+                        ));
+                    }
                     log::info(format_args!("{name}: started ExecStop (pid {pid})"));
                     return;
                 }
@@ -3108,12 +3254,13 @@ impl Supervisor {
         {
             let _ = unsafe { libc::kill(-(pgid as i32), libc::SIGTERM) };
         }
-        let timeout = self
-            .services
-            .get(name)
-            .map(|s| s.stop_timeout(grace))
-            .unwrap_or(grace);
-        let service = self.services.get_mut(name).unwrap();
+        let Some(service) = self.services.get_mut(name) else {
+            log::warn(format_args!(
+                "{name}: missing from supervisor in enter_terminate_phase"
+            ));
+            return;
+        };
+        let timeout = service.stop_timeout(grace);
         service.stop_phase = Some(StopPhase::Terminate {
             deadline: now
                 .checked_add(timeout)
@@ -3194,8 +3341,13 @@ impl Supervisor {
                 unsafe {
                     libc::kill(exec_pid as i32, libc::SIGKILL);
                 }
-                let service = self.services.get_mut(name).unwrap();
-                service.stop_exec_pid = None;
+                if let Some(service) = self.services.get_mut(name) {
+                    service.stop_exec_pid = None;
+                } else {
+                    log::warn(format_args!(
+                        "{name}: missing from supervisor after ExecStop timeout"
+                    ));
+                }
                 self.enter_terminate_phase(name, rt, grace, now);
             }
             return;
@@ -3210,8 +3362,13 @@ impl Supervisor {
                 unsafe {
                     libc::kill(post_pid as i32, libc::SIGKILL);
                 }
-                let service = self.services.get_mut(name).unwrap();
-                service.stop_post_pid = None;
+                if let Some(service) = self.services.get_mut(name) {
+                    service.stop_post_pid = None;
+                } else {
+                    log::warn(format_args!(
+                        "{name}: missing from supervisor after ExecStopPost timeout"
+                    ));
+                }
                 self.finish_stop(name, rt, now);
             }
             return;
@@ -3263,10 +3420,15 @@ impl Supervisor {
                         ));
                         let _ = unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
                     }
-                    let service = self.services.get_mut(name).unwrap();
-                    service.stop_phase = Some(StopPhase::Kill {
-                        deadline: now + Duration::from_secs(1),
-                    });
+                    if let Some(service) = self.services.get_mut(name) {
+                        service.stop_phase = Some(StopPhase::Kill {
+                            deadline: now + Duration::from_secs(1),
+                        });
+                    } else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor entering Kill phase"
+                        ));
+                    }
                 }
             }
             StopPhase::Kill { deadline } => {
@@ -3311,20 +3473,32 @@ impl Supervisor {
             let label = format!("{name} (ExecStopPost)");
             match spawn_captured(name, &label, cmd, &unit, None, &env, &identity, None, rt) {
                 Ok(pid) => {
-                    let service = self.services.get_mut(name).unwrap();
-                    service.stop_post_pid = Some(pid);
-                    service.stop_phase = Some(StopPhase::ExecStopPost {
-                        deadline: now
-                            .checked_add(timeout)
-                            .or_else(|| now.checked_add(Duration::from_secs(60)))
-                            .unwrap_or(now),
-                    });
+                    if let Some(service) = self.services.get_mut(name) {
+                        service.stop_post_pid = Some(pid);
+                        service.stop_phase = Some(StopPhase::ExecStopPost {
+                            deadline: now
+                                .checked_add(timeout)
+                                .or_else(|| now.checked_add(Duration::from_secs(60)))
+                                .unwrap_or(now),
+                        });
+                    } else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor after spawning ExecStopPost (pid {pid})"
+                        ));
+                    }
                     log::info(format_args!("{name}: started ExecStopPost (pid {pid})"));
                     return true;
                 }
                 Err(err) => {
                     log::warn(format_args!("{name}: ExecStopPost failed to spawn: {err}"));
-                    self.services.get_mut(name).unwrap().stop_post_index = index + 1;
+                    if let Some(service) = self.services.get_mut(name) {
+                        service.stop_post_index = index + 1;
+                    } else {
+                        log::warn(format_args!(
+                            "{name}: missing from supervisor advancing ExecStopPost"
+                        ));
+                        return false;
+                    }
                 }
             }
         }
@@ -3395,7 +3569,12 @@ impl Supervisor {
 
     fn finish_stop(&mut self, name: &str, rt: &mut Runtime, now: Instant) {
         let (restart, pending_reload) = {
-            let service = self.services.get_mut(name).unwrap();
+            let Some(service) = self.services.get_mut(name) else {
+                log::warn(format_args!(
+                    "{name}: missing from supervisor in finish_stop"
+                ));
+                return;
+            };
             service.stop_phase = None;
             service.stop_exec_pid = None;
             service.stop_exec_index = 0;
@@ -3633,7 +3812,12 @@ impl Supervisor {
             .collect();
         for name in expired {
             let (timeout_ms, pid, pre_pid) = {
-                let service = self.services.get(&name).unwrap();
+                let Some(service) = self.services.get(&name) else {
+                    log::warn(format_args!(
+                        "{name}: missing from supervisor checking start timeout"
+                    ));
+                    continue;
+                };
                 (
                     service
                         .start_timeout()
@@ -3662,7 +3846,12 @@ impl Supervisor {
             if let Some(cg) = &self.cgroups {
                 let _ = cg.remove_unit(&name);
             }
-            let service = self.services.get_mut(&name).unwrap();
+            let Some(service) = self.services.get_mut(&name) else {
+                log::warn(format_args!(
+                    "{name}: missing from supervisor failing timed-out start"
+                ));
+                continue;
+            };
             service.pid = None;
             service.pre_pid = None;
             service.cgroup_dir = None;

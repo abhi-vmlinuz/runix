@@ -165,7 +165,10 @@ impl Request {
             return Err("empty request".to_string());
         }
         let mut parts = line.split_whitespace();
-        let command = parts.next().unwrap().to_ascii_uppercase();
+        let Some(first) = parts.next() else {
+            return Err("empty request".to_string());
+        };
+        let command = first.to_ascii_uppercase();
         let rest: Vec<&str> = parts.collect();
         let single_unit = |rest: &[&str]| -> Result<String, String> {
             match rest {

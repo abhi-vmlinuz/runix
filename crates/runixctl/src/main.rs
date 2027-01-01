@@ -1030,15 +1030,18 @@ fn format_watch_line(ndjson: &str) -> String {
 }
 
 fn write_lines(lines: &[String]) -> ExitCode {
-    let mut out = std::io::stdout().lock();
+    let mut buf = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
     for line in lines {
-        if let Err(err) = writeln!(out, "{line}") {
-            if err.kind() == std::io::ErrorKind::BrokenPipe {
-                return ExitCode::SUCCESS;
-            }
-            eprintln!("runixctl: write error: {err}");
-            return ExitCode::from(1);
+        buf.push_str(line);
+        buf.push('\n');
+    }
+    let mut out = std::io::stdout().lock();
+    if let Err(err) = out.write_all(buf.as_bytes()).and_then(|()| out.flush()) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            return ExitCode::SUCCESS;
         }
+        eprintln!("runixctl: write error: {err}");
+        return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }

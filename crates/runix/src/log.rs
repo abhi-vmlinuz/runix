@@ -78,7 +78,8 @@ impl LogSink {
     fn open(path: PathBuf, max_bytes: u64) -> std::io::Result<Self> {
         crate::safe_dir::validate(&path)?;
         let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
-        let parent = crate::safe_dir::parent(path.parent().unwrap(), 0o755)?;
+        let parent_dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let parent = crate::safe_dir::parent(parent_dir, 0o755)?;
         let path = crate::safe_dir::fd_path(&parent).join(name);
         let file = open_log_file(&path, false)?;
         let bytes = file.metadata()?.len();
