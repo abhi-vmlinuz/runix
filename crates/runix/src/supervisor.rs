@@ -1472,6 +1472,9 @@ impl Supervisor {
                         ));
                     }
                 }
+                "BARRIER" => {
+                    log::debug(format_args!("{name}: notify BARRIER={value}"));
+                }
                 other => {
                     log::info(format_args!("{name}: notify {other}={value}"));
                 }
