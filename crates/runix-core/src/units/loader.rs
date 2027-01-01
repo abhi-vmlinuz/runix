@@ -169,34 +169,52 @@ impl UnitLoader {
         out
     }
 
-    /// Read the raw text of `name`: the resolved base unit file followed by
-    /// any drop-in files from [`UnitLoader::dropin_files`], concatenated in
-    /// order. Returns the base file path and the merged text.
-    pub fn read_unit_text(&self, name: &str) -> Result<(PathBuf, String), LoadError> {
+    fn read_unit_with_spans(&self, name: &str) -> Result<LoadedUnitText, LoadError> {
         let canonical = normalize_unit_name(name);
         let path = self
             .find_unit_file(&canonical)
             .ok_or_else(|| LoadError::NotFound {
                 name: canonical.clone(),
             })?;
-        let mut text = fs::read_to_string(&path).map_err(|source| LoadError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        for dropin in self.dropin_files(&canonical) {
-            let content = fs::read_to_string(&dropin).map_err(|source| LoadError::Io {
-                path: dropin.clone(),
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        let mut next_line = 1usize;
+
+        let mut append_file = |file_path: &PathBuf| -> Result<(), LoadError> {
+            let mut content = fs::read_to_string(file_path).map_err(|source| LoadError::Io {
+                path: file_path.clone(),
                 source,
             })?;
-            text.push_str(&content);
-            if !text.ends_with('\n') {
-                text.push('\n');
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
             }
+            let line_count = content.bytes().filter(|&b| b == b'\n').count();
+            if line_count > 0 {
+                let end = next_line + line_count - 1;
+                spans.push(LineSpan {
+                    path: file_path.clone(),
+                    start: next_line,
+                    end,
+                });
+                next_line = end + 1;
+            }
+            text.push_str(&content);
+            Ok(())
+        };
+
+        append_file(&path)?;
+        for dropin in self.dropin_files(&canonical) {
+            append_file(&dropin)?;
         }
-        Ok((path, text))
+        Ok(LoadedUnitText { path, text, spans })
+    }
+
+    /// Read the raw text of `name`: the resolved base unit file followed by
+    /// any drop-in files from [`UnitLoader::dropin_files`], concatenated in
+    /// order. Returns the base file path and the merged text.
+    pub fn read_unit_text(&self, name: &str) -> Result<(PathBuf, String), LoadError> {
+        let loaded = self.read_unit_with_spans(name)?;
+        Ok((loaded.path, loaded.text))
     }
 
     /// Load and parse `name`.
@@ -210,11 +228,17 @@ impl UnitLoader {
     /// error.
     pub fn load(&self, name: &str) -> Result<Unit, LoadError> {
         let canonical = normalize_unit_name(name);
-        let (path, text) = self.read_unit_text(&canonical)?;
-        parse_unit_with_env_file_reader(&canonical, &text, &mut |env_path| {
+        let loaded = self.read_unit_with_spans(&canonical)?;
+        parse_unit_with_env_file_reader(&canonical, &loaded.text, &mut |env_path| {
             fs::read_to_string(env_path).ok()
         })
-        .map_err(|source| LoadError::Parse { path, source })
+        .map_err(|source| {
+            let (err_path, err_source) = remap_parse_error(loaded.path, &loaded.spans, source);
+            LoadError::Parse {
+                path: err_path,
+                source: err_source,
+            }
+        })
     }
 
     /// Load every concrete `*.service` and `*.socket` file (template files
@@ -271,6 +295,46 @@ pub fn load_unit_file(path: &Path, name: &str) -> Result<Unit, LoadError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+struct LineSpan {
+    path: PathBuf,
+    start: usize,
+    end: usize,
+}
+
+struct LoadedUnitText {
+    path: PathBuf,
+    text: String,
+    spans: Vec<LineSpan>,
+}
+
+fn remap_parse_error(
+    base: PathBuf,
+    spans: &[LineSpan],
+    mut source: ParseError,
+) -> (PathBuf, ParseError) {
+    let line = match &mut source {
+        ParseError::MissingEquals { line, .. }
+        | ParseError::MissingKey { line }
+        | ParseError::InvalidServiceType { line, .. }
+        | ParseError::InvalidRestartPolicy { line, .. }
+        | ParseError::InvalidTimeSpan { line, .. }
+        | ParseError::InvalidStartLimit { line, .. }
+        | ParseError::InvalidTimeout { line, .. }
+        | ParseError::InvalidExecCommand { line, .. }
+        | ParseError::InvalidEnvironment { line, .. } => line,
+        ParseError::InvalidUnitName(_) | ParseError::MissingEnvironmentFile { .. } => {
+            return (base, source);
+        }
+    };
+    for span in spans {
+        if *line >= span.start && *line <= span.end {
+            *line = *line - span.start + 1;
+            return (span.path.clone(), source);
+        }
+    }
+    (base, source)
 }
 
 #[cfg(test)]
@@ -591,6 +655,47 @@ mod tests {
             unit.service.exec_start[0].argv,
             vec!["/bin/echo", "-4", "-p", "2222"]
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dropin_parse_error_reports_dropin_file_and_line() {
+        let dir = temp_dir("dropin-err-span");
+        let base_path = dir.join("demo.service");
+        let dropin_dir = dir.join("demo.service.d");
+        let dropin_path = dropin_dir.join("10-bad.conf");
+        fs::create_dir_all(&dropin_dir).unwrap();
+        fs::write(&base_path, "[Service]\nExecStart=/bin/true").unwrap();
+        fs::write(&dropin_path, "[Service]\n# comment\nNotADirective\n").unwrap();
+
+        let loader = UnitLoader::new(vec![dir.clone()]);
+        let err = loader.load("demo.service").unwrap_err();
+        match err {
+            LoadError::Parse {
+                path,
+                source: ParseError::MissingEquals { line, content },
+            } => {
+                assert_eq!(path, dropin_path);
+                assert_eq!(line, 3);
+                assert_eq!(content, "NotADirective");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        fs::write(&base_path, "[Service]\nBadBase\n").unwrap();
+        fs::write(&dropin_path, "[Service]\nExecStart=/bin/true\n").unwrap();
+        let err = loader.load("demo.service").unwrap_err();
+        match err {
+            LoadError::Parse {
+                path,
+                source: ParseError::MissingEquals { line, content },
+            } => {
+                assert_eq!(path, base_path);
+                assert_eq!(line, 2);
+                assert_eq!(content, "BadBase");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -1,13 +1,13 @@
 # Progress
 
 ## Last known state
-On branch `fix/getty-shutdown-order` from `main` at `0f5909c` (tagged and published as signed **`v0.1.5-beta`**). Removed `Before=elogind.service docker.service containerd.service sshd.service` from `scripts/arch/getty-tty1.service` (`I-125`) so reverse-DAG shutdown stops `getty-tty1.service` (`niri`) in parallel with `elogind.service` instead of stopping `elogind` first.
+On branch `fix/dropin-error-lines-and-barrier` from `main` at `0cb66aa` (PR #48 merged, **`v0.1.5-beta`** tagged at `0f5909c`). Fixed **I-002** (accurate file and line numbers on drop-in parse errors via line-span remapping in `loader.rs`) and **I-035** (`BARRIER=` logged at `debug` in `on_notify`).
 
 ## Current task
-- Goal: verify updated `getty-tty1.service` shutdown order in Arch VM overlay, open PR, and merge.
-- Status: edits done; running Arch VM overlay verification.
-- In scope: `scripts/arch/getty-tty1.service`, `docs/README.md`, `.continuity/ISSUES.md`, `.continuity/PROGRESS.md`.
-- Out of scope: `p4` (Void), `p6` bare-metal edits (already patched at `60cfdc5`), NVIDIA testing.
+- Goal: run `./scripts/ci.sh`, open and merge PR for `I-002` + `I-035`, then wait for the user's code-inspection skill.
+- Status: edits done; running verification.
+- In scope: `crates/runix-core/src/units/loader.rs`, `crates/runix/src/supervisor.rs`, `.continuity/ISSUES.md`, `.continuity/PROGRESS.md`.
+- Out of scope: `p4` (Void), `p6` bare-metal edits, `I-038`, NVIDIA testing.
 
 ## Last session
 - Done (2026-12-30):
