@@ -1,4 +1,5 @@
 use super::*;
+use runix_core::cli::Config;
 use runix_core::units::parse_unit;
 
 fn unit(name: &str, text: &str) -> Unit {
