@@ -258,7 +258,7 @@ pub fn sanitize_unit_name(name: &str) -> String {
         {
             component.push(char::from(byte));
         } else {
-            write!(component, "%{byte:02x}").unwrap();
+            let _ = write!(component, "%{byte:02x}");
         }
     }
     component

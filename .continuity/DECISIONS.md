@@ -574,3 +574,10 @@ Append-only. Newest at the bottom. Don't edit old entries; supersede them with a
 - Over: Leaving `RemainAfterExit=` ignored (which broke teardown hooks on setup/oneshot units).
 - Because: Standard `.service` units rely on `RemainAfterExit=yes` with `ExecStop=` to undo setup on stop and shutdown; reusing the existing `StopPhase::ExecStop`/`ExecStopPost` machinery keeps the diff minimal.
 - Verification: `remain_after_exit_parses_and_resets` (`runix-core`), `oneshot_remain_after_exit_runs_exec_stop_on_stop` (`crates/runix/tests/supervisor.rs`), and `./scripts/ci.sh`.
+
+## D-081: Eliminate non-test `.unwrap()`/`.expect()` in `protocol.rs` during panic-hardening audit
+- Date: 2027-01-01
+- Chose: Replace `parts.next().unwrap()` in `crates/runix-core/src/protocol.rs` (`Request::parse`) with `let Some(first) = parts.next() else { return Err("empty request".to_string()); };` alongside removing the other 55 non-test `.unwrap()`/`.expect()` sites across `runix` and `runix-core`.
+- Over: Leaving the invariant-guarded `.unwrap()` in place.
+- Because: Allows `cargo clippy --workspace --bins --lib -- -D clippy::unwrap_used -D clippy::expect_used` to pass cleanly with zero wire-format or behavioral change.
+- Verification: `./scripts/ci.sh` (`LOCAL CI PASSED`), static-musl sizes unchanged (`runix` `991,984` B, `runixctl` `635,376` B), and Arch VM overlay boot test with bogus cmdline args (`54ms` shutdown).
