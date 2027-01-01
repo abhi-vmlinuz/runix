@@ -1,13 +1,13 @@
 # Progress
 
 ## Last known state
-On branch `refactor/remove-unwraps-and-buffer-cli` from `main` at `27cde84` (PR #49 merged). Eliminated all 56 non-test `.unwrap()`/`.expect()` sites across `runix` and `runix-core` (logging `log::warn` on impossible missing-service branches instead of panicking PID 1, `let _ = write!(...)` in `cgroups.rs`) and buffered `runixctl` `write_lines` into a single write/flush. Static-musl sizes unchanged (`runix` `991,984` B / `969K`, `runixctl` `635,376` B / `621K`).
+On branch `refactor/split-supervisor-modules` from `main` at `b576c6d` (PR #50 merged, eliminating all 56 non-test `.unwrap()`/`.expect()` sites and buffering `runixctl` `write_lines`). Split `crates/runix/src/supervisor.rs` (5,925 lines) into `crates/runix/src/supervisor/{mod,tests,status,stop,reload,spawn}.rs` with one commit per subsystem and zero public API or behavior changes.
 
 ## Current task
-- Goal: merge PR 1 + PR 3 (`refactor/remove-unwraps-and-buffer-cli`); defer PR 2 (`supervisor.rs` split) until requested.
-- Status: `./scripts/ci.sh` and `virsh` bogus-cmdline boot test passed (54ms shutdown); opening PR.
-- In scope: `crates/runix/src/{supervisor,cgroups,log}.rs`, `crates/runix-core/src/{protocol,units/graph}.rs`, `crates/runixctl/src/main.rs`, `.continuity/PROGRESS.md`.
-- Out of scope: `supervisor.rs` split (PR 2 deferred), `units/mod.rs` (`stable`), `p6` bare-metal edits.
+- Goal: verify `supervisor/` split with `./scripts/ci.sh`, compare stripped static-musl sizes, boot-test in `virsh`, and merge PR.
+- Status: submodule splits done; running verification.
+- In scope: `crates/runix/src/supervisor/`, `.continuity/PROGRESS.md`.
+- Out of scope: `units/mod.rs` (`stable`), `p6` bare-metal edits.
 
 ## Last session
 - Done (2026-12-30):
